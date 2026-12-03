@@ -55,6 +55,7 @@ import {
   BaseQueuedMessageEntry,
   PermissionRuleEntry,
   ScheduleDeliveryMode,
+  ManagedProcessInfo,
 } from '../types';
 
 function formatCompactTokens(n?: number | null): string {
@@ -63,6 +64,21 @@ function formatCompactTokens(n?: number | null): string {
   if (val >= 10_000) return `${(val / 1_000).toFixed(1)}k`;
   if (val >= 1_000) return `${(val / 1_000).toFixed(2)}k`;
   return String(val);
+}
+
+function formatProcessDuration(ms: number): string {
+  const safeMs = Math.max(0, Math.floor(ms));
+  if (safeMs < 1_000) return `${safeMs}ms`;
+  const totalSecs = safeMs / 1_000;
+  if (totalSecs < 10) return `${totalSecs.toFixed(1)}s`;
+  const wholeSecs = Math.floor(totalSecs);
+  if (wholeSecs < 60) return `${wholeSecs}s`;
+  const mins = Math.floor(wholeSecs / 60);
+  const secs = wholeSecs % 60;
+  if (mins < 60) return `${mins}m ${String(secs).padStart(2, '0')}s`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return `${hours}h ${String(remMins).padStart(2, '0')}m ${String(secs).padStart(2, '0')}s`;
 }
 
 function extractPartArrayText(val: unknown): string {
@@ -623,6 +639,12 @@ interface RightInspectorPaneProps {
   onRunScheduleNow?: (agentId: string, scheduleId: string) => void;
   onDeleteSchedule?: (agentId: string, scheduleId: string) => void;
   onWithdrawQueuedMessage: (agentId: string, queueId: number) => void;
+  onRefreshProcesses?: (agentId: string, sessionId?: string | null) => Promise<void> | void;
+  onStopBackgroundProcess?: (
+    agentId: string,
+    processId: string,
+    sessionId?: string | null
+  ) => Promise<void> | void;
 }
 
 export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(({
@@ -657,6 +679,8 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
   onRunScheduleNow,
   onDeleteSchedule,
   onWithdrawQueuedMessage,
+  onRefreshProcesses,
+  onStopBackgroundProcess,
 }) => {
   // Inspector Column Width Mode: standard (430px) or wide (580px)
   const [wideMode, setWideMode] = useState(false);
@@ -674,6 +698,13 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
   // Message Queue Panel State (ragent-base 实时队列 & 阻塞队列)
   const [queuePanelOpen, setQueuePanelOpen] = useState(true);
   const [queueTab, setQueueTab] = useState<'all' | 'realtime' | 'pending'>('all');
+
+  // Background Processes Panel State (collapsed by default; shows live running count in header)
+  const [bgProcessPanelOpen, setBgProcessPanelOpen] = useState(false);
+  const [refreshingBgProcesses, setRefreshingBgProcesses] = useState(false);
+  const [stoppingProcessIds, setStoppingProcessIds] = useState<Record<string, boolean>>({});
+  const [bgSnapshotAtMs, setBgSnapshotAtMs] = useState<number>(() => Date.now());
+  const [bgTickNowMs, setBgTickNowMs] = useState<number>(() => Date.now());
 
   // 3-State Collapsible Session Log Blocks: 'default' (>10 lines collapsed, <=10 expanded) | 'collapsed' | 'expanded'
   const [collapseMode, setCollapseMode] = useState<'default' | 'collapsed' | 'expanded'>('default');
@@ -723,6 +754,36 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
     inspector?.message_queues?.pending_messages || [];
   const rtQueuedCount = realtimeQueue.length;
   const pdQueuedCount = pendingQueue.length;
+
+  const bgProcessInfo = inspector?.background_processes || null;
+  const sortedBgProcesses: ManagedProcessInfo[] = useMemo(() => {
+    const list = bgProcessInfo?.processes || [];
+    return [...list].sort((a, b) => {
+      const aRunning = a.phase === 'running' ? 1 : 0;
+      const bRunning = b.phase === 'running' ? 1 : 0;
+      if (aRunning !== bRunning) return bRunning - aRunning;
+      return String(b.started_at || '').localeCompare(String(a.started_at || ''));
+    });
+  }, [bgProcessInfo]);
+  const runningBgCount = useMemo(
+    () => sortedBgProcesses.filter((p) => p.phase === 'running').length,
+    [sortedBgProcesses]
+  );
+  const finishedBgCount = sortedBgProcesses.length - runningBgCount;
+
+  useEffect(() => {
+    const now = Date.now();
+    setBgSnapshotAtMs(now);
+    setBgTickNowMs(now);
+  }, [bgProcessInfo]);
+
+  useEffect(() => {
+    if (!inspectorColumnOpen || runningBgCount === 0) return;
+    const timer = window.setInterval(() => {
+      setBgTickNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [inspectorColumnOpen, runningBgCount]);
 
   const inspectorResetKey = `${inspectedAgent?.agent_id || ''}:${inspector?.selected_session_id || ''}`;
   const {
@@ -2771,6 +2832,255 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
 
                                 <div className="text-[11px] text-[var(--text-primary)] break-words line-clamp-2 font-sans">
                                   {entry.preview}
+                                </div>
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Background Processes (ProcessManager) Section */}
+                  <div className="rounded-xl bg-[var(--bg-main)] border border-[var(--border-subtle)] overflow-hidden">
+                    <div
+                      onClick={() => setBgProcessPanelOpen(!bgProcessPanelOpen)}
+                      className="px-2.5 py-1.5 flex items-center justify-between gap-1.5 cursor-pointer hover:bg-[var(--bg-hover)]"
+                    >
+                      <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                        <span className="inline-flex items-center gap-1 font-semibold text-[var(--text-primary)] text-[11px]">
+                          <Terminal className="w-3 h-3 text-emerald-500 shrink-0" />
+                          <span>后台进程</span>
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full text-[10px] font-medium border ${
+                            runningBgCount > 0
+                              ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/40'
+                              : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] border-[var(--border-subtle)]'
+                          }`}
+                          title="当前会话正在运行的后台进程数"
+                        >
+                          {runningBgCount > 0 && (
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                          )}
+                          <span>运行中: {runningBgCount}</span>
+                        </span>
+                        {finishedBgCount > 0 && (
+                          <span className="inline-flex items-center px-1.5 py-0.2 rounded-full text-[10px] font-medium bg-[var(--bg-surface)] text-[var(--text-muted)] border border-[var(--border-subtle)]">
+                            已结束: {finishedBgCount}
+                          </span>
+                        )}
+                        {bgProcessInfo && !bgProcessInfo.node_online && (
+                          <span
+                            className="inline-flex items-center px-1.5 py-0.2 rounded-full text-[10px] font-medium bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/35"
+                            title="目标节点当前未连接"
+                          >
+                            节点离线
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-1 shrink-0">
+                        {onRefreshProcesses && (
+                          <button
+                            type="button"
+                            disabled={refreshingBgProcesses}
+                            onClick={async (e) => {
+                              e.stopPropagation();
+                              setRefreshingBgProcesses(true);
+                              try {
+                                await onRefreshProcesses(
+                                  inspectedAgent.agent_id,
+                                  inspector?.selected_session_id || null
+                                );
+                              } finally {
+                                setRefreshingBgProcesses(false);
+                              }
+                            }}
+                            className="p-0.5 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] cursor-pointer disabled:opacity-50"
+                            title="刷新后台进程状态"
+                          >
+                            <RefreshCw
+                              className={`w-3 h-3 ${
+                                refreshingBgProcesses ? 'animate-spin' : ''
+                              }`}
+                            />
+                          </button>
+                        )}
+                        {bgProcessPanelOpen ? (
+                          <ChevronUp className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                        )}
+                      </div>
+                    </div>
+
+                    {bgProcessPanelOpen && (
+                      <div className="px-2.5 pb-2 pt-1 border-t border-[var(--border-subtle)] max-h-[220px] overflow-y-auto space-y-1.5">
+                        {bgProcessInfo?.error && (
+                          <div className="px-2 py-1 rounded bg-red-500/10 border border-red-500/30 text-[10.5px] text-red-600 dark:text-red-400">
+                            {bgProcessInfo.error}
+                          </div>
+                        )}
+                        {sortedBgProcesses.length === 0 ? (
+                          <div className="py-2 text-center text-[10.5px] text-[var(--text-muted)]">
+                            {bgProcessInfo && !bgProcessInfo.node_online
+                              ? '节点离线，无法获取实时后台进程列表'
+                              : '当前会话暂无后台进程记录'}
+                          </div>
+                        ) : (
+                          sortedBgProcesses.map((proc) => {
+                            const isRunning = proc.phase === 'running';
+                            const isStopping = Boolean(stoppingProcessIds[proc.process_id]);
+                            const displayDurationMs = isRunning
+                              ? Math.max(
+                                  0,
+                                  (proc.duration_ms || 0) +
+                                    Math.max(0, bgTickNowMs - bgSnapshotAtMs)
+                                )
+                              : proc.duration_ms || 0;
+                            const startedShort = proc.started_at
+                              ? new Date(proc.started_at).toLocaleTimeString([], {
+                                  hour12: false,
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                  second: '2-digit',
+                                })
+                              : '';
+                            const phaseBadge =
+                              proc.phase === 'running'
+                                ? {
+                                    text: '运行中',
+                                    cls: 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/35',
+                                  }
+                                : proc.phase === 'killed'
+                                ? {
+                                    text: '已停止',
+                                    cls: 'bg-red-500/12 text-red-600 dark:text-red-400 border-red-500/30',
+                                  }
+                                : proc.phase === 'timed_out'
+                                ? {
+                                    text: '超时',
+                                    cls: 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/35',
+                                  }
+                                : {
+                                    text: `已退出 (${proc.exit_code ?? 0})`,
+                                    cls: 'bg-[var(--bg-surface)] text-[var(--text-secondary)] border-[var(--border-subtle)]',
+                                  };
+                            const copyKey = `bgproc:${proc.process_id}`;
+
+                            return (
+                              <div
+                                key={proc.process_id}
+                                className={`p-2 rounded-lg border text-[10.5px] space-y-1 ${
+                                  isRunning
+                                    ? 'bg-emerald-500/8 border-emerald-500/35'
+                                    : 'bg-[var(--bg-surface)] border-[var(--border-subtle)]'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-1.5">
+                                  <div className="flex items-center gap-1 flex-wrap min-w-0">
+                                    <span
+                                      className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full text-[9.5px] font-semibold border ${phaseBadge.cls}`}
+                                    >
+                                      {isRunning && (
+                                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-ping" />
+                                      )}
+                                      <span>{phaseBadge.text}</span>
+                                    </span>
+                                    <span
+                                      className={`px-1.5 py-0.2 rounded text-[9.5px] font-medium ${
+                                        proc.lifecycle === 'session'
+                                          ? 'bg-blue-500/15 text-blue-600 dark:text-blue-400'
+                                          : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                                      }`}
+                                      title={
+                                        proc.lifecycle === 'session'
+                                          ? 'Session 生命周期：跨回合持续运行'
+                                          : 'Activation 生命周期：本轮结束后自动清理'
+                                      }
+                                    >
+                                      {proc.lifecycle === 'session' ? 'Session' : 'Activation'}
+                                    </span>
+                                    {proc.pid != null && (
+                                      <span className="font-mono-code text-[10px] text-[var(--text-muted)]">
+                                        PID {proc.pid}
+                                      </span>
+                                    )}
+                                    {startedShort && (
+                                      <span className="font-mono-code text-[10px] text-[var(--text-muted)]">
+                                        {startedShort}
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    <span
+                                      className="font-mono-code tabular-nums text-[10.5px] font-semibold text-[var(--text-primary)]"
+                                      title={`ID: ${proc.process_id}`}
+                                    >
+                                      ⏱ {formatProcessDuration(displayDurationMs)}
+                                    </span>
+                                    {isRunning && onStopBackgroundProcess && (
+                                      <button
+                                        type="button"
+                                        disabled={isStopping}
+                                        onClick={async (e) => {
+                                          e.stopPropagation();
+                                          setStoppingProcessIds((prev) => ({
+                                            ...prev,
+                                            [proc.process_id]: true,
+                                          }));
+                                          try {
+                                            await onStopBackgroundProcess(
+                                              inspectedAgent.agent_id,
+                                              proc.process_id,
+                                              inspector?.selected_session_id || null
+                                            );
+                                          } finally {
+                                            setStoppingProcessIds((prev) => {
+                                              const next = { ...prev };
+                                              delete next[proc.process_id];
+                                              return next;
+                                            });
+                                          }
+                                        }}
+                                        title={`手动停止后台进程 ${proc.process_id}`}
+                                        className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9.5px] font-semibold bg-red-600/90 hover:bg-red-500 text-white cursor-pointer disabled:opacity-50 transition-colors"
+                                      >
+                                        <OctagonX className="w-2.5 h-2.5" />
+                                        <span>{isStopping ? '停止中...' : '停止'}</span>
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+
+                                <div className="flex items-start justify-between gap-1.5 bg-[var(--bg-main)]/80 border border-[var(--border-subtle)] rounded px-1.5 py-1">
+                                  <code className="font-mono-code text-[10.5px] text-[var(--text-primary)] break-all leading-snug flex-1">
+                                    {proc.command}
+                                  </code>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void copyTextToClipboard(proc.command).then(() => {
+                                        setCopiedBlockId(copyKey);
+                                        window.setTimeout(() => {
+                                          setCopiedBlockId((cur) =>
+                                            cur === copyKey ? null : cur
+                                          );
+                                        }, 1500);
+                                      });
+                                    }}
+                                    className="p-0.5 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
+                                    title={`复制命令 (${proc.process_id})`}
+                                  >
+                                    {copiedBlockId === copyKey ? (
+                                      <Check className="w-3 h-3 text-emerald-500" />
+                                    ) : (
+                                      <Copy className="w-3 h-3" />
+                                    )}
+                                  </button>
                                 </div>
                               </div>
                             );

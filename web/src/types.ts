@@ -261,6 +261,31 @@ export interface AgentPermissionSummary {
 
 export type ScheduleDeliveryMode = 'pending' | 'realtime';
 
+export type ProcessLifecycle = 'activation' | 'session';
+export type ManagedProcessPhase = 'running' | 'exited' | 'killed' | 'timed_out';
+
+export interface ManagedProcessInfo {
+  process_id: string;
+  pid?: number | null;
+  session_id: string;
+  activation_id: string;
+  command: string;
+  lifecycle: ProcessLifecycle | string;
+  phase: ManagedProcessPhase | string;
+  exit_code?: number | null;
+  started_at: string;
+  finished_at?: string | null;
+  duration_ms: number;
+}
+
+export interface ListSessionProcessesResponse {
+  session_id: string;
+  node_id?: string | null;
+  node_online: boolean;
+  processes: ManagedProcessInfo[];
+  error?: string | null;
+}
+
 export interface AgentSchedule {
   schedule_id: string;
   room_id: string;
@@ -303,6 +328,7 @@ export interface InspectorSnapshot {
   message_queues?: AgentMessageQueueSnapshot;
   permission_summary?: AgentPermissionSummary;
   schedules?: AgentSchedule[];
+  background_processes?: ListSessionProcessesResponse;
 }
 
 export interface ClusterModelInfo {

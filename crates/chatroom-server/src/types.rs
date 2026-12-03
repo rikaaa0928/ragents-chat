@@ -761,6 +761,13 @@ pub struct InspectorResponse {
     pub permission_summary: AgentPermissionSummary,
     #[serde(default)]
     pub schedules: Vec<AgentSchedule>,
+    pub background_processes: ListSessionProcessesResponse,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StopAgentProcessResponse {
+    pub stop_result: StopSessionProcessResponse,
+    pub background_processes: ListSessionProcessesResponse,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

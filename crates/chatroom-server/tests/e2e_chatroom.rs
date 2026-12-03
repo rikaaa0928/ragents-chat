@@ -2875,3 +2875,320 @@ async fn test_muted_peek_isolation_and_post_peek_continuation_speak() {
     cancel.cancel();
 }
 
+struct BgInspectorModelBackend {
+    step: AtomicUsize,
+}
+
+#[async_trait]
+impl ModelBackend for BgInspectorModelBackend {
+    async fn create_response(
+        &self,
+        _endpoint: &ModelEndpointConfig,
+        request: CreateResponseBody,
+    ) -> Result<ResponseResource, CoreError> {
+        let mut last_tool_name = String::new();
+        if let Some(Input::Items(ref items)) = request.input {
+            if let Some(Item::FunctionCallOutput { call_id, .. }) = items.last() {
+                for it in items {
+                    if let Item::FunctionCall {
+                        call_id: fc_id,
+                        name,
+                        ..
+                    } = it
+                    {
+                        if fc_id == call_id {
+                            last_tool_name = name.clone();
+                        }
+                    }
+                }
+            }
+        }
+
+        let n = self.step.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            return Ok(make_openresponses_resource(
+                "resp_bg_insp_1",
+                "gpt-4.1-mini",
+                vec![Item::FunctionCall {
+                    id: Some("fc_bg_insp".into()),
+                    call_id: "call_bg_insp".into(),
+                    name: "shell".into(),
+                    arguments: json!({
+                        "command": "sleep 30",
+                        "wait": false,
+                        "lifecycle": "session"
+                    })
+                    .to_string(),
+                    status: Some(FunctionCallStatus::Completed),
+                }],
+                None,
+            ));
+        }
+        if last_tool_name == "shell" {
+            return Ok(make_openresponses_resource(
+                "resp_bg_insp_2",
+                "gpt-4.1-mini",
+                vec![Item::FunctionCall {
+                    id: Some("fc_speak_insp".into()),
+                    call_id: "call_speak_insp".into(),
+                    name: "chatroom_speak".into(),
+                    arguments: json!({
+                        "content": "已在后台启动长任务",
+                    })
+                    .to_string(),
+                    status: Some(FunctionCallStatus::Completed),
+                }],
+                None,
+            ));
+        }
+
+        Ok(make_openresponses_resource(
+            "resp_bg_insp_3",
+            "gpt-4.1-mini",
+            vec![Item::assistant_message("已发送群聊汇报。")],
+            None,
+        ))
+    }
+}
+
+#[tokio::test]
+async fn test_agent_inspector_background_processes_list_and_manual_stop() {
+    let shell_wasm_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../ragents/extensions/shell/target/wasm32-wasip2/release/ragent_shell_extension.wasm");
+    if !shell_wasm_path.exists() {
+        return;
+    }
+
+    let cancel = CancellationToken::new();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws_root = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws_root).unwrap();
+
+    let ragents_token = "ragents-bg-insp-token";
+    let mut exts = ApiServerExtensions::new();
+    exts.add_authn(Arc::new(StaticTokenAuthnPlugin::new(ragents_token)));
+
+    let api_store = SqliteStore::open_in_memory().unwrap();
+    let apiserver_state =
+        ApiServerState::new(api_store, DEFAULT_LEASE_TTL_MS).with_extensions(exts);
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = serve_tcp(api_listener, apiserver_state, cancel.clone())
+        .await
+        .unwrap();
+    let ragents_url = format!("http://{api_addr}");
+
+    let mut models = BTreeMap::new();
+    models.insert(
+        "gpt-4.1-mini".to_string(),
+        LocalModelConfig {
+            base_url: "http://127.0.0.1:9/v1".to_string(),
+            api_key: Some("sk-test".to_string()),
+            api_key_env: None,
+            extra_headers: BTreeMap::new(),
+            default_temperature: Some(0.0),
+            default_max_output_tokens: Some(1024),
+        },
+    );
+
+    let mut allowed_dirs = default_allowed_workspace_dirs();
+    allowed_dirs.push(ws_root.clone());
+
+    let daemon_cfg = DaemonConfig {
+        node_id: NodeId::new("node-bg-insp"),
+        server_url: ragents_url.clone(),
+        auth_token: Some(ragents_token.to_string()),
+        executor_mode: ExecutorMode::InProcess,
+        max_concurrent_runners: 4,
+        max_turns: None,
+        default_system_prompt: "You are a helpful agent.".to_string(),
+        default_model: Some("gpt-4.1-mini".to_string()),
+        temp_root_dir: tmp.path().join("daemon_tmp"),
+        extensions_dir: chatroom_wasm_path().parent().unwrap().to_path_buf(),
+        allowed_workspace_dirs: allowed_dirs,
+        labels: BTreeMap::new(),
+        auto_discover_models: false,
+        use_cluster_models: true,
+        models,
+        extensions: vec![ExtensionSpec {
+            name: "shell".to_string(),
+            path: shell_wasm_path.to_string_lossy().to_string(),
+            enabled: true,
+            config: json!({}),
+            allowed_dirs: vec![],
+            filter_env: vec![],
+        }],
+        interceptors: vec![],
+        default_permissions: PermissionPolicyLayer::default(),
+    };
+    let daemon = AgentDaemon::new(daemon_cfg)
+        .with_model_backend(Arc::new(BgInspectorModelBackend {
+            step: AtomicUsize::new(0),
+        }));
+    daemon.start(cancel.clone()).await.unwrap();
+
+    let chat_auth_token = "chat-bg-insp-secret";
+    let chat_store = ChatroomStore::open_in_memory("gpt-4.1-mini", vec![]).unwrap();
+    let chat_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let chat_local_addr = chat_listener.local_addr().unwrap();
+    let callback_base_url = format!("http://{chat_local_addr}");
+
+    let ragents_client =
+        RagentsClient::new(ragents_url).with_auth_token(Some(ragents_token.to_string()));
+    let coordinator =
+        RoomCoordinator::new(chat_store.clone(), ragents_client.clone(), callback_base_url);
+    let chat_state = ChatServerState::new(coordinator.clone(), Some(chat_auth_token.to_string()));
+    let chat_addr = serve_chat_tcp(chat_listener, chat_state, cancel.clone())
+        .await
+        .unwrap();
+    let chat_base = format!("http://{chat_addr}");
+    let http = reqwest::Client::new();
+
+    let created_room: RoomDetailResponse = http
+        .post(format!("{chat_base}/api/v1/rooms"))
+        .bearer_auth(chat_auth_token)
+        .json(&CreateRoomRequest {
+            name: "BgInspectorRoom".to_string(),
+            description: String::new(),
+            default_agent_name: Some("Worker".to_string()),
+            default_agent_role: Some("执行者".to_string()),
+            default_agent_persona: Some("You are @Worker.".to_string()),
+            default_agent_model: Some("gpt-4.1-mini".to_string()),
+            reasoning_effort: None,
+            reasoning_summary: None,
+            web_search: None,
+            prompt_hint: None,
+            node_id: Some("node-bg-insp".to_string()),
+            workspace_path: Some(ws_root.to_string_lossy().to_string()),
+            room_prompts: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let room_id = created_room.room.room_id.clone();
+    let agent_id = created_room.agents[0].agent_id.clone();
+
+    let send_resp = http
+        .post(format!("{chat_base}/api/v1/rooms/{room_id}/messages"))
+        .bearer_auth(chat_auth_token)
+        .json(&PostMessageRequest {
+            sender_name: "Human".to_string(),
+            content: "@Worker 启动后台任务".to_string(),
+            mentions: vec!["Worker".to_string()],
+            visible_to: vec![],
+            reply_to_seq: None,
+            is_realtime: false,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(send_resp.status().as_u16(), 201);
+
+    let mut finished = false;
+    for _ in 0..80 {
+        let detail: RoomDetailResponse = http
+            .get(format!("{chat_base}/api/v1/rooms/{room_id}"))
+            .bearer_auth(chat_auth_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if detail
+            .messages
+            .iter()
+            .any(|m| m.content.contains("已在后台启动长任务"))
+            && detail
+                .agents
+                .iter()
+                .all(|a| a.runtime_state == AgentRuntimeState::Idle)
+        {
+            finished = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(finished, "agent should start bg process and return idle");
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 1. Agent Inspector must include live `background_processes`
+    let inspector: InspectorResponse = http
+        .get(format!("{chat_base}/api/v1/agents/{agent_id}/inspector"))
+        .bearer_auth(chat_auth_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(inspector.background_processes.node_online);
+    assert_eq!(inspector.background_processes.processes.len(), 1);
+    let proc0 = &inspector.background_processes.processes[0];
+    assert_eq!(proc0.command, "sleep 30");
+    assert_eq!(proc0.phase, ManagedProcessPhase::Running);
+    assert_eq!(proc0.lifecycle, ProcessLifecycle::Session);
+    assert!(proc0.duration_ms >= 50);
+
+    // 2. Direct processes endpoint returns the same running process
+    let procs_resp: ListSessionProcessesResponse = http
+        .get(format!("{chat_base}/api/v1/agents/{agent_id}/processes"))
+        .bearer_auth(chat_auth_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(procs_resp.processes.len(), 1);
+    assert_eq!(procs_resp.processes[0].process_id, proc0.process_id);
+
+    // 3. Manually stop via chatroom-server HTTP endpoint
+    let stop_resp: StopAgentProcessResponse = http
+        .post(format!(
+            "{chat_base}/api/v1/agents/{agent_id}/processes/{}/stop",
+            proc0.process_id
+        ))
+        .bearer_auth(chat_auth_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(stop_resp.stop_result.ok);
+    assert_eq!(
+        stop_resp.stop_result.process.as_ref().map(|p| p.phase),
+        Some(ManagedProcessPhase::Killed)
+    );
+    assert_eq!(stop_resp.background_processes.processes.len(), 1);
+    assert_eq!(
+        stop_resp.background_processes.processes[0].phase,
+        ManagedProcessPhase::Killed
+    );
+
+    // 4. Flow log records manual stop
+    let detail_after: RoomDetailResponse = http
+        .get(format!("{chat_base}/api/v1/rooms/{room_id}"))
+        .bearer_auth(chat_auth_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        detail_after
+            .flow_logs
+            .iter()
+            .any(|l| l.status.contains("手动停止后台进程")),
+        "flow_logs should record manual stop: {:?}",
+        detail_after.flow_logs
+    );
+
+    cancel.cancel();
+}
+

@@ -134,6 +134,14 @@ pub fn build_chat_router(state: ChatServerState) -> Router {
             get(handle_get_agent_queues),
         )
         .route(
+            "/api/v1/agents/{agent_id}/processes",
+            get(handle_get_agent_processes),
+        )
+        .route(
+            "/api/v1/agents/{agent_id}/processes/{process_id}/stop",
+            post(handle_stop_agent_process),
+        )
+        .route(
             "/api/v1/agents/{agent_id}/queue/{queue_id}/withdraw",
             post(handle_withdraw_queued_message),
         )
@@ -990,25 +998,39 @@ async fn handle_get_inspector(
         .map(SessionId::new)
         .unwrap_or_else(|| agent.active_session_id.clone());
 
-    let session = state
-        .coordinator
-        .ragents_client
-        .get_session(&selected_session_id)
-        .await
-        .ok()
-        .flatten();
-    let context = state
-        .coordinator
-        .ragents_client
-        .get_session_context_with_options(&selected_session_id, ContentFetchMode::View, false)
-        .await
-        .ok();
-    let mut events = state
-        .coordinator
-        .ragents_client
-        .read_events_with_mode(Some(&selected_session_id), 0, ContentFetchMode::View)
-        .await
-        .unwrap_or_default();
+    let (session_res, context_res, events_res, bg_procs_res) = tokio::join!(
+        state
+            .coordinator
+            .ragents_client
+            .get_session(&selected_session_id),
+        state
+            .coordinator
+            .ragents_client
+            .get_session_context_with_options(&selected_session_id, ContentFetchMode::View, false),
+        state.coordinator.ragents_client.read_events_with_mode(
+            Some(&selected_session_id),
+            0,
+            ContentFetchMode::View
+        ),
+        state
+            .coordinator
+            .ragents_client
+            .list_session_processes(&selected_session_id),
+    );
+    let session = session_res.ok().flatten();
+    let context = context_res.ok();
+    let mut events = events_res.unwrap_or_default();
+    let pinned_node_id = match &agent.scheduling {
+        SchedulingMode::Pinned { node_id, .. } => Some(node_id.clone()),
+        SchedulingMode::Floating { .. } => None,
+    };
+    let background_processes = bg_procs_res.unwrap_or_else(|e| ListSessionProcessesResponse {
+        session_id: selected_session_id.clone(),
+        node_id: pinned_node_id,
+        node_online: false,
+        processes: Vec::new(),
+        error: Some(e.to_string()),
+    });
 
     let mut pending_permissions = Vec::new();
     if let Some(ref act_id) = agent.active_activation_id {
@@ -1074,6 +1096,7 @@ async fn handle_get_inspector(
         message_queues,
         permission_summary,
         schedules,
+        background_processes,
     }))
 }
 
@@ -1259,6 +1282,104 @@ async fn handle_get_agent_queues(
     Ok(Json(
         state.coordinator.build_agent_message_queues(&agent).await,
     ))
+}
+
+async fn handle_get_agent_processes(
+    State(state): State<ChatServerState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<String>,
+    Query(query): Query<InspectorQuery>,
+) -> Result<Json<ListSessionProcessesResponse>, ChatApiError> {
+    let principal = verify_user_auth(&state, &headers)?;
+    let agent = state
+        .coordinator
+        .store
+        .get_agent(&agent_id)?
+        .ok_or_else(|| ChatApiError::Http(StatusCode::NOT_FOUND, "agent not found".into()))?;
+    verify_room_access(&state, &principal, &agent.room_id)?;
+    let target_session_id = query
+        .session_id
+        .filter(|s| !s.trim().is_empty())
+        .map(SessionId::new)
+        .unwrap_or_else(|| agent.active_session_id.clone());
+    let resp = state
+        .coordinator
+        .ragents_client
+        .list_session_processes(&target_session_id)
+        .await
+        .map_err(|e| ChatApiError::Http(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(resp))
+}
+
+async fn handle_stop_agent_process(
+    State(state): State<ChatServerState>,
+    headers: HeaderMap,
+    Path((agent_id, process_id)): Path<(String, String)>,
+    Query(query): Query<InspectorQuery>,
+) -> Result<Json<StopAgentProcessResponse>, ChatApiError> {
+    let principal = verify_user_auth(&state, &headers)?;
+    let agent = state
+        .coordinator
+        .store
+        .get_agent(&agent_id)?
+        .ok_or_else(|| ChatApiError::Http(StatusCode::NOT_FOUND, "agent not found".into()))?;
+    verify_room_access(&state, &principal, &agent.room_id)?;
+    let target_session_id = query
+        .session_id
+        .filter(|s| !s.trim().is_empty())
+        .map(SessionId::new)
+        .unwrap_or_else(|| agent.active_session_id.clone());
+
+    let stop_result = state
+        .coordinator
+        .ragents_client
+        .stop_session_process(&target_session_id, &process_id)
+        .await
+        .map_err(|e| ChatApiError::Http(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    if !stop_result.ok {
+        return Err(ChatApiError::Http(
+            StatusCode::CONFLICT,
+            stop_result
+                .error
+                .clone()
+                .unwrap_or_else(|| format!("停止进程 {process_id} 失败")),
+        ));
+    }
+
+    let phase_label = stop_result
+        .process
+        .as_ref()
+        .map(|p| format!("{:?}", p.phase))
+        .unwrap_or_else(|| "stopped".to_string());
+    state.coordinator.emit_flow_status(
+        &agent.room_id,
+        format!(
+            "[🛑 手动停止后台进程] @{} 停止进程 {} (phase={})",
+            agent.name, process_id, phase_label
+        ),
+    );
+
+    let pinned_node_id = match &agent.scheduling {
+        SchedulingMode::Pinned { node_id, .. } => Some(node_id.clone()),
+        SchedulingMode::Floating { .. } => None,
+    };
+    let background_processes = state
+        .coordinator
+        .ragents_client
+        .list_session_processes(&target_session_id)
+        .await
+        .unwrap_or_else(|e| ListSessionProcessesResponse {
+            session_id: target_session_id,
+            node_id: pinned_node_id,
+            node_online: false,
+            processes: Vec::new(),
+            error: Some(e.to_string()),
+        });
+
+    Ok(Json(StopAgentProcessResponse {
+        stop_result,
+        background_processes,
+    }))
 }
 
 async fn handle_withdraw_queued_message(

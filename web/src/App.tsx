@@ -72,6 +72,9 @@ function mergeInspectorSnapshot(
   const sameBatches =
     JSON.stringify(prev.context?.local_batches) ===
     JSON.stringify(next.context?.local_batches);
+  const sameBgProcesses =
+    JSON.stringify(prev.background_processes) ===
+    JSON.stringify(next.background_processes);
 
   return {
     ...next,
@@ -91,6 +94,9 @@ function mergeInspectorSnapshot(
       ? prev.permission_summary
       : next.permission_summary,
     schedules: sameSchedules ? prev.schedules : next.schedules,
+    background_processes: sameBgProcesses
+      ? prev.background_processes
+      : next.background_processes,
   };
 }
 
@@ -468,6 +474,7 @@ export const App: React.FC = () => {
           rules: [],
         },
         schedules: snap.schedules || [],
+        background_processes: snap.background_processes || undefined,
       };
       inspectedAgentIdRef.current = snap.agent.agent_id;
       inspectedSessionIdRef.current = sessionId;
@@ -492,6 +499,27 @@ export const App: React.FC = () => {
         setInspectorSnap((prev) =>
           prev && prev.agent.agent_id === agentId
             ? { ...prev, message_queues: queues }
+            : prev
+        );
+      } catch {
+        // Ignore transient fetch errors during SSE refresh
+      }
+    },
+    [apiFetch]
+  );
+
+  const refreshInspectorProcesses = useCallback(
+    async (agentId: string, sessionId: string | null = null) => {
+      if (!inspectorColumnOpenRef.current) return;
+      if (inspectedAgentIdRef.current !== agentId) return;
+      try {
+        const q = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
+        const procs = await apiFetch(
+          `/api/v1/agents/${encodeURIComponent(agentId)}/processes${q}`
+        );
+        setInspectorSnap((prev) =>
+          prev && prev.agent.agent_id === agentId
+            ? { ...prev, background_processes: procs }
             : prev
         );
       } catch {
@@ -631,6 +659,13 @@ export const App: React.FC = () => {
               appendContextItems(ev.items, env.created_at);
             }
           } else if (
+            evType === 'background_process_started' ||
+            evType === 'background_process_exited'
+          ) {
+            if (inspectorColumnOpenRef.current) {
+              void refreshInspectorProcesses(agentId, sessionId);
+            }
+          } else if (
             evType === 'session_compacted' ||
             evType === 'permission_requested' ||
             evType === 'permission_resolved' ||
@@ -655,6 +690,7 @@ export const App: React.FC = () => {
     },
     [
       liveStreamStore,
+      refreshInspectorProcesses,
       refreshInspectorQueues,
       refreshInspectorSnapshot,
       scheduleInspectorRefresh,
@@ -1456,6 +1492,32 @@ export const App: React.FC = () => {
     [apiFetch]
   );
 
+  const handleStopBackgroundProcess = useCallback(
+    async (
+      agentId: string,
+      processId: string,
+      sessionId: string | null = null
+    ) => {
+      const q = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
+      const res = await apiFetch(
+        `/api/v1/agents/${encodeURIComponent(agentId)}/processes/${encodeURIComponent(
+          processId
+        )}/stop${q}`,
+        { method: 'POST' }
+      );
+      if (res?.background_processes) {
+        setInspectorSnap((prev) =>
+          prev && prev.agent.agent_id === agentId
+            ? { ...prev, background_processes: res.background_processes }
+            : prev
+        );
+      } else {
+        await refreshInspectorProcesses(agentId, sessionId);
+      }
+    },
+    [apiFetch, refreshInspectorProcesses]
+  );
+
   const handleWithdrawPendingPoolMessage = useCallback(
     async (msgSeq: number) => {
       if (!currentRoomId) return;
@@ -1828,6 +1890,8 @@ export const App: React.FC = () => {
         onRunScheduleNow={handleRunScheduleNow}
         onDeleteSchedule={handleDeleteSchedule}
         onWithdrawQueuedMessage={handleWithdrawQueuedMessage}
+        onRefreshProcesses={refreshInspectorProcesses}
+        onStopBackgroundProcess={handleStopBackgroundProcess}
       />
 
       {/* 4. Modals */}
