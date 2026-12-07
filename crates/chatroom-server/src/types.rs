@@ -777,6 +777,8 @@ pub struct ApproveAgentPermissionRequest {
     pub decision: PermissionDecision,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub override_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

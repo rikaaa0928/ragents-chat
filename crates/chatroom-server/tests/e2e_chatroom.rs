@@ -3192,3 +3192,287 @@ async fn test_agent_inspector_background_processes_list_and_manual_stop() {
     cancel.cancel();
 }
 
+struct DenyMessageModelBackend {
+    step: AtomicUsize,
+    target_path: String,
+    captured_tool_outputs: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl ModelBackend for DenyMessageModelBackend {
+    async fn create_response(
+        &self,
+        _endpoint: &ModelEndpointConfig,
+        request: CreateResponseBody,
+    ) -> Result<ResponseResource, CoreError> {
+        if let Some(openresponses_rust::Input::Items(items)) = &request.input {
+            let mut out = self.captured_tool_outputs.lock().unwrap();
+            for item in items {
+                if let Item::FunctionCallOutput { output, .. } = item {
+                    if let Ok(serde_json::Value::String(text)) = serde_json::to_value(output) {
+                        out.push(text);
+                    }
+                }
+            }
+        }
+
+        let n = self.step.fetch_add(1, Ordering::SeqCst);
+        match n {
+            0 => Ok(make_openresponses_resource(
+                "resp_deny_msg_1",
+                "gpt-4.1-mini",
+                vec![Item::FunctionCall {
+                    id: Some("fc_read_ext".into()),
+                    call_id: "call_read_ext".into(),
+                    name: "read_file".into(),
+                    arguments: json!({
+                        "path": self.target_path,
+                    })
+                    .to_string(),
+                    status: Some(FunctionCallStatus::Completed),
+                }],
+                None,
+            )),
+            1 => Ok(make_openresponses_resource(
+                "resp_deny_msg_2",
+                "gpt-4.1-mini",
+                vec![Item::FunctionCall {
+                    id: Some("fc_speak_deny".into()),
+                    call_id: "call_speak_deny".into(),
+                    name: "chatroom_speak".into(),
+                    arguments: json!({
+                        "content": "已收到拒绝说明，不再读取该私有路径。",
+                    })
+                    .to_string(),
+                    status: Some(FunctionCallStatus::Completed),
+                }],
+                None,
+            )),
+            _ => Ok(make_openresponses_resource(
+                "resp_deny_msg_3",
+                "gpt-4.1-mini",
+                vec![Item::assistant_message("已完成汇报。")],
+                None,
+            )),
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_approve_permission_deny_with_optional_message_e2e() {
+    let file_editor_wasm_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../ragents/extensions/file_editor/target/wasm32-wasip2/release/ragent_file_editor_extension.wasm");
+    if !file_editor_wasm_path.exists() {
+        return;
+    }
+
+    let cancel = CancellationToken::new();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws_root = tmp.path().join("ws");
+    let external_dir = tmp.path().join("private_other");
+    std::fs::create_dir_all(&ws_root).unwrap();
+    std::fs::create_dir_all(&external_dir).unwrap();
+    let secret_file = external_dir.join("secret.txt");
+    std::fs::write(&secret_file, "classified").unwrap();
+
+    let ragents_token = "ragents-deny-msg-token";
+    let mut exts = ApiServerExtensions::new();
+    exts.add_authn(Arc::new(StaticTokenAuthnPlugin::new(ragents_token)));
+
+    let api_store = SqliteStore::open_in_memory().unwrap();
+    let apiserver_state =
+        ApiServerState::new(api_store, DEFAULT_LEASE_TTL_MS).with_extensions(exts);
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = serve_tcp(api_listener, apiserver_state, cancel.clone())
+        .await
+        .unwrap();
+    let ragents_url = format!("http://{api_addr}");
+
+    let mut models = BTreeMap::new();
+    models.insert(
+        "gpt-4.1-mini".to_string(),
+        LocalModelConfig {
+            base_url: "http://127.0.0.1:9/v1".to_string(),
+            api_key: Some("sk-test".to_string()),
+            api_key_env: None,
+            extra_headers: BTreeMap::new(),
+            default_temperature: Some(0.0),
+            default_max_output_tokens: Some(1024),
+        },
+    );
+
+    let mut allowed_dirs = default_allowed_workspace_dirs();
+    allowed_dirs.push(ws_root.clone());
+
+    let captured_tool_outputs = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let daemon_cfg = DaemonConfig {
+        node_id: NodeId::new("node-deny-msg"),
+        server_url: ragents_url.clone(),
+        auth_token: Some(ragents_token.to_string()),
+        executor_mode: ExecutorMode::InProcess,
+        max_concurrent_runners: 4,
+        max_turns: None,
+        default_system_prompt: "You are a helpful agent.".to_string(),
+        default_model: Some("gpt-4.1-mini".to_string()),
+        temp_root_dir: tmp.path().join("daemon_tmp"),
+        extensions_dir: chatroom_wasm_path().parent().unwrap().to_path_buf(),
+        allowed_workspace_dirs: allowed_dirs,
+        labels: BTreeMap::new(),
+        auto_discover_models: false,
+        use_cluster_models: true,
+        models,
+        extensions: vec![ExtensionSpec {
+            name: "file_editor".to_string(),
+            path: file_editor_wasm_path.to_string_lossy().to_string(),
+            enabled: true,
+            config: json!({}),
+            allowed_dirs: vec![],
+            filter_env: vec![],
+        }],
+        interceptors: vec![],
+        default_permissions: PermissionPolicyLayer::default(),
+    };
+    let daemon = AgentDaemon::new(daemon_cfg).with_model_backend(Arc::new(
+        DenyMessageModelBackend {
+            step: AtomicUsize::new(0),
+            target_path: secret_file.to_string_lossy().to_string(),
+            captured_tool_outputs: captured_tool_outputs.clone(),
+        },
+    ));
+    daemon.start(cancel.clone()).await.unwrap();
+
+    let chat_auth_token = "chat-deny-msg-secret";
+    let chat_store = ChatroomStore::open_in_memory("gpt-4.1-mini", vec![]).unwrap();
+    let chat_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let chat_local_addr = chat_listener.local_addr().unwrap();
+    let callback_base_url = format!("http://{chat_local_addr}");
+
+    let ragents_client =
+        RagentsClient::new(ragents_url).with_auth_token(Some(ragents_token.to_string()));
+    let coordinator =
+        RoomCoordinator::new(chat_store.clone(), ragents_client.clone(), callback_base_url);
+    let chat_state = ChatServerState::new(coordinator.clone(), Some(chat_auth_token.to_string()));
+    let chat_addr = serve_chat_tcp(chat_listener, chat_state, cancel.clone())
+        .await
+        .unwrap();
+    let chat_base = format!("http://{chat_addr}");
+    let http = reqwest::Client::new();
+
+    let created_room: RoomDetailResponse = http
+        .post(format!("{chat_base}/api/v1/rooms"))
+        .bearer_auth(chat_auth_token)
+        .json(&CreateRoomRequest {
+            name: "DenyMsgRoom".to_string(),
+            description: String::new(),
+            default_agent_name: Some("Reader".to_string()),
+            default_agent_role: Some("调研员".to_string()),
+            default_agent_persona: Some("You are @Reader.".to_string()),
+            default_agent_model: Some("gpt-4.1-mini".to_string()),
+            reasoning_effort: None,
+            reasoning_summary: None,
+            web_search: None,
+            prompt_hint: None,
+            node_id: Some("node-deny-msg".to_string()),
+            workspace_path: Some(ws_root.to_string_lossy().to_string()),
+            room_prompts: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let room_id = created_room.room.room_id.clone();
+    let agent_id = created_room.agents[0].agent_id.clone();
+
+    let send_resp = http
+        .post(format!("{chat_base}/api/v1/rooms/{room_id}/messages"))
+        .bearer_auth(chat_auth_token)
+        .json(&PostMessageRequest {
+            sender_name: "Human".to_string(),
+            content: "@Reader 请读一下外部文件".to_string(),
+            mentions: vec!["Reader".to_string()],
+            visible_to: vec![],
+            reply_to_seq: None,
+            is_realtime: false,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(send_resp.status().as_u16(), 201);
+
+    // Wait until pending permission appears in agent inspector
+    let mut pending_perm: Option<(String, String)> = None;
+    for _ in 0..80 {
+        let insp: InspectorResponse = http
+            .get(format!("{chat_base}/api/v1/agents/{agent_id}/inspector"))
+            .bearer_auth(chat_auth_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(req) = insp.pending_permissions.first() {
+            pending_perm = Some((req.activation_id.to_string(), req.id.to_string()));
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    let (act_id, req_id) = pending_perm.expect("pending permission should appear in inspector");
+
+    // Deny with optional suggestion message
+    let approve_resp = http
+        .post(format!("{chat_base}/api/v1/agents/{agent_id}/approve"))
+        .bearer_auth(chat_auth_token)
+        .json(&json!({
+            "activation_id": act_id,
+            "request_id": req_id,
+            "decision": "deny",
+            "override_path": null,
+            "message": "  请改为读取房间共享目录，不要读私人文件  "
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approve_resp.status().as_u16(), 200);
+
+    // Wait for agent to complete activation and speak in chatroom
+    let mut finished = false;
+    for _ in 0..80 {
+        let detail: RoomDetailResponse = http
+            .get(format!("{chat_base}/api/v1/rooms/{room_id}"))
+            .bearer_auth(chat_auth_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if detail
+            .messages
+            .iter()
+            .any(|m| m.content.contains("已收到拒绝说明"))
+            && detail
+                .agents
+                .iter()
+                .all(|a| a.runtime_state == AgentRuntimeState::Idle)
+        {
+            finished = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(finished, "agent should finish after permission denial");
+
+    let outputs = captured_tool_outputs.lock().unwrap().clone();
+    assert!(
+        outputs
+            .iter()
+            .any(|o| o.contains("请改为读取房间共享目录，不要读私人文件")),
+        "tool output forwarded to LLM must contain optional deny message, got: {outputs:?}"
+    );
+
+    cancel.cancel();
+}
+

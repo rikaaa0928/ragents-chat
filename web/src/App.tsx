@@ -1307,10 +1307,13 @@ export const App: React.FC = () => {
       actId: string,
       reqId: string,
       decision: string,
-      overridePath: string | null
+      overridePath: string | null,
+      message?: string | null
     ) => {
       const targetAgentId = inspectedAgentIdRef.current;
       if (!targetAgentId) return;
+      const trimmedMessage =
+        decision === 'deny' ? message?.trim() || null : null;
       await apiFetch(`/api/v1/agents/${targetAgentId}/approve`, {
         method: 'POST',
         body: JSON.stringify({
@@ -1318,6 +1321,7 @@ export const App: React.FC = () => {
           request_id: reqId,
           decision,
           override_path: overridePath,
+          ...(trimmedMessage ? { message: trimmedMessage } : {}),
         }),
       });
       await refreshInspectorSnapshot(targetAgentId, inspectedSessionIdRef.current);

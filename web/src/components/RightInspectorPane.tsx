@@ -617,8 +617,9 @@ interface RightInspectorPaneProps {
     activationId: string,
     requestId: string,
     decision: string,
-    overridePath: string | null
-  ) => void;
+    overridePath: string | null,
+    message?: string | null
+  ) => Promise<void> | void;
   onCancelAgent: (agentId: string) => void;
   onRetryAgent?: (agentId: string) => void;
   onRevokePermissionRule?: (
@@ -694,6 +695,8 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
   const [permExpanded, setPermExpanded] = useState(true);
   const [customPathOpen, setCustomPathOpen] = useState<Record<string, boolean>>({});
   const [permPaths, setPermPaths] = useState<Record<string, string>>({});
+  const [permMessages, setPermMessages] = useState<Record<string, string>>({});
+  const [resolvingPermIds, setResolvingPermIds] = useState<Record<string, boolean>>({});
 
   // Message Queue Panel State (ragent-base 实时队列 & 阻塞队列)
   const [queuePanelOpen, setQueuePanelOpen] = useState(true);
@@ -2453,11 +2456,48 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
                   </div>
 
                   {permExpanded && (
-                    <div className="px-3 pb-3 space-y-2 border-t border-amber-500/25 pt-2 text-xs max-h-[220px] overflow-y-auto">
+                    <div className="px-3 pb-3 space-y-2 border-t border-amber-500/25 pt-2 text-xs max-h-[300px] overflow-y-auto">
                       {inspector.pending_permissions.map((p) => {
                         const actId =
                           p.activation_id || inspectedAgent.active_activation_id || '';
                         const isPathOpen = Boolean(customPathOpen[p.id]);
+                        const isResolving = Boolean(resolvingPermIds[p.id]);
+                        const denyNote = permMessages[p.id] || '';
+                        const hasDenyNote = denyNote.trim().length > 0;
+                        const submitPermissionDecision = async (decision: string) => {
+                          if (isResolving) return;
+                          setResolvingPermIds((prev) => ({ ...prev, [p.id]: true }));
+                          try {
+                            await onResolvePermission(
+                              actId,
+                              p.id,
+                              decision,
+                              permPaths[p.id]?.trim() || null,
+                              decision === 'deny' ? denyNote.trim() || null : null
+                            );
+                            setPermPaths((prev) => {
+                              if (!(p.id in prev)) return prev;
+                              const next = { ...prev };
+                              delete next[p.id];
+                              return next;
+                            });
+                            setPermMessages((prev) => {
+                              if (!(p.id in prev)) return prev;
+                              const next = { ...prev };
+                              delete next[p.id];
+                              return next;
+                            });
+                          } catch (_) {
+                            // Keep user drafts on failure so they can retry without retyping.
+                          } finally {
+                            setResolvingPermIds((prev) => {
+                              if (!(p.id in prev)) return prev;
+                              const next = { ...prev };
+                              delete next[p.id];
+                              return next;
+                            });
+                          }
+                        };
                         return (
                           <div key={p.id} className="space-y-1.5">
                             <div className="font-mono-code text-[11px] bg-[var(--bg-main)] p-2 rounded-lg border border-[var(--border-subtle)] break-all">
@@ -2499,6 +2539,7 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
                                   type="text"
                                   placeholder="例如: /etc/ragents/*"
                                   value={permPaths[p.id] || ''}
+                                  disabled={isResolving}
                                   onChange={(e) =>
                                     setPermPaths((prev) => ({
                                       ...prev,
@@ -2508,6 +2549,33 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
                                   className="mt-1 w-full px-2.5 py-1 rounded-md bg-[var(--bg-main)] border border-[var(--border-default)] text-[11.5px] font-mono-code"
                                 />
                               )}
+                            </div>
+
+                            <div>
+                              <input
+                                type="text"
+                                placeholder="拒绝时可选附带建议或提问（Enter 直接拒绝并发送）"
+                                value={denyNote}
+                                disabled={isResolving}
+                                onChange={(e) =>
+                                  setPermMessages((prev) => ({
+                                    ...prev,
+                                    [p.id]: e.target.value,
+                                  }))
+                                }
+                                onKeyDown={(e) => {
+                                  if (
+                                    e.key === 'Enter' &&
+                                    !e.nativeEvent.isComposing &&
+                                    e.keyCode !== 229 &&
+                                    !isResolving
+                                  ) {
+                                    e.preventDefault();
+                                    void submitPermissionDecision('deny');
+                                  }
+                                }}
+                                className="w-full px-2.5 py-1 rounded-md bg-[var(--bg-main)] border border-[var(--border-default)] text-[11.5px] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-red-400/70"
+                              />
                             </div>
 
                             <div className="flex flex-wrap gap-1.5 pt-0.5">
@@ -2547,31 +2615,24 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
                                 <button
                                   key={btn.key}
                                   title={btn.tip}
-                                  onClick={() =>
-                                    onResolvePermission(
-                                      actId,
-                                      p.id,
-                                      btn.key,
-                                      permPaths[p.id]?.trim() || null
-                                    )
-                                  }
-                                  className="px-2 py-1 rounded-md text-[11px] font-medium bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer transition-colors"
+                                  disabled={isResolving}
+                                  onClick={() => void submitPermissionDecision(btn.key)}
+                                  className="px-2 py-1 rounded-md text-[11px] font-medium bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white cursor-pointer transition-colors"
                                 >
                                   {btn.label}
                                 </button>
                               ))}
                               <button
-                                onClick={() =>
-                                  onResolvePermission(
-                                    actId,
-                                    p.id,
-                                    'deny',
-                                    permPaths[p.id]?.trim() || null
-                                  )
+                                disabled={isResolving}
+                                title={
+                                  hasDenyNote
+                                    ? '拒绝此权限请求，并将输入框中的建议或提问传回给 Agent'
+                                    : '拒绝此权限请求（可在上方输入可选的建议或提问）'
                                 }
-                                className="px-2 py-1 rounded-md text-[11px] font-medium bg-red-600 hover:bg-red-500 text-white cursor-pointer transition-colors"
+                                onClick={() => void submitPermissionDecision('deny')}
+                                className="px-2 py-1 rounded-md text-[11px] font-medium bg-red-600 hover:bg-red-500 disabled:opacity-50 text-white cursor-pointer transition-colors"
                               >
-                                拒绝
+                                {hasDenyNote ? '拒绝并附言' : '拒绝'}
                               </button>
                             </div>
                           </div>

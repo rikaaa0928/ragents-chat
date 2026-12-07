@@ -1557,16 +1557,37 @@ impl RoomCoordinator {
                     }
                 }
             }
-            SessionEvent::PermissionResolved { .. } => {
+            SessionEvent::PermissionResolved {
+                decision, message, ..
+            } => {
                 if let Ok(Some(agent)) = self.store.get_agent_by_session(&env.session_id) {
                     if let Ok(updated) = self.store.update_agent_runtime_state(
                         &agent.agent_id,
                         AgentRuntimeState::Thinking,
                         env.activation_id.clone().or(agent.active_activation_id),
                     ) {
+                        let room_id = updated.room_id.clone();
+                        let agent_id = updated.agent_id.clone();
                         self.emit_room_event(ChatroomEvent::AgentUpdated {
-                            room_id: updated.room_id.clone(),
+                            room_id: room_id.clone(),
                             agent: self.to_agent_public(updated),
+                        });
+                        let activity = match (decision, message.as_deref()) {
+                            (PermissionDecision::Deny, Some(msg)) => {
+                                let snippet: String = msg.chars().take(60).collect();
+                                if msg.chars().count() > 60 {
+                                    format!("🚫 权限已拒绝（附言：{snippet}…）")
+                                } else {
+                                    format!("🚫 权限已拒绝（附言：{snippet}）")
+                                }
+                            }
+                            (PermissionDecision::Deny, None) => "🚫 权限已拒绝".to_string(),
+                            _ => "🔓 权限已放行".to_string(),
+                        };
+                        self.emit_room_event(ChatroomEvent::AgentActivity {
+                            room_id,
+                            agent_id,
+                            activity,
                         });
                     }
                 }

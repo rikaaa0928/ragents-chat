@@ -1175,14 +1175,24 @@ async fn handle_approve_permission(
             ),
         ));
     }
+    let deny_message = if matches!(req.decision, PermissionDecision::Deny) {
+        req.message
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
     let act = state
         .coordinator
         .ragents_client
-        .respond_permission_with_path(
+        .respond_permission_with_options(
             &req.activation_id,
             req.request_id,
             req.decision,
             req.override_path.map(std::path::PathBuf::from),
+            deny_message,
         )
         .await
         .map_err(|e| ChatApiError::Http(StatusCode::BAD_REQUEST, e.to_string()))?;
