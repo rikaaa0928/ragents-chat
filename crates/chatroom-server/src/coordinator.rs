@@ -2880,6 +2880,12 @@ impl RoomCoordinator {
             }
         }
         let cleaned_content = strip_leading_redundant_mentions(&req.content, &mentions);
+        let has_agent_mention = mentions
+            .iter()
+            .any(|m| !m.eq_ignore_ascii_case("Human"));
+        let effective_is_realtime = req.delivery_mode.unwrap_or_default()
+            == ScheduleDeliveryMode::Realtime
+            && has_agent_mention;
 
         // Mark that this agent has spoken in its current turn
         {
@@ -2928,7 +2934,7 @@ impl RoomCoordinator {
                 mentions,
                 visible_to,
                 req.reply_to_seq,
-                false,
+                effective_is_realtime,
                 Some(agent.active_session_id.clone()),
                 agent.active_activation_id.clone(),
             )

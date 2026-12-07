@@ -1,4 +1,4 @@
-use crate::schedule::AgentSchedule;
+use crate::schedule::{AgentSchedule, ScheduleDeliveryMode};
 use chrono::{DateTime, Utc};
 use openresponses_rust::{ReasoningConfig, ReasoningEffort, ReasoningSummary};
 use ragents_protocol::*;
@@ -616,6 +616,8 @@ pub struct InternalAgentSpeakRequest {
     pub visible_to: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_to_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_mode: Option<ScheduleDeliveryMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

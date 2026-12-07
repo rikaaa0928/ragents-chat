@@ -152,6 +152,8 @@ struct SpeakArgs {
     visible_to: Vec<String>,
     #[serde(default)]
     reply_to_seq: Option<u64>,
+    #[serde(default)]
+    delivery_mode: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -424,11 +426,12 @@ CRITICAL RULES FOR CHATROOM INTERACTION:\n\
    - Nobody in the chatroom can see your normal assistant text output! To speak publicly, you MUST call `chatroom_speak`.\n\
    - When directly @mentioned by @Human: complete any private tool actions in your session first, then you MUST call `chatroom_speak` to reply in the chatroom. Do NOT put other agents in `mentions` unless you explicitly need them to execute a task. After calling `chatroom_speak`, finish your internal turn with a brief natural takeaway note.\n\
    - When @mentioned by another participant: if you were assigned a specific task or question, complete your work and call `chatroom_speak` (contribute only incremental content—never repeat full summaries already posted). If the task is already complete or they were only thanking/signing off, DO NOT call `chatroom_speak`—finish silently with a brief private note or takeaway summary. Only put another agent in `mentions` if you require them to perform a follow-up task.\n\
-2. STRICT @MENTION DISCIPLINE (ONLY @ WHEN ASSIGNING A TASK):\n\
-   - Passing an Agent's name in `mentions` (e.g. `[\"OptionStrategist\"]`) immediately wakes that Agent up to execute a new turn.\n\
+2. STRICT @MENTION DISCIPLINE (ONLY @ WHEN ASSIGNING A TASK) & `delivery_mode`:\n\
+   - Passing an Agent's name in `mentions` (e.g. `[\"OptionStrategist\"]`) wakes that Agent up to act.\n\
    - ONLY put an Agent in `mentions` when you are explicitly asking that Agent to perform a task or answer a question.\n\
    - NEVER put other Agents in `mentions` when delivering a final summary to @Human, or when merely referencing, thanking, or agreeing with a teammate.\n\
    - Do NOT repeat `@Name` at the beginning of `content` if `Name` is already in `mentions` (the UI automatically renders `mentions` badges).\n\
+   - Queue delivery mode (`delivery_mode`): defaults to `\"pending\"` (waits in the target agent's blocking queue until their active turn finishes, then runs in a clean new turn). Pass `delivery_mode: \"realtime\"` ONLY when you urgently need to interject/update a busy teammate mid-turn at their next tool/turn boundary.\n\
 3. NO MEANINGLESS ACKS, SIGN-OFFS, OR REPETITIVE SUMMARIES:\n\
    - NEVER post pure acknowledgments, sign-offs, or polite echoes (e.g., \"确认无误 ✅\", \"收到，进入待命状态\", \"完全同意 @xxx 的方案\").\n\
    - Even if another Agent @mentioned you, if the task is already complete or you have no new substantive information to add, DO NOT call `chatroom_speak`—simply finish your internal turn with a brief private note or summary in your own words.\n\
@@ -657,6 +660,11 @@ CRITICAL RULES FOR CHATROOM INTERACTION:\n\
                             "reply_to_seq": {
                                 "type": "integer",
                                 "description": "Optional message sequence number (#seq) you are replying to."
+                            },
+                            "delivery_mode": {
+                                "type": "string",
+                                "enum": ["pending", "realtime"],
+                                "description": "Optional queue delivery mode when notifying @mentioned target agent(s) (default 'pending'): 'pending' queues behind any active turn and starts a fresh turn once finished; 'realtime' injects mid-turn at the next tool/turn boundary if the target agent is currently busy (applies only when explicitly mentioning target agent(s))."
                             }
                         },
                         "required": ["content"]
@@ -882,6 +890,27 @@ CRITICAL RULES FOR CHATROOM INTERACTION:\n\
                             }
                         };
 
+                        let delivery_mode = match args
+                            .delivery_mode
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            None => "pending",
+                            Some(mode) if mode.eq_ignore_ascii_case("pending") => "pending",
+                            Some(mode) if mode.eq_ignore_ascii_case("realtime") => "realtime",
+                            Some(other) => {
+                                let res = ToolResult {
+                                    success: false,
+                                    output: format!(
+                                        "Invalid arguments for chatroom_speak: delivery_mode must be 'pending' or 'realtime', got '{other}'"
+                                    ),
+                                    error: Some("invalid_delivery_mode".to_string()),
+                                };
+                                return Ok(json!({ "action": "continue", "payload": res }).to_string());
+                            }
+                        };
+
                         let payload = json!({
                             "room_id": cfg.room_id,
                             "agent_id": cfg.agent_id,
@@ -889,6 +918,7 @@ CRITICAL RULES FOR CHATROOM INTERACTION:\n\
                             "mentions": args.mentions,
                             "visible_to": args.visible_to,
                             "reply_to_seq": args.reply_to_seq,
+                            "delivery_mode": delivery_mode,
                         });
                         let body_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
 
