@@ -61,7 +61,25 @@ pub struct ManagerSettings {
     pub default_extensions: Vec<ExtensionSpec>,
     pub idle_peek_debounce_ms: u64,
     pub max_agent_relay_depth: u32,
+    #[serde(default = "default_room_lock_secs")]
+    pub default_agent_room_lock_secs: u64,
+    #[serde(default = "default_join_context_limit")]
+    pub default_agent_join_context_limit: u32,
+    #[serde(default = "default_room_page_size")]
+    pub default_room_page_size: u32,
     pub updated_at: DateTime<Utc>,
+}
+
+pub fn default_room_lock_secs() -> u64 {
+    3600
+}
+
+pub fn default_join_context_limit() -> u32 {
+    10
+}
+
+pub fn default_room_page_size() -> u32 {
+    50
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -86,6 +104,12 @@ pub struct UpdateManagerSettingsRequest {
     pub idle_peek_debounce_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_agent_relay_depth: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_agent_room_lock_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_agent_join_context_limit: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_room_page_size: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,9 +236,28 @@ pub struct RoomDetailResponse {
     pub agents: Vec<RoomAgentPublic>,
     pub messages: Vec<RoomMessage>,
     #[serde(default)]
+    pub has_earlier_messages: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earliest_loaded_seq: Option<u64>,
+    #[serde(default)]
+    pub total_messages: u64,
+    #[serde(default)]
     pub flow_logs: Vec<RoomFlowLogEntry>,
     #[serde(default)]
     pub pending_pool: RoomPendingPoolResponse,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomMessagesPageResponse {
+    pub room_id: String,
+    pub messages: Vec<RoomMessage>,
+    pub has_earlier: bool,
+    pub has_later: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub earliest_seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_seq: Option<u64>,
+    pub total_messages: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -225,6 +268,12 @@ pub struct RoomPendingPoolAgentStatus {
     pub last_delivered_seq: u64,
     pub unread_count: u64,
     pub countable_unread_count: u64,
+    #[serde(default)]
+    pub is_locked_elsewhere: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_room_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_locked_until: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -342,6 +391,30 @@ impl AgentRuntimeState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentKind {
+    #[default]
+    Standard,
+    RoomManager,
+}
+
+impl AgentKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::RoomManager => "room_manager",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "room_manager" => Self::RoomManager,
+            _ => Self::Standard,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionChainEntry {
     pub generation: u32,
@@ -350,13 +423,63 @@ pub struct SessionChainEntry {
     pub compaction_session_id: Option<SessionId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tokens_before: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition_reason: Option<String>,
     pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomMembership {
+    pub room_id: String,
+    pub agent_id: String,
+    pub member_order: i64,
+    pub joined_at_seq: u64,
+    pub initial_context_limit: u32,
+    pub initial_context_synced: bool,
+    pub last_delivered_seq: u64,
+    pub joined_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentRoomMembershipBadge {
+    pub room_id: String,
+    pub room_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
+    pub member_order: i64,
+    pub last_delivered_seq: u64,
+    pub room_last_seq: u64,
+    pub unread_count: u64,
+    pub waiting_mention_count: u64,
+    pub is_active_room: bool,
+    pub initial_context_limit: u32,
+    pub initial_context_synced: bool,
+    pub joined_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomAgent {
     pub agent_id: String,
+    /// Room context ID (for room-scoped calls, the membership's `room_id`; otherwise `active_room_id` or `scope_room_id`).
     pub room_id: String,
+    #[serde(default)]
+    pub agent_kind: AgentKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_room_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_room_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_lock_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_locked_until: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_handoff_room_id: Option<String>,
     pub name: String,
     pub role_title: String,
     pub avatar: String,
@@ -381,6 +504,38 @@ pub struct RoomAgent {
     pub agent_secret_token: String,
     pub created_by: String,
     pub created_at: DateTime<Utc>,
+}
+
+impl RoomAgent {
+    pub fn is_manager(&self) -> bool {
+        self.agent_kind == AgentKind::RoomManager
+    }
+
+    pub fn display_name(&self) -> String {
+        if self.is_manager() {
+            "Manager".to_string()
+        } else {
+            self.name.clone()
+        }
+    }
+
+    pub fn is_locked_at(&self, now: DateTime<Utc>) -> bool {
+        if self.is_manager() {
+            return true;
+        }
+        self.active_room_id.is_some()
+            && self
+                .room_locked_until
+                .map(|until| until > now)
+                .unwrap_or(false)
+    }
+
+    pub fn is_locked_in_room(&self, room_id: &str, now: DateTime<Utc>) -> bool {
+        if self.is_manager() {
+            return self.scope_room_id.as_deref() == Some(room_id) || self.room_id == room_id;
+        }
+        self.active_room_id.as_deref() == Some(room_id) && self.is_locked_at(now)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -428,7 +583,28 @@ pub struct AgentMessageQueueSnapshot {
 pub struct RoomAgentPublic {
     pub agent_id: String,
     pub room_id: String,
+    #[serde(default)]
+    pub agent_kind: AgentKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_room_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_room_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_room_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_lock_secs: Option<u64>,
+    #[serde(default)]
+    pub effective_room_lock_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_locked_until: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub is_locked: bool,
+    #[serde(default)]
+    pub is_locked_here: bool,
+    #[serde(default)]
+    pub is_free: bool,
     pub name: String,
+    pub display_name: String,
     pub role_title: String,
     pub avatar: String,
     pub persona_prompt: String,
@@ -453,16 +629,35 @@ pub struct RoomAgentPublic {
     pub token_usage: AgentTokenUsage,
     #[serde(default)]
     pub active_schedule_count: u32,
+    #[serde(default)]
+    pub waiting_here_count: u64,
+    #[serde(default)]
+    pub joined_rooms: Vec<AgentRoomMembershipBadge>,
     pub created_by: String,
     pub created_at: DateTime<Utc>,
 }
 
 impl From<RoomAgent> for RoomAgentPublic {
     fn from(a: RoomAgent) -> Self {
+        let now = Utc::now();
+        let is_locked = a.is_locked_at(now);
+        let is_locked_here = a.is_locked_in_room(&a.room_id, now);
+        let display_name = a.display_name();
         Self {
             agent_id: a.agent_id,
             room_id: a.room_id,
+            agent_kind: a.agent_kind,
+            scope_room_id: a.scope_room_id,
+            active_room_id: a.active_room_id,
+            active_room_name: None,
+            room_lock_secs: a.room_lock_secs,
+            effective_room_lock_secs: a.room_lock_secs.unwrap_or_else(default_room_lock_secs),
+            room_locked_until: a.room_locked_until,
+            is_locked,
+            is_locked_here,
+            is_free: !is_locked,
             name: a.name,
+            display_name,
             role_title: a.role_title,
             avatar: a.avatar,
             persona_prompt: a.persona_prompt,
@@ -480,6 +675,8 @@ impl From<RoomAgent> for RoomAgentPublic {
             active_activation_id: a.active_activation_id,
             token_usage: AgentTokenUsage::default(),
             active_schedule_count: 0,
+            waiting_here_count: 0,
+            joined_rooms: Vec::new(),
             created_by: a.created_by,
             created_at: a.created_at,
         }
@@ -507,6 +704,23 @@ pub struct CreateAgentRequest {
     pub node_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_lock_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_context_limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttachAgentToRoomRequest {
+    pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_context_limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReleaseAgentLockRequest {
+    #[serde(default)]
+    pub cancel_active: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -523,6 +737,8 @@ pub struct PatchAgentRequest {
     pub web_search: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_hint: Option<bool>,
+    #[serde(default)]
+    pub room_lock_secs: Option<Option<u64>>,
 }
 
 fn default_avatar() -> String {
@@ -607,6 +823,7 @@ fn default_human_name() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InternalAgentSpeakRequest {
+    #[serde(default)]
     pub room_id: String,
     pub agent_id: String,
     pub content: String,
@@ -648,6 +865,7 @@ pub struct InternalManagerRoomInfoRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InternalRoomPromptRequest {
+    #[serde(default)]
     pub room_id: String,
     pub agent_id: String,
     pub action: String,
@@ -657,6 +875,46 @@ pub struct InternalRoomPromptRequest {
     pub index: Option<usize>,
     #[serde(default)]
     pub expected_version: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InternalEnterRoomRequest {
+    pub agent_id: String,
+    pub room: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InternalSearchMessagesRequest {
+    pub agent_id: String,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub sender_name: Option<String>,
+    #[serde(default)]
+    pub start_time: Option<String>,
+    #[serde(default)]
+    pub end_time: Option<String>,
+    #[serde(default)]
+    pub page: Option<u32>,
+    #[serde(default)]
+    pub page_size: Option<u32>,
+    #[serde(default)]
+    pub sort: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InternalRoomContextRequest {
+    pub agent_id: String,
+    #[serde(default)]
+    pub before_seq: Option<u64>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub start_seq: Option<u64>,
+    #[serde(default)]
+    pub end_seq: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -675,8 +933,14 @@ pub enum ChatroomEvent {
         room_id: String,
         agent: RoomAgentPublic,
     },
+    GlobalAgentUpdated {
+        agent: RoomAgentPublic,
+    },
     AgentRemoved {
         room_id: String,
+        agent_id: String,
+    },
+    GlobalAgentRemoved {
         agent_id: String,
     },
     RoomUpdated {

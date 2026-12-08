@@ -827,7 +827,12 @@ impl WorkspaceFsExtension {
             ));
         }
 
-        let pinned_pair = agents.iter().find_map(|a| match &a.scheduling {
+        let active_here: Vec<&crate::types::RoomAgent> = agents
+            .iter()
+            .filter(|a| a.active_room_id.as_deref() == Some(room_id))
+            .collect();
+
+        let pinned_pair = active_here.iter().find_map(|a| match &a.scheduling {
             SchedulingMode::Pinned {
                 node_id,
                 workspace_path,
@@ -851,9 +856,9 @@ impl WorkspaceFsExtension {
             return Ok((NodeId::new(nid_str), eff_ws));
         }
 
-        // Floating room: check if the primary agent's session is already bound to a node,
+        // Floating room: check if an agent active in this room already has a bound node,
         // otherwise pick the first Ready node in the cluster and solidify the binding.
-        if let Some(first_ag) = agents.first() {
+        if let Some(first_ag) = active_here.first() {
             if let Ok(Some(sess)) = self
                 .coordinator
                 .ragents_client

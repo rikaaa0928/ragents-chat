@@ -89,6 +89,7 @@ pub struct AgentSchedule {
 /// to `POST /api/v1/internal/agent-schedule`
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InternalAgentScheduleRequest {
+    #[serde(default)]
     pub room_id: String,
     pub agent_id: String,
     /// `"create" | "list" | "update" | "pause" | "resume" | "delete"`

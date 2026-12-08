@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   PanelLeftClose,
   SquarePen,
@@ -16,22 +16,35 @@ import {
   KeyRound,
   LogOut,
   Trash2,
+  Bot,
+  Lock,
+  Unlock,
+  MessageSquare,
 } from 'lucide-react';
 import {
   RoomListItem,
+  RoomAgent,
   ClusterNode,
   CreateRoomPreset,
   ChatPrincipal,
   UiContribution,
 } from '../types';
+import {
+  getAgentDisplayName,
+  formatLockCountdown,
+} from '../utils/agentDisplay';
 
 interface SidebarProps {
   collapsed: boolean;
   onToggleCollapse: () => void;
   rooms: RoomListItem[];
+  globalAgents: RoomAgent[];
   clusterNodes: ClusterNode[];
   currentRoomId: string | null;
+  inspectedAgentId?: string | null;
   onSelectRoom: (roomId: string) => void;
+  onSelectGlobalAgent: (agentId: string) => void;
+  onReleaseAgentLock: (agentId: string) => void;
   onOpenCreateRoom: (preset?: CreateRoomPreset) => void;
   onOpenManagerSettings: () => void;
   onDeleteNode?: (nodeId: string) => void;
@@ -105,9 +118,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
   collapsed,
   onToggleCollapse,
   rooms,
+  globalAgents,
   clusterNodes,
   currentRoomId,
+  inspectedAgentId = null,
   onSelectRoom,
+  onSelectGlobalAgent,
+  onReleaseAgentLock,
   onOpenCreateRoom,
   onOpenManagerSettings,
   onDeleteNode,
@@ -120,9 +137,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
   theme,
   onToggleTheme,
 }) => {
+  const [sidebarTab, setSidebarTab] = useState<'rooms' | 'agents'>('rooms');
   const [roomsSectionOpen, setRoomsSectionOpen] = useState(true);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [showAllInGroup, setShowAllInGroup] = useState<Record<string, boolean>>({});
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const hasAnyLockedAgent = useMemo(
+    () => globalAgents.some((a) => Boolean(a.is_locked && a.room_locked_until)),
+    [globalAgents]
+  );
+
+  useEffect(() => {
+    if (sidebarTab !== 'agents' || !hasAnyLockedAgent) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [sidebarTab, hasAnyLockedAgent]);
 
   const groupedRooms = useMemo<RoomGroup[]>(() => {
     const map = new Map<string, RoomGroup>();
@@ -249,14 +280,199 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </button>
       </div>
 
+      {/* Segmented Switcher: 房间 / 智能体 */}
+      <div className="px-2.5 pb-1.5 shrink-0">
+        <div className="grid grid-cols-2 gap-1 p-0.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
+          <button
+            type="button"
+            onClick={() => setSidebarTab('rooms')}
+            className={`px-2 py-1 rounded-[9px] text-[11.5px] font-medium flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+              sidebarTab === 'rooms'
+                ? 'bg-[var(--bg-main)] text-[var(--text-primary)] shadow-2xs'
+                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <MessageSquare className="w-3.5 h-3.5 shrink-0" />
+            <span>房间</span>
+            <span className="text-[10px] font-mono-code text-[var(--text-muted)]">
+              {rooms.length}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSidebarTab('agents')}
+            className={`px-2 py-1 rounded-[9px] text-[11.5px] font-medium flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+              sidebarTab === 'agents'
+                ? 'bg-[var(--bg-main)] text-[var(--text-primary)] shadow-2xs'
+                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <Bot className="w-3.5 h-3.5 shrink-0" />
+            <span>智能体</span>
+            <span className="text-[10px] font-mono-code text-[var(--text-muted)]">
+              {globalAgents.length}
+            </span>
+          </button>
+        </div>
+      </div>
+
       {/* Scrollable Navigation Content */}
       <div className="flex-1 min-h-0 overflow-y-auto px-2 py-1 space-y-2">
-        {/* Collapsible Rooms Root Section */}
-        <div>
-          <button
-            onClick={() => setRoomsSectionOpen(!roomsSectionOpen)}
-            className="w-full px-2 py-1.5 flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)] hover:text-[var(--text-secondary)] cursor-pointer"
-          >
+        {sidebarTab === 'agents' ? (
+          <div className="space-y-2 pb-2">
+            <div className="px-2 py-1 flex items-center justify-between text-[10.5px] text-[var(--text-muted)]">
+              <span className="font-semibold uppercase tracking-wider">
+                全局智能体 ({globalAgents.length})
+              </span>
+              <span className="text-[10px]" title="全局列表仅作浏览与调度控制，请在具体房间内创建或邀请智能体">
+                仅在房间内创建
+              </span>
+            </div>
+
+            {globalAgents.length === 0 ? (
+              <div className="px-3 py-8 text-center text-xs text-[var(--text-muted)] space-y-1">
+                <div>暂无全局智能体</div>
+                <div className="text-[11px]">请在具体聊天室中创建或招募专家</div>
+              </div>
+            ) : (
+              globalAgents.map((ag) => {
+                const isInspected = inspectedAgentId === ag.agent_id;
+                const countdown = ag.is_locked
+                  ? formatLockCountdown(ag.room_locked_until, nowMs)
+                  : null;
+                const joinedRooms = ag.joined_rooms || [];
+                const totalUnread = joinedRooms.reduce(
+                  (sum, jr) => sum + (jr.unread_count || 0),
+                  0
+                );
+
+                return (
+                  <div
+                    key={ag.agent_id}
+                    onClick={() => onSelectGlobalAgent(ag.agent_id)}
+                    className={`p-2.5 rounded-xl border cursor-pointer transition-all space-y-2 ${
+                      isInspected
+                        ? 'bg-[var(--bg-active)] border-[var(--border-default)] shadow-2xs'
+                        : 'bg-[var(--bg-main)]/75 border-[var(--border-subtle)] hover:bg-[var(--bg-hover)]'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-1.5">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${
+                            ag.runtime_state === 'thinking'
+                              ? 'bg-blue-500 animate-ping'
+                              : ag.runtime_state === 'waiting_permission'
+                              ? 'bg-amber-500 animate-pulse'
+                              : 'bg-emerald-500'
+                          }`}
+                        />
+                        <span className="text-sm shrink-0">{ag.avatar}</span>
+                        <div className="min-w-0">
+                          <div className="text-[12.5px] font-semibold text-[var(--text-primary)] truncate">
+                            @{getAgentDisplayName(ag)}
+                          </div>
+                          {ag.role_title && (
+                            <div className="text-[10.5px] text-[var(--text-muted)] truncate">
+                              {ag.role_title}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {ag.is_locked ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onReleaseAgentLock(ag.agent_id);
+                          }}
+                          title="手动解除房间锁定，立即进入 Free 状态按优先级接取其他房间待办"
+                          className="px-1.5 py-0.5 rounded-md bg-amber-500/12 hover:bg-amber-500/25 border border-amber-500/30 text-amber-600 dark:text-amber-300 text-[10px] font-medium inline-flex items-center gap-0.5 shrink-0 cursor-pointer"
+                        >
+                          <Unlock className="w-2.5 h-2.5" />
+                          <span>释放</span>
+                        </button>
+                      ) : (
+                        <span className="px-1.5 py-0.5 rounded-md bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 text-[10px] font-medium shrink-0">
+                          Free
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center justify-between gap-1.5 text-[10.5px]">
+                      {ag.is_locked ? (
+                        <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 truncate">
+                          <Lock className="w-3 h-3 shrink-0" />
+                          <span className="truncate">
+                            锁定「{ag.active_room_name || ag.active_room_id || '房间'}」
+                          </span>
+                          {countdown && (
+                            <span className="font-mono-code shrink-0">
+                              {countdown}
+                            </span>
+                          )}
+                        </span>
+                      ) : (
+                        <span className="text-[var(--text-muted)] truncate">
+                          {ag.active_room_name
+                            ? `当前会话: 「${ag.active_room_name}」`
+                            : '待命 · 可随时切入任一已加入房间'}
+                        </span>
+                      )}
+                      {totalUnread > 0 && (
+                        <span className="px-1.5 py-0 rounded-full bg-blue-500/12 text-blue-600 dark:text-blue-400 font-mono-code text-[9.5px] shrink-0">
+                          未读 {totalUnread}
+                        </span>
+                      )}
+                    </div>
+
+                    {joinedRooms.length > 0 && (
+                      <div className="flex flex-wrap gap-1 pt-0.5">
+                        {joinedRooms.map((jr) => (
+                          <button
+                            key={jr.room_id}
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onSelectRoom(jr.room_id);
+                            }}
+                            title={`跳转到房间「${jr.room_name}」`}
+                            className={`px-1.5 py-0.5 rounded-md text-[10px] border inline-flex items-center gap-1 max-w-full cursor-pointer transition-colors ${
+                              jr.is_active_room
+                                ? 'bg-blue-500/10 border-blue-500/35 text-blue-600 dark:text-blue-300 font-medium'
+                                : 'bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                            }`}
+                          >
+                            {jr.is_active_room && (
+                              <span className="w-1.5 h-1.5 rounded-full bg-blue-500 shrink-0" />
+                            )}
+                            <span className="truncate max-w-[115px]">{jr.room_name}</span>
+                            {jr.waiting_mention_count > 0 ? (
+                              <span className="px-1 rounded bg-amber-500 text-black font-mono-code text-[9px] font-bold">
+                                @{jr.waiting_mention_count}
+                              </span>
+                            ) : jr.unread_count > 0 ? (
+                              <span className="font-mono-code text-[9px] text-[var(--text-muted)]">
+                                +{jr.unread_count}
+                              </span>
+                            ) : null}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+        ) : (
+          <div>
+            {/* Collapsible Rooms Root Section */}
+            <button
+              onClick={() => setRoomsSectionOpen(!roomsSectionOpen)}
+              className="w-full px-2 py-1.5 flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)] hover:text-[var(--text-secondary)] cursor-pointer"
+            >
             <span className="flex items-center gap-1.5">
               {roomsSectionOpen ? (
                 <ChevronDown className="w-3.5 h-3.5" />
@@ -485,7 +701,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
               )}
             </div>
           )}
-        </div>
+          </div>
+        )}
       </div>
 
       {/* Cluster Nodes Status Bar */}

@@ -16,7 +16,9 @@ import {
   ClusterModelsResponse,
   CreateRoomPreset,
   SendShortcutMode,
+  RoomAgent,
 } from '../types';
+import { sanitizeRoomPrefixPreview, getAgentDisplayName } from '../utils/agentDisplay';
 
 export type ActiveModalType =
   | null
@@ -36,6 +38,9 @@ interface ModalsProps {
   clusterNodes: ClusterNode[];
   defaultAgentModel: string;
   managerSettings: ManagerSettings;
+  currentRoomName?: string;
+  roomAgents?: RoomAgent[];
+  globalAgents?: RoomAgent[];
   sendShortcutMode: SendShortcutMode;
   onChangeSendShortcutMode: (mode: SendShortcutMode) => void;
   createRoomPreset?: CreateRoomPreset | null;
@@ -43,7 +48,7 @@ interface ModalsProps {
   onSubmitCreateRoom: (payload: {
     name: string;
     description: string;
-    default_agent_name: string;
+    default_agent_name: string | null;
     default_agent_role: string;
     default_agent_persona: string | null;
     default_agent_model: string | null;
@@ -65,7 +70,13 @@ interface ModalsProps {
     reasoning_summary: string | null;
     web_search: boolean | null;
     prompt_hint: boolean | null;
+    room_lock_secs: number | null;
+    initial_context_limit: number | null;
   }) => void;
+  onSubmitAttachAgent?: (
+    agentId: string,
+    initialContextLimit: number | null
+  ) => void;
   onSaveManagerSettings: (settings: ManagerSettings) => void;
 }
 
@@ -79,6 +90,9 @@ export const Modals: React.FC<ModalsProps> = ({
   clusterNodes,
   defaultAgentModel,
   managerSettings,
+  currentRoomName = '',
+  roomAgents = [],
+  globalAgents = [],
   sendShortcutMode,
   onChangeSendShortcutMode,
   createRoomPreset,
@@ -86,6 +100,7 @@ export const Modals: React.FC<ModalsProps> = ({
   onSubmitCreateRoom,
   onSubmitRecruit,
   onSubmitAddAgent,
+  onSubmitAttachAgent,
   onSaveManagerSettings,
 }) => {
   // Auth Modal State
@@ -95,7 +110,7 @@ export const Modals: React.FC<ModalsProps> = ({
   const [roomName, setRoomName] = useState('');
   const [roomDesc, setRoomDesc] = useState('');
   const [roomAdvancedOpen, setRoomAdvancedOpen] = useState(false);
-  const [initAgentName, setInitAgentName] = useState('Assistant');
+  const [initAgentName, setInitAgentName] = useState('');
   const [initAgentRole, setInitAgentRole] = useState('全能 AI 研发助手');
   const [initAgentModel, setInitAgentModel] = useState('');
   const [initAgentPersona, setInitAgentPersona] = useState('');
@@ -113,7 +128,10 @@ export const Modals: React.FC<ModalsProps> = ({
   // Recruit Modal State
   const [recruitText, setRecruitText] = useState('');
 
-  // Manual Add Agent State + Collapsible Reasoning Section
+  // Manual Add Agent State + Invite Existing Global Agent State
+  const [addAgentTab, setAddAgentTab] = useState<'create' | 'invite'>('create');
+  const [selectedInviteAgentId, setSelectedInviteAgentId] = useState('');
+  const [inviteCtxLimit, setInviteCtxLimit] = useState('');
   const [manualName, setManualName] = useState('');
   const [manualRole, setManualRole] = useState('');
   const [manualAvatar, setManualAvatar] = useState('🛠️');
@@ -128,11 +146,18 @@ export const Modals: React.FC<ModalsProps> = ({
   const [manualPromptHint, setManualPromptHint] = useState<
     'default' | 'on' | 'off'
   >('default');
+  const [manualLockSecs, setManualLockSecs] = useState('');
+  const [manualCtxLimit, setManualCtxLimit] = useState('');
 
   // Manager Settings State + Collapsible Prompt Section
   const [mgrDraft, setMgrDraft] = useState<ManagerSettings>(managerSettings);
   const [mgrClusterOpen, setMgrClusterOpen] = useState(false);
   const prevActiveModalRef = useRef<ActiveModalType>(null);
+
+  const unjoinedGlobalAgents = globalAgents.filter(
+    (ga) => !roomAgents.some((ra) => ra.agent_id === ga.agent_id)
+  );
+  const suggestedPrefix = sanitizeRoomPrefixPreview(currentRoomName || 'Room');
 
   useEffect(() => {
     const justOpened = prevActiveModalRef.current !== activeModal;
@@ -149,8 +174,17 @@ export const Modals: React.FC<ModalsProps> = ({
         setInitNodeId('');
         setInitWorkdir('');
       }
+    } else if (activeModal === 'addAgent') {
+      setAddAgentTab('create');
+      const firstAvail = globalAgents.find(
+        (ga) => !roomAgents.some((ra) => ra.agent_id === ga.agent_id)
+      );
+      setSelectedInviteAgentId(firstAvail?.agent_id || '');
+      setInviteCtxLimit('');
+      setManualLockSecs('');
+      setManualCtxLimit('');
     }
-  }, [activeModal, createRoomPreset, managerSettings]);
+  }, [activeModal, createRoomPreset, managerSettings, globalAgents, roomAgents]);
 
   if (!activeModal) return null;
 
@@ -329,12 +363,13 @@ export const Modals: React.FC<ModalsProps> = ({
                     <div className="grid grid-cols-2 gap-2.5">
                       <div>
                         <label className="block text-[11px] text-[var(--text-muted)] mb-1">
-                          初始 Agent 昵称
+                          初始 Agent 昵称（全局唯一）
                         </label>
                         <input
                           type="text"
                           value={initAgentName}
                           onChange={(e) => setInitAgentName(e.target.value)}
+                          placeholder={`自动: ${sanitizeRoomPrefixPreview(roomName || '新协同聊天室')}_Assistant`}
                           className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg-main)] border border-[var(--border-subtle)]"
                         />
                       </div>
@@ -507,7 +542,7 @@ export const Modals: React.FC<ModalsProps> = ({
                   onSubmitCreateRoom({
                     name: roomName.trim() || '新协同聊天室',
                     description: roomDesc.trim(),
-                    default_agent_name: initAgentName.trim() || 'Assistant',
+                    default_agent_name: initAgentName.trim() || null,
                     default_agent_role: initAgentRole.trim() || '全能 AI 研发助手',
                     default_agent_persona: initAgentPersona.trim() || null,
                     default_agent_model: initAgentModel.trim() || null,
@@ -533,6 +568,7 @@ export const Modals: React.FC<ModalsProps> = ({
                   });
                   setRoomName('');
                   setRoomDesc('');
+                  setInitAgentName('');
                   setInitNodeId('');
                   setInitWorkdir('');
                 }}
@@ -594,13 +630,13 @@ export const Modals: React.FC<ModalsProps> = ({
           </div>
         )}
 
-        {/* 4. MANUAL ADD AGENT MODAL */}
+        {/* 4. ADD / INVITE AGENT TO ROOM MODAL */}
         {activeModal === 'addAgent' && (
           <div className="p-5 space-y-4 max-h-[85vh] overflow-y-auto">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-semibold flex items-center gap-2">
                 <Plus className="w-4 h-4 text-emerald-500" />
-                <span>手动添加群内 Agent</span>
+                <span>添加房间成员</span>
               </h3>
               <button
                 onClick={onClose}
@@ -610,6 +646,127 @@ export const Modals: React.FC<ModalsProps> = ({
               </button>
             </div>
 
+            {/* Dual Mode Switcher: Create New vs Invite Existing Global Agent */}
+            <div className="grid grid-cols-2 gap-1 p-0.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-xs">
+              <button
+                type="button"
+                onClick={() => setAddAgentTab('create')}
+                className={`py-1.5 rounded-[9px] font-medium cursor-pointer transition-all ${
+                  addAgentTab === 'create'
+                    ? 'bg-[var(--bg-main)] text-[var(--text-primary)] shadow-2xs'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                新建智能体
+              </button>
+              <button
+                type="button"
+                onClick={() => setAddAgentTab('invite')}
+                className={`py-1.5 rounded-[9px] font-medium cursor-pointer transition-all ${
+                  addAgentTab === 'invite'
+                    ? 'bg-[var(--bg-main)] text-[var(--text-primary)] shadow-2xs'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                邀请已有智能体 ({unjoinedGlobalAgents.length})
+              </button>
+            </div>
+
+            {addAgentTab === 'invite' ? (
+              <div className="space-y-3 text-xs">
+                {unjoinedGlobalAgents.length === 0 ? (
+                  <div className="py-8 px-3 text-center rounded-xl bg-[var(--bg-surface)] border border-dashed border-[var(--border-subtle)] text-[var(--text-muted)] space-y-1">
+                    <div>当前没有可邀请的其他房间智能体</div>
+                    <div className="text-[11px]">
+                      集群中的所有标准智能体都已在本房间内，请切换「新建智能体」。
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div className="space-y-1.5 max-h-60 overflow-y-auto pr-0.5">
+                      {unjoinedGlobalAgents.map((ga) => {
+                        const isSel = selectedInviteAgentId === ga.agent_id;
+                        const dispName = getAgentDisplayName(ga);
+                        return (
+                          <div
+                            key={ga.agent_id}
+                            onClick={() => setSelectedInviteAgentId(ga.agent_id)}
+                            className={`p-2.5 rounded-xl border cursor-pointer transition-all space-y-1 ${
+                              isSel
+                                ? 'bg-[var(--bg-active)] border-emerald-500/60 shadow-2xs'
+                                : 'bg-[var(--bg-surface)] border-[var(--border-subtle)] hover:bg-[var(--bg-hover)]'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)] min-w-0">
+                                <span>{ga.avatar}</span>
+                                <span className="truncate">@{dispName}</span>
+                              </div>
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0 ${
+                                  ga.is_locked
+                                    ? 'bg-amber-500/12 text-amber-600 dark:text-amber-300'
+                                    : 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
+                                }`}
+                              >
+                                {ga.is_locked
+                                  ? `锁定「${ga.active_room_name || '他房'}」`
+                                  : '🕊️ Free'}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
+                              <span className="truncate">{ga.role_title || 'AI 专家'}</span>
+                              <span className="font-mono-code shrink-0">{ga.model}</span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] text-[var(--text-muted)] mb-1">
+                        首次切入本房携带最近消息条数（默认{' '}
+                        {managerSettings.default_agent_join_context_limit ?? 10}）
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={200}
+                        value={inviteCtxLimit}
+                        onChange={(e) => setInviteCtxLimit(e.target.value)}
+                        placeholder={String(
+                          managerSettings.default_agent_join_context_limit ?? 10
+                        )}
+                        className="w-full px-3 py-1.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono-code"
+                      />
+                    </div>
+                  </>
+                )}
+
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    onClick={onClose}
+                    className="px-3.5 py-1.5 rounded-xl bg-[var(--bg-surface)] text-[var(--text-secondary)] text-xs font-medium cursor-pointer"
+                  >
+                    取消
+                  </button>
+                  <button
+                    disabled={!selectedInviteAgentId || unjoinedGlobalAgents.length === 0}
+                    onClick={() => {
+                      if (!selectedInviteAgentId || !onSubmitAttachAgent) return;
+                      const parsedLimit = inviteCtxLimit.trim()
+                        ? Math.max(1, Math.min(200, parseInt(inviteCtxLimit.trim(), 10) || 10))
+                        : null;
+                      onSubmitAttachAgent(selectedInviteAgentId, parsedLimit);
+                    }}
+                    className="px-4 py-1.5 rounded-xl bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)] text-xs font-medium cursor-pointer disabled:opacity-45"
+                  >
+                    邀请入群
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <>
             <div className="space-y-3 text-xs">
               <div className="grid grid-cols-4 gap-2.5">
                 <div>
@@ -624,16 +781,34 @@ export const Modals: React.FC<ModalsProps> = ({
                   />
                 </div>
                 <div className="col-span-3">
-                  <label className="block text-[11px] text-[var(--text-muted)] mb-1">
-                    昵称（用于 @name 点名，不含空格）
-                  </label>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-[11px] text-[var(--text-muted)]">
+                      昵称（全局唯一，禁止 Manager / *-Manager）
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!manualName.startsWith(`${suggestedPrefix}_`)) {
+                          setManualName(`${suggestedPrefix}_${manualName.trim()}`);
+                        }
+                      }}
+                      className="text-[10.5px] text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                    >
+                      + 前缀 {suggestedPrefix}_
+                    </button>
+                  </div>
                   <input
                     type="text"
                     value={manualName}
                     onChange={(e) => setManualName(e.target.value)}
-                    placeholder="例如：Reviewer"
+                    placeholder={`例如：${suggestedPrefix}_Reviewer`}
                     className="w-full px-3 py-1.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)]"
                   />
+                  {/^(manager|.*-manager)$/i.test(manualName.trim()) && (
+                    <div className="mt-1 text-[10.5px] text-rose-500">
+                      不允许使用 Manager 或 *-Manager 作为普通智能体名称
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -805,6 +980,39 @@ export const Modals: React.FC<ModalsProps> = ({
                         </select>
                       </div>
                     </div>
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div>
+                        <label className="block text-[11px] text-[var(--text-muted)] mb-1">
+                          跨房锁定超时 (秒, 留空跟随全局)
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          value={manualLockSecs}
+                          onChange={(e) => setManualLockSecs(e.target.value)}
+                          placeholder={String(
+                            managerSettings.default_agent_room_lock_secs ?? 3600
+                          )}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg-main)] border border-[var(--border-subtle)] font-mono-code"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-[var(--text-muted)] mb-1">
+                          入群初始可见消息条数
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={200}
+                          value={manualCtxLimit}
+                          onChange={(e) => setManualCtxLimit(e.target.value)}
+                          placeholder={String(
+                            managerSettings.default_agent_join_context_limit ?? 10
+                          )}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg-main)] border border-[var(--border-subtle)] font-mono-code"
+                        />
+                      </div>
+                    </div>
                   </div>
                 )}
               </div>
@@ -818,10 +1026,17 @@ export const Modals: React.FC<ModalsProps> = ({
                 取消
               </button>
               <button
+                disabled={
+                  !manualName.trim() ||
+                  /^(manager|.*-manager)$/i.test(manualName.trim())
+                }
                 onClick={() => {
-                  if (!manualName.trim()) return;
+                  const trimmedName = manualName.trim();
+                  if (!trimmedName || /^(manager|.*-manager)$/i.test(trimmedName)) {
+                    return;
+                  }
                   onSubmitAddAgent({
-                    name: manualName.trim(),
+                    name: trimmedName,
                     role_title: manualRole.trim() || 'AI 专家',
                     avatar: manualAvatar.trim() || '🛠️',
                     persona_prompt: manualPrompt.trim(),
@@ -840,16 +1055,29 @@ export const Modals: React.FC<ModalsProps> = ({
                         : manualPromptHint === 'off'
                         ? false
                         : null,
+                    room_lock_secs: manualLockSecs.trim()
+                      ? Math.max(0, parseInt(manualLockSecs.trim(), 10) || 0)
+                      : null,
+                    initial_context_limit: manualCtxLimit.trim()
+                      ? Math.max(
+                          1,
+                          Math.min(200, parseInt(manualCtxLimit.trim(), 10) || 10)
+                        )
+                      : null,
                   });
                   setManualName('');
                   setManualRole('');
                   setManualPrompt('');
+                  setManualLockSecs('');
+                  setManualCtxLimit('');
                 }}
-                className="px-4 py-1.5 rounded-xl bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)] text-xs font-medium cursor-pointer"
+                className="px-4 py-1.5 rounded-xl bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)] text-xs font-medium cursor-pointer disabled:opacity-45"
               >
                 添加入群
               </button>
             </div>
+              </>
+            )}
           </div>
         )}
 
@@ -1013,6 +1241,71 @@ export const Modals: React.FC<ModalsProps> = ({
                         max_agent_relay_depth: Math.max(
                           0,
                           parseInt(e.target.value || '0', 10)
+                        ),
+                      })
+                    }
+                    className="w-full px-2.5 py-1.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono-code"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className="block text-[11px] text-[var(--text-muted)] mb-1">
+                    默认锁定超时(秒)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={mgrDraft.default_agent_room_lock_secs ?? 3600}
+                    onChange={(e) =>
+                      setMgrDraft({
+                        ...mgrDraft,
+                        default_agent_room_lock_secs: Math.max(
+                          0,
+                          parseInt(e.target.value || '0', 10)
+                        ),
+                      })
+                    }
+                    className="w-full px-2.5 py-1.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono-code"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-[var(--text-muted)] mb-1">
+                    入群初始消息数
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={200}
+                    value={mgrDraft.default_agent_join_context_limit ?? 10}
+                    onChange={(e) =>
+                      setMgrDraft({
+                        ...mgrDraft,
+                        default_agent_join_context_limit: Math.max(
+                          0,
+                          Math.min(200, parseInt(e.target.value || '10', 10))
+                        ),
+                      })
+                    }
+                    className="w-full px-2.5 py-1.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono-code"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-[var(--text-muted)] mb-1">
+                    房间分页加载条数
+                  </label>
+                  <input
+                    type="number"
+                    min={10}
+                    max={200}
+                    value={mgrDraft.default_room_page_size ?? 50}
+                    onChange={(e) =>
+                      setMgrDraft({
+                        ...mgrDraft,
+                        default_room_page_size: Math.max(
+                          10,
+                          Math.min(200, parseInt(e.target.value || '50', 10))
                         ),
                       })
                     }

@@ -53,6 +53,10 @@ pub struct RoomCoordinator {
     seen_usage_rvs: Arc<Mutex<HashSet<u64>>>,
     hydrated_usage_agents: Arc<Mutex<HashSet<String>>>,
     last_agent_activity: Arc<Mutex<HashMap<String, String>>>,
+    agent_switch_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    was_locked_on_activation: Arc<Mutex<HashSet<String>>>,
+    silent_peek_agents: Arc<Mutex<HashSet<String>>>,
+    known_locked_agents: Arc<Mutex<HashSet<String>>>,
 }
 
 impl RoomCoordinator {
@@ -77,7 +81,72 @@ impl RoomCoordinator {
             seen_usage_rvs: Arc::new(Mutex::new(HashSet::new())),
             hydrated_usage_agents: Arc::new(Mutex::new(HashSet::new())),
             last_agent_activity: Arc::new(Mutex::new(HashMap::new())),
+            agent_switch_locks: Arc::new(Mutex::new(HashMap::new())),
+            was_locked_on_activation: Arc::new(Mutex::new(HashSet::new())),
+            silent_peek_agents: Arc::new(Mutex::new(HashSet::new())),
+            known_locked_agents: Arc::new(Mutex::new(HashSet::new())),
         }
+    }
+
+    fn agent_switch_lock(&self, agent_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .agent_switch_locks
+            .lock()
+            .expect("agent_switch_locks mutex poisoned");
+        guard
+            .entry(agent_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn effective_lock_timeout_secs(&self, agent: &RoomAgent) -> u64 {
+        let default_secs = self
+            .store
+            .get_manager_settings()
+            .map(|s| s.default_agent_room_lock_secs)
+            .unwrap_or(3600);
+        agent.room_lock_secs.unwrap_or(default_secs)
+    }
+
+    fn build_agent_membership_badges(&self, agent: &RoomAgent) -> Vec<AgentRoomMembershipBadge> {
+        if agent.is_manager() {
+            return Vec::new();
+        }
+        let Ok(memberships) = self.store.list_agent_memberships(&agent.agent_id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(memberships.len());
+        for (m, room) in memberships {
+            let unread = self
+                .store
+                .list_room_messages_for_member(&m.room_id, m.last_delivered_seq, agent)
+                .unwrap_or_default();
+            let unread_count = unread.len() as u64;
+            let waiting_mention_count = unread
+                .iter()
+                .filter(|msg| {
+                    msg.mentions
+                        .iter()
+                        .any(|target| target.eq_ignore_ascii_case(&agent.name))
+                })
+                .count() as u64;
+            out.push(AgentRoomMembershipBadge {
+                is_active_room: agent.active_room_id.as_deref() == Some(m.room_id.as_str()),
+                room_id: m.room_id,
+                room_name: room.name,
+                node_id: room.node_id,
+                workspace_path: room.workspace_path,
+                member_order: m.member_order,
+                last_delivered_seq: m.last_delivered_seq,
+                room_last_seq: room.last_msg_seq,
+                unread_count,
+                waiting_mention_count,
+                initial_context_limit: m.initial_context_limit,
+                initial_context_synced: m.initial_context_synced,
+                joined_at: m.joined_at,
+            });
+        }
+        out
     }
 
     pub fn to_agent_public(&self, agent: RoomAgent) -> RoomAgentPublic {
@@ -88,18 +157,69 @@ impl RoomCoordinator {
             .get(&agent.agent_id)
             .cloned()
             .unwrap_or_default();
+        let effective_lock_secs = self.effective_lock_timeout_secs(&agent);
+        let memberships = self.build_agent_membership_badges(&agent);
+        let active_room_name = agent.active_room_id.as_deref().and_then(|rid| {
+            memberships
+                .iter()
+                .find(|m| m.room_id == rid)
+                .map(|m| m.room_name.clone())
+                .or_else(|| {
+                    self.store
+                        .get_room(rid)
+                        .ok()
+                        .flatten()
+                        .map(|r| r.name)
+                })
+        });
+        let waiting_here_count = memberships
+            .iter()
+            .find(|m| m.room_id == agent.room_id)
+            .map(|m| m.unread_count)
+            .unwrap_or(0);
         let mut pub_agent: RoomAgentPublic = agent.into();
         pub_agent.token_usage = usage;
         pub_agent.active_schedule_count = self
             .store
             .count_active_agent_schedules(&pub_agent.agent_id)
             .unwrap_or(0);
+        pub_agent.effective_room_lock_secs = effective_lock_secs;
+        pub_agent.active_room_name = active_room_name;
+        pub_agent.waiting_here_count = waiting_here_count;
+        pub_agent.joined_rooms = memberships;
         pub_agent
     }
 
     pub async fn to_agent_public_hydrated(&self, agent: RoomAgent) -> RoomAgentPublic {
         self.ensure_agent_usage_hydrated(&agent).await;
         self.to_agent_public(agent)
+    }
+
+    pub fn emit_agent_updated_everywhere(&self, agent: &RoomAgent) {
+        if agent.is_manager() {
+            if !agent.room_id.is_empty() {
+                self.emit_room_event(ChatroomEvent::AgentUpdated {
+                    room_id: agent.room_id.clone(),
+                    agent: self.to_agent_public(agent.clone()),
+                });
+            }
+            return;
+        }
+        let global_pub = self.to_agent_public(agent.clone());
+        self.emit_room_event(ChatroomEvent::GlobalAgentUpdated { agent: global_pub });
+
+        if let Ok(memberships) = self.store.list_agent_memberships(&agent.agent_id) {
+            for (m, _) in memberships {
+                if let Ok(Some(room_scoped)) =
+                    self.store.get_agent_in_room(&m.room_id, &agent.agent_id)
+                {
+                    self.emit_room_event(ChatroomEvent::AgentUpdated {
+                        room_id: m.room_id,
+                        agent: self.to_agent_public(room_scoped),
+                    });
+                }
+            }
+        }
     }
 
     pub fn record_turn_usage(
@@ -418,11 +538,21 @@ impl RoomCoordinator {
             }
         }
 
+        let now = Utc::now();
         let per_agent = agents
             .into_iter()
             .map(|ag| {
                 let (unread_count, countable_unread_count) =
                     per_agent_unread.get(&ag.agent_id).copied().unwrap_or((0, 0));
+                let active_room_name = ag.active_room_id.as_deref().and_then(|rid| {
+                    if rid == room_id {
+                        Some(room.name.clone())
+                    } else {
+                        self.store.get_room(rid).ok().flatten().map(|r| r.name)
+                    }
+                });
+                let is_locked_elsewhere =
+                    ag.active_room_id.as_deref() != Some(room_id) && ag.is_locked_at(now);
                 RoomPendingPoolAgentStatus {
                     agent_id: ag.agent_id,
                     agent_name: ag.name,
@@ -430,6 +560,9 @@ impl RoomCoordinator {
                     last_delivered_seq: ag.last_delivered_seq,
                     unread_count,
                     countable_unread_count,
+                    is_locked_elsewhere,
+                    active_room_name,
+                    room_locked_until: ag.room_locked_until,
                 }
             })
             .collect();
@@ -517,41 +650,55 @@ impl RoomCoordinator {
             .get("primary_msg_seq")
             .and_then(|s| s.trim().parse::<u64>().ok());
 
+        let active_room_id = agent
+            .active_room_id
+            .clone()
+            .or_else(|| agent.scope_room_id.clone())
+            .unwrap_or_else(|| agent.room_id.clone());
+
         if let Some(min_seq) = msg_seqs.iter().copied().min() {
-            if agent.last_delivered_seq >= min_seq {
-                let _ = self
-                    .store
-                    .set_agent_last_delivered_seq(&agent.agent_id, min_seq.saturating_sub(1));
+            if !active_room_id.is_empty() && agent.last_delivered_seq >= min_seq {
+                let _ = self.store.set_agent_last_delivered_seq(
+                    &active_room_id,
+                    &agent.agent_id,
+                    min_seq.saturating_sub(1),
+                );
             }
         }
 
         let mut withdrawn_room_msg: Option<RoomMessage> = None;
         if let Some(pseq) = primary_msg_seq {
-            if let Ok(Some(existing)) = self.store.get_room_message(&agent.room_id, pseq) {
-                let _ = self.store.delete_room_message(&agent.room_id, pseq)?;
-                self.emit_room_event(ChatroomEvent::MessageWithdrawn {
-                    room_id: agent.room_id.clone(),
-                    msg_seq: pseq,
-                    withdrawn_message: existing.clone(),
-                });
-                withdrawn_room_msg = Some(existing);
+            if !active_room_id.is_empty() {
+                if let Ok(Some(existing)) = self.store.get_room_message(&active_room_id, pseq) {
+                    let _ = self.store.delete_room_message(&active_room_id, pseq)?;
+                    self.emit_room_event(ChatroomEvent::MessageWithdrawn {
+                        room_id: active_room_id.clone(),
+                        msg_seq: pseq,
+                        withdrawn_message: existing.clone(),
+                    });
+                    withdrawn_room_msg = Some(existing);
+                }
             }
         }
 
-        let updated_agent = self.store.get_agent(agent_id)?.unwrap_or(agent);
+        let updated_agent = self
+            .store
+            .get_agent_in_room(&active_room_id, agent_id)?
+            .unwrap_or(agent);
         let message_queues = self.build_agent_message_queues(&updated_agent).await;
 
-        self.emit_room_event(ChatroomEvent::AgentUpdated {
-            room_id: updated_agent.room_id.clone(),
-            agent: self.to_agent_public(updated_agent.clone()),
-        });
-        self.emit_flow_status(
-            &updated_agent.room_id,
-            format!(
-                "[↩️ 队列撤回] 已从 @{} 的底层 {:?} 队列撤回条目 #{}",
-                updated_agent.name, removed.removed_message.queue_kind, queue_msg_id
-            ),
-        );
+        self.emit_agent_updated_everywhere(&updated_agent);
+        if !active_room_id.is_empty() {
+            self.emit_flow_status(
+                &active_room_id,
+                format!(
+                    "[↩️ 队列撤回] 已从 @{} 的底层 {:?} 队列撤回条目 #{}",
+                    updated_agent.display_name(),
+                    removed.removed_message.queue_kind,
+                    queue_msg_id
+                ),
+            );
+        }
 
         Ok(WithdrawQueuedMessageResponse {
             withdrawn_message: withdrawn_room_msg,
@@ -565,14 +712,23 @@ impl RoomCoordinator {
         agent_id: &str,
         dismiss_msg_seq: Option<u64>,
     ) -> anyhow::Result<Activation> {
-        let agent = self
+        let base_agent = self
             .store
             .get_agent(agent_id)?
             .ok_or_else(|| anyhow::anyhow!("agent {agent_id} not found"))?;
+        let active_room_id = base_agent
+            .active_room_id
+            .clone()
+            .or_else(|| base_agent.scope_room_id.clone())
+            .ok_or_else(|| anyhow::anyhow!("Agent 当前未处于任何活跃房间"))?;
+        let agent = self
+            .store
+            .get_agent_in_room(&active_room_id, agent_id)?
+            .unwrap_or(base_agent);
         let room = self
             .store
-            .get_room(&agent.room_id)?
-            .ok_or_else(|| anyhow::anyhow!("room {} not found", agent.room_id))?;
+            .get_room(&active_room_id)?
+            .ok_or_else(|| anyhow::anyhow!("room {active_room_id} not found"))?;
 
         if let Some(seq) = dismiss_msg_seq {
             if let Ok(Some(sys_msg)) = self.store.get_room_message(&room.room_id, seq) {
@@ -589,13 +745,12 @@ impl RoomCoordinator {
 
         let room = self
             .store
-            .get_room(&agent.room_id)?
-            .ok_or_else(|| anyhow::anyhow!("room {} not found", agent.room_id))?;
-        let unread = self.store.list_room_messages_for_agent(
+            .get_room(&active_room_id)?
+            .ok_or_else(|| anyhow::anyhow!("room {active_room_id} not found"))?;
+        let unread = self.store.list_room_messages_for_member(
             &room.room_id,
             agent.last_delivered_seq,
-            &agent.agent_id,
-            &agent.name,
+            &agent,
         )?;
 
         {
@@ -613,6 +768,17 @@ impl RoomCoordinator {
             );
         }
 
+        if !agent.is_manager() {
+            let lock_secs = self.effective_lock_timeout_secs(&agent);
+            let _ = self
+                .store
+                .lock_agent_to_room(&agent.agent_id, &room.room_id, lock_secs);
+            self.known_locked_agents
+                .lock()
+                .expect("known_locked_agents mutex poisoned")
+                .insert(agent.agent_id.clone());
+        }
+
         let (updated_agent, act) = if !unread.is_empty() {
             let max_seq = room.last_msg_seq;
             let formatted =
@@ -620,7 +786,10 @@ impl RoomCoordinator {
             let metadata = build_chatroom_queue_metadata(&unread, "chatroom_retry", true);
             let upd = self
                 .store
-                .advance_agent_delivery_cursor(&agent.agent_id, max_seq)?;
+                .advance_agent_delivery_cursor(&room.room_id, &agent.agent_id, max_seq)?;
+            let _ = self
+                .store
+                .mark_membership_synced(&room.room_id, &agent.agent_id, max_seq);
             let resp = self
                 .ragents_client
                 .enqueue_session_message(
@@ -656,9 +825,11 @@ impl RoomCoordinator {
             };
             (upd, act)
         } else {
-            let upd = self
-                .store
-                .advance_agent_delivery_cursor(&agent.agent_id, agent.last_delivered_seq)?;
+            let upd = self.store.advance_agent_delivery_cursor(
+                &room.room_id,
+                &agent.agent_id,
+                agent.last_delivered_seq,
+            )?;
             let resumed = self
                 .ragents_client
                 .resume_session(&upd.active_session_id)
@@ -678,15 +849,12 @@ impl RoomCoordinator {
                 final_agent = thinking_agent;
             }
         }
-        self.emit_room_event(ChatroomEvent::AgentUpdated {
-            room_id: room.room_id.clone(),
-            agent: self.to_agent_public(final_agent.clone()),
-        });
+        self.emit_agent_updated_everywhere(&final_agent);
         self.emit_flow_status(
             &room.room_id,
             format!(
                 "[🔄 异常重试] 已触发 @{} 直接重试中断/失败的回合",
-                final_agent.name
+                final_agent.display_name()
             ),
         );
 
@@ -791,7 +959,12 @@ impl RoomCoordinator {
         }
 
         let mut rules = Vec::new();
-        let room_tmp_dir = Self::room_tmp_dir(&agent.room_id);
+        let active_rid = agent
+            .active_room_id
+            .as_deref()
+            .or(agent.scope_room_id.as_deref())
+            .unwrap_or(&agent.room_id);
+        let room_tmp_dir = Self::room_tmp_dir(active_rid);
         let sess_id_str = session
             .map(|s| s.metadata.id.as_str())
             .unwrap_or_else(|| agent.active_session_id.as_str());
@@ -979,6 +1152,20 @@ impl RoomCoordinator {
                         },
                     )
                     .await?;
+                if !agent.is_manager() {
+                    if let Some(ref active_rid) = agent.active_room_id {
+                        if let Ok(Some(active_room)) = self.store.get_room(active_rid) {
+                            let (pk_node, pk_ws) =
+                                crate::store::permission_key_for_room(&active_room);
+                            let _ = self.store.save_agent_workspace_permissions(
+                                &agent.agent_id,
+                                &pk_node,
+                                &pk_ws,
+                                &session.spec.permissions,
+                            );
+                        }
+                    }
+                }
             }
             "workspace_grant" => {
                 let nid = target_node_id
@@ -1045,17 +1232,24 @@ impl RoomCoordinator {
             }
         }
 
-        self.emit_flow_status(
-            &agent.room_id,
-            format!(
-                "[🔒 权限移除] 已删除 @{} 的 {} ({}) 权限规则 `{}`",
-                agent.name, req.category, req.scope, req.rule
-            ),
-        );
-        self.emit_room_event(ChatroomEvent::AgentUpdated {
-            room_id: agent.room_id.clone(),
-            agent: self.to_agent_public(agent.clone()),
-        });
+        let active_rid = agent
+            .active_room_id
+            .as_deref()
+            .or(agent.scope_room_id.as_deref())
+            .unwrap_or(&agent.room_id);
+        if !active_rid.is_empty() {
+            self.emit_flow_status(
+                active_rid,
+                format!(
+                    "[🔒 权限移除] 已删除 @{} 的 {} ({}) 权限规则 `{}`",
+                    agent.display_name(),
+                    req.category,
+                    req.scope,
+                    req.rule
+                ),
+            );
+        }
+        self.emit_agent_updated_everywhere(&agent);
 
         let events = self
             .ragents_client
@@ -1160,7 +1354,9 @@ impl RoomCoordinator {
         let mut session_ids = Vec::new();
         if let Ok(agents) = self.store.list_room_agents(room_id) {
             for ag in agents {
-                session_ids.push(ag.active_session_id);
+                if ag.active_room_id.as_deref() == Some(room_id) {
+                    session_ids.push(ag.active_session_id);
+                }
             }
         }
         if let Ok(Some(mgr_ag)) = self.store.get_room_manager_agent(room_id) {
@@ -1199,122 +1395,40 @@ impl RoomCoordinator {
         let Ok(rooms) = self.store.list_rooms() else {
             return;
         };
-        for room in rooms {
-            let room_tmp_dir = Self::room_tmp_dir(&room.room_id);
-            let extra_tmp = vec![PathBuf::from(&room_tmp_dir)];
-            let mut all_agents = self.store.list_room_agents(&room.room_id).unwrap_or_default();
+        let now = Utc::now();
+        let mut detected_room_nodes: HashMap<String, String> = HashMap::new();
+
+        // Sync each RoomManager against its own room, and each Standard agent ONLY against its `active_room_id`.
+        for room in &rooms {
             if let Ok(Some(mgr)) = self.store.get_room_manager_agent(&room.room_id) {
-                all_agents.push(mgr);
+                self.sync_single_session_on_startup(&mgr, room).await;
             }
-            let mut detected_bound_node: Option<String> = room.node_id.clone();
-            for ag in &all_agents {
-                if let Ok(Some(sess)) = self
-                    .ragents_client
-                    .get_session(&ag.active_session_id)
-                    .await
-                {
-                    if detected_bound_node.is_none() && ag.created_by != "system_manager" {
-                        if let Some(ref bn) = sess.status.bound_node_id {
-                            detected_bound_node = Some(bn.as_str().to_string());
+        }
+
+        if let Ok(all_standard) = self.store.list_all_standard_agents() {
+            for ag in all_standard {
+                if ag.is_locked_at(now) {
+                    self.known_locked_agents
+                        .lock()
+                        .expect("known_locked_agents mutex poisoned")
+                        .insert(ag.agent_id.clone());
+                }
+                let Some(ref active_rid) = ag.active_room_id else {
+                    continue;
+                };
+                if let Some(room) = rooms.iter().find(|r| &r.room_id == active_rid) {
+                    if let Some(bn) = self.sync_single_session_on_startup(&ag, room).await {
+                        if room.workspace_path.is_none() && room.node_id.is_none() {
+                            detected_room_nodes.entry(room.room_id.clone()).or_insert(bn);
                         }
-                    }
-                    let mut exts = sess.spec.extensions.clone();
-                    let mut ext_changed = false;
-                    if ag.created_by != "system_manager"
-                        && !exts.iter().any(|e| e.name == "session_history")
-                    {
-                        exts.push(ExtensionSpec {
-                            name: "session_history".to_string(),
-                            path: String::new(),
-                            enabled: true,
-                            config: serde_json::json!({}),
-                            allowed_dirs: vec![],
-                            filter_env: vec![],
-                        });
-                        ext_changed = true;
-                    }
-                    if ag.created_by != "system_manager"
-                        && !exts.iter().any(|e| e.name == "permissions")
-                    {
-                        exts.push(ExtensionSpec {
-                            name: "permissions".to_string(),
-                            path: String::new(),
-                            enabled: true,
-                            config: serde_json::json!({}),
-                            allowed_dirs: vec![],
-                            filter_env: vec![],
-                        });
-                        ext_changed = true;
-                    }
-                    for ext in &mut exts {
-                        if ext.name == "chatroom" {
-                            if let Some(obj) = ext.config.as_object_mut() {
-                                let room_prompt_url = format!(
-                                    "{}/api/v1/internal/room-prompt",
-                                    self.callback_base_url.trim_end_matches('/')
-                                );
-                                if obj.get("room_tmp_dir").and_then(|v| v.as_str())
-                                    != Some(room_tmp_dir.as_str())
-                                {
-                                    obj.insert(
-                                        "room_tmp_dir".to_string(),
-                                        serde_json::json!(room_tmp_dir),
-                                    );
-                                    obj.insert(
-                                        "workspace_path".to_string(),
-                                        serde_json::json!(room.workspace_path),
-                                    );
-                                    ext_changed = true;
-                                }
-                                if obj.get("chatroom_room_prompt_url").and_then(|v| v.as_str())
-                                    != Some(room_prompt_url.as_str())
-                                {
-                                    obj.insert(
-                                        "chatroom_room_prompt_url".to_string(),
-                                        serde_json::json!(room_prompt_url),
-                                    );
-                                    ext_changed = true;
-                                }
-                                if ag.name.eq_ignore_ascii_case("Manager") {
-                                    let room_info_url = format!(
-                                        "{}/api/v1/internal/manager/room-info",
-                                        self.callback_base_url.trim_end_matches('/')
-                                    );
-                                    if obj.get("chatroom_room_info_url").and_then(|v| v.as_str())
-                                        != Some(room_info_url.as_str())
-                                    {
-                                        obj.insert(
-                                            "chatroom_room_info_url".to_string(),
-                                            serde_json::json!(room_info_url),
-                                        );
-                                        ext_changed = true;
-                                    }
-                                }
-                                let desired_prompts = serde_json::json!(&room.room_prompts);
-                                if obj.get("room_prompts") != Some(&desired_prompts) {
-                                    obj.insert("room_prompts".to_string(), desired_prompts);
-                                    ext_changed = true;
-                                }
-                            }
-                        }
-                    }
-                    if sess.spec.extra_tmp_dirs != extra_tmp || ext_changed {
-                        let _ = self
-                            .ragents_client
-                            .patch_session(
-                                &ag.active_session_id,
-                                PatchSessionSpecRequest {
-                                    extensions: if ext_changed { Some(exts) } else { None },
-                                    extra_tmp_dirs: Some(extra_tmp.clone()),
-                                    ..Default::default()
-                                },
-                            )
-                            .await;
                     }
                 }
             }
+        }
+
+        for room in rooms {
             if room.workspace_path.is_none() && room.node_id.is_none() {
-                if let Some(ref bn) = detected_bound_node {
+                if let Some(bn) = detected_room_nodes.get(&room.room_id) {
                     let _ = self.sync_floating_room_node(&room.room_id, bn, None).await;
                 }
             }
@@ -1322,6 +1436,60 @@ impl RoomCoordinator {
                 self.schedule_room_peek_if_ready(&room.room_id);
             }
         }
+    }
+
+    async fn sync_single_session_on_startup(&self, ag: &RoomAgent, room: &Room) -> Option<String> {
+        let Ok(Some(sess)) = self.ragents_client.get_session(&ag.active_session_id).await else {
+            return None;
+        };
+        let bound_node = sess.status.bound_node_id.as_ref().map(|bn| bn.as_str().to_string());
+        let room_tmp_dir = Self::room_tmp_dir(&room.room_id);
+        let extra_tmp = vec![PathBuf::from(&room_tmp_dir)];
+        let mut exts = sess.spec.extensions.clone();
+        let mut ext_changed = false;
+        if !ag.is_manager() && !exts.iter().any(|e| e.name == "session_history") {
+            exts.push(ExtensionSpec {
+                name: "session_history".to_string(),
+                path: String::new(),
+                enabled: true,
+                config: serde_json::json!({}),
+                allowed_dirs: vec![],
+                filter_env: vec![],
+            });
+            ext_changed = true;
+        }
+        if !ag.is_manager() && !exts.iter().any(|e| e.name == "permissions") {
+            exts.push(ExtensionSpec {
+                name: "permissions".to_string(),
+                path: String::new(),
+                enabled: true,
+                config: serde_json::json!({}),
+                allowed_dirs: vec![],
+                filter_env: vec![],
+            });
+            ext_changed = true;
+        }
+        let desired_cfg = self.build_chatroom_extension_config(ag, room);
+        for ext in &mut exts {
+            if ext.name == "chatroom" && ext.config != desired_cfg {
+                ext.config = desired_cfg.clone();
+                ext_changed = true;
+            }
+        }
+        if sess.spec.extra_tmp_dirs != extra_tmp || ext_changed {
+            let _ = self
+                .ragents_client
+                .patch_session(
+                    &ag.active_session_id,
+                    PatchSessionSpecRequest {
+                        extensions: if ext_changed { Some(exts) } else { None },
+                        extra_tmp_dirs: Some(extra_tmp),
+                        ..Default::default()
+                    },
+                )
+                .await;
+        }
+        bound_node
     }
 
     pub fn spawn_background_watcher(&self, cancel: CancellationToken) {
@@ -1337,6 +1505,7 @@ impl RoomCoordinator {
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(2)) => {
                         coord_sched.poll_due_agent_schedules().await;
+                        coord_sched.poll_free_agents_and_expirations().await;
                     }
                     _ = cancel_sched.cancelled() => return,
                 }
@@ -1398,53 +1567,61 @@ impl RoomCoordinator {
                     _ => None,
                 };
                 if let Ok(Some(agent)) = self.store.get_agent_by_session(&env.session_id) {
+                    let active_rid = agent.active_room_id.as_deref().unwrap_or(&agent.room_id);
                     if let Some(ref sched_nid) = scheduled_node_id {
-                        if let Ok(Some(room)) = self.store.get_room(&agent.room_id) {
-                            if room.workspace_path.is_none()
-                                && room.node_id.as_deref() != Some(sched_nid.as_str())
-                            {
-                                let _ = self
-                                    .sync_floating_room_node(
-                                        &agent.room_id,
-                                        sched_nid.as_str(),
-                                        Some(format!(
-                                            "[📌 节点固化] Floating 房间已绑定至节点 {sched_nid} (房间共享临时目录: {})",
-                                            Self::room_tmp_dir(&agent.room_id)
-                                        )),
-                                    )
-                                    .await;
+                        if !active_rid.is_empty() {
+                            if let Ok(Some(room)) = self.store.get_room(active_rid) {
+                                if room.workspace_path.is_none()
+                                    && room.node_id.as_deref() != Some(sched_nid.as_str())
+                                {
+                                    let _ = self
+                                        .sync_floating_room_node(
+                                            active_rid,
+                                            sched_nid.as_str(),
+                                            Some(format!(
+                                                "[📌 节点固化] Floating 房间已绑定至节点 {sched_nid} (房间共享临时目录: {})",
+                                                Self::room_tmp_dir(active_rid)
+                                            )),
+                                        )
+                                        .await;
+                                }
                             }
                         }
+                    }
+                    if !agent.is_manager() && agent.is_locked_at(Utc::now()) {
+                        self.was_locked_on_activation
+                            .lock()
+                            .expect("was_locked_on_activation mutex poisoned")
+                            .insert(agent.agent_id.clone());
                     }
                     if let Ok(updated) = self.store.update_agent_runtime_state(
                         &agent.agent_id,
                         AgentRuntimeState::Thinking,
                         env.activation_id.clone(),
                     ) {
-                        self.cancel_agent_per_agent_timer(&updated.room_id, &updated.agent_id);
-                        self.emit_room_event(ChatroomEvent::AgentUpdated {
-                            room_id: updated.room_id.clone(),
-                            agent: self.to_agent_public(updated.clone()),
-                        });
-                        self.emit_room_event(ChatroomEvent::AgentActivity {
-                            room_id: updated.room_id,
-                            agent_id: updated.agent_id,
-                            activity: "🚀 已调度至节点，准备启动回合...".to_string(),
-                        });
+                        if !active_rid.is_empty() {
+                            self.cancel_agent_per_agent_timer(active_rid, &updated.agent_id);
+                            self.emit_room_event(ChatroomEvent::AgentActivity {
+                                room_id: active_rid.to_string(),
+                                agent_id: updated.agent_id.clone(),
+                                activity: "🚀 已调度至节点，准备启动回合...".to_string(),
+                            });
+                        }
+                        self.emit_agent_updated_everywhere(&updated);
                     }
                 }
             }
             SessionEvent::TurnStarted => {
                 if let Ok(Some(agent)) = self.store.get_agent_by_session(&env.session_id) {
-                    self.emit_room_event(ChatroomEvent::AgentUpdated {
-                        room_id: agent.room_id.clone(),
-                        agent: self.to_agent_public(agent.clone()),
-                    });
-                    self.emit_room_event(ChatroomEvent::AgentActivity {
-                        room_id: agent.room_id,
-                        agent_id: agent.agent_id,
-                        activity: "🧠 模型正在思考/推理中...".to_string(),
-                    });
+                    self.emit_agent_updated_everywhere(&agent);
+                    let active_rid = agent.active_room_id.as_deref().unwrap_or(&agent.room_id);
+                    if !active_rid.is_empty() {
+                        self.emit_room_event(ChatroomEvent::AgentActivity {
+                            room_id: active_rid.to_string(),
+                            agent_id: agent.agent_id,
+                            activity: "🧠 模型正在思考/推理中...".to_string(),
+                        });
+                    }
                 }
             }
             SessionEvent::SessionQueueUpdated {
@@ -1452,29 +1629,29 @@ impl RoomCoordinator {
                 pending_count,
             } => {
                 if let Ok(Some(agent)) = self.store.get_agent_by_session(&env.session_id) {
-                    self.emit_room_event(ChatroomEvent::AgentQueueUpdated {
-                        room_id: agent.room_id.clone(),
-                        agent_id: agent.agent_id.clone(),
-                        realtime_count,
-                        pending_count,
-                    });
-                    self.emit_room_event(ChatroomEvent::AgentUpdated {
-                        room_id: agent.room_id.clone(),
-                        agent: self.to_agent_public(agent),
-                    });
+                    let active_rid = agent.active_room_id.as_deref().unwrap_or(&agent.room_id);
+                    if !active_rid.is_empty() {
+                        self.emit_room_event(ChatroomEvent::AgentQueueUpdated {
+                            room_id: active_rid.to_string(),
+                            agent_id: agent.agent_id.clone(),
+                            realtime_count,
+                            pending_count,
+                        });
+                    }
+                    self.emit_agent_updated_everywhere(&agent);
                 }
             }
             SessionEvent::RealtimeMessagesDrained { count, .. } => {
                 if let Ok(Some(agent)) = self.store.get_agent_by_session(&env.session_id) {
-                    self.emit_room_event(ChatroomEvent::AgentUpdated {
-                        room_id: agent.room_id.clone(),
-                        agent: self.to_agent_public(agent.clone()),
-                    });
-                    self.emit_room_event(ChatroomEvent::AgentActivity {
-                        room_id: agent.room_id,
-                        agent_id: agent.agent_id,
-                        activity: format!("⚡ 已从实时队列读取 {count} 条消息并注入上下文"),
-                    });
+                    self.emit_agent_updated_everywhere(&agent);
+                    let active_rid = agent.active_room_id.as_deref().unwrap_or(&agent.room_id);
+                    if !active_rid.is_empty() {
+                        self.emit_room_event(ChatroomEvent::AgentActivity {
+                            room_id: active_rid.to_string(),
+                            agent_id: agent.agent_id,
+                            activity: format!("⚡ 已从实时队列读取 {count} 条消息并注入上下文"),
+                        });
+                    }
                 }
             }
             SessionEvent::TurnCompleted { ref usage, .. } => {
@@ -1488,48 +1665,57 @@ impl RoomCoordinator {
                             u,
                         );
                     }
-                    self.emit_room_event(ChatroomEvent::AgentUpdated {
-                        room_id: agent.room_id.clone(),
-                        agent: self.to_agent_public(agent),
-                    });
+                    self.emit_agent_updated_everywhere(&agent);
                 }
             }
             SessionEvent::ModelReasoningDelta { .. } => {
                 if let Ok(Some(agent)) = self.store.get_agent_by_session(&env.session_id) {
-                    self.emit_room_event(ChatroomEvent::AgentActivity {
-                        room_id: agent.room_id,
-                        agent_id: agent.agent_id,
-                        activity: "💭 正在输出思维链 (Reasoning)...".to_string(),
-                    });
+                    let active_rid = agent.active_room_id.as_deref().unwrap_or(&agent.room_id);
+                    if !active_rid.is_empty() {
+                        self.emit_room_event(ChatroomEvent::AgentActivity {
+                            room_id: active_rid.to_string(),
+                            agent_id: agent.agent_id,
+                            activity: "💭 正在输出思维链 (Reasoning)...".to_string(),
+                        });
+                    }
                 }
             }
             SessionEvent::ModelTextDelta { .. } => {
                 if let Ok(Some(agent)) = self.store.get_agent_by_session(&env.session_id) {
-                    self.emit_room_event(ChatroomEvent::AgentActivity {
-                        room_id: agent.room_id,
-                        agent_id: agent.agent_id,
-                        activity: "✍️ 正在生成内部响应...".to_string(),
-                    });
+                    let active_rid = agent.active_room_id.as_deref().unwrap_or(&agent.room_id);
+                    if !active_rid.is_empty() {
+                        self.emit_room_event(ChatroomEvent::AgentActivity {
+                            room_id: active_rid.to_string(),
+                            agent_id: agent.agent_id,
+                            activity: "✍️ 正在生成内部响应...".to_string(),
+                        });
+                    }
                 }
             }
             SessionEvent::ToolCallStarted { name, .. } => {
                 if let Ok(Some(agent)) = self.store.get_agent_by_session(&env.session_id) {
-                    self.emit_room_event(ChatroomEvent::AgentActivity {
-                        room_id: agent.room_id,
-                        agent_id: agent.agent_id,
-                        activity: format!("🔧 正在调用工具: {name} ..."),
-                    });
+                    let active_rid = agent.active_room_id.as_deref().unwrap_or(&agent.room_id);
+                    if !active_rid.is_empty() {
+                        self.emit_room_event(ChatroomEvent::AgentActivity {
+                            room_id: active_rid.to_string(),
+                            agent_id: agent.agent_id,
+                            activity: format!("🔧 正在调用工具: {name} ..."),
+                        });
+                    }
                 }
             }
             SessionEvent::ToolCallFinished {
                 name, duration_ms, ..
             } => {
                 if let Ok(Some(agent)) = self.store.get_agent_by_session(&env.session_id) {
-                    self.emit_room_event(ChatroomEvent::AgentActivity {
-                        room_id: agent.room_id,
-                        agent_id: agent.agent_id,
-                        activity: format!("✅ 工具 {name} 执行完成 ({duration_ms}ms)"),
-                    });
+                    let active_rid = agent.active_room_id.as_deref().unwrap_or(&agent.room_id);
+                    if !active_rid.is_empty() {
+                        self.emit_room_event(ChatroomEvent::AgentActivity {
+                            room_id: active_rid.to_string(),
+                            agent_id: agent.agent_id,
+                            activity: format!("✅ 工具 {name} 执行完成 ({duration_ms}ms)"),
+                        });
+                    }
                 }
             }
             SessionEvent::PermissionRequested { request } => {
@@ -1543,17 +1729,22 @@ impl RoomCoordinator {
                         AgentRuntimeState::WaitingPermission,
                         Some(act_id.clone()),
                     ) {
-                        self.emit_room_event(ChatroomEvent::AgentUpdated {
-                            room_id: updated.room_id.clone(),
-                            agent: self.to_agent_public(updated.clone()),
-                        });
-                        self.emit_room_event(ChatroomEvent::PermissionAlert {
-                            room_id: updated.room_id,
-                            agent_id: updated.agent_id,
-                            agent_name: updated.name,
-                            activation_id: act_id,
-                            request,
-                        });
+                        self.emit_agent_updated_everywhere(&updated);
+                        let active_rid = updated
+                            .active_room_id
+                            .clone()
+                            .or_else(|| updated.scope_room_id.clone())
+                            .unwrap_or_else(|| updated.room_id.clone());
+                        if !active_rid.is_empty() {
+                            let agent_name = updated.display_name();
+                            self.emit_room_event(ChatroomEvent::PermissionAlert {
+                                room_id: active_rid,
+                                agent_id: updated.agent_id,
+                                agent_name,
+                                activation_id: act_id,
+                                request,
+                            });
+                        }
                     }
                 }
             }
@@ -1561,17 +1752,34 @@ impl RoomCoordinator {
                 decision, message, ..
             } => {
                 if let Ok(Some(agent)) = self.store.get_agent_by_session(&env.session_id) {
+                    if decision == PermissionDecision::AllowSession && !agent.is_manager() {
+                        if let Some(ref active_rid) = agent.active_room_id {
+                            if let (Ok(Some(active_room)), Ok(Some(sess))) = (
+                                self.store.get_room(active_rid),
+                                self.ragents_client.get_session(&env.session_id).await,
+                            ) {
+                                let (pk_node, pk_ws) =
+                                    crate::store::permission_key_for_room(&active_room);
+                                let _ = self.store.save_agent_workspace_permissions(
+                                    &agent.agent_id,
+                                    &pk_node,
+                                    &pk_ws,
+                                    &sess.spec.permissions,
+                                );
+                            }
+                        }
+                    }
                     if let Ok(updated) = self.store.update_agent_runtime_state(
                         &agent.agent_id,
                         AgentRuntimeState::Thinking,
                         env.activation_id.clone().or(agent.active_activation_id),
                     ) {
-                        let room_id = updated.room_id.clone();
-                        let agent_id = updated.agent_id.clone();
-                        self.emit_room_event(ChatroomEvent::AgentUpdated {
-                            room_id: room_id.clone(),
-                            agent: self.to_agent_public(updated),
-                        });
+                        self.emit_agent_updated_everywhere(&updated);
+                        let active_rid = updated
+                            .active_room_id
+                            .clone()
+                            .or_else(|| updated.scope_room_id.clone())
+                            .unwrap_or_else(|| updated.room_id.clone());
                         let activity = match (decision, message.as_deref()) {
                             (PermissionDecision::Deny, Some(msg)) => {
                                 let snippet: String = msg.chars().take(60).collect();
@@ -1584,11 +1792,13 @@ impl RoomCoordinator {
                             (PermissionDecision::Deny, None) => "🚫 权限已拒绝".to_string(),
                             _ => "🔓 权限已放行".to_string(),
                         };
-                        self.emit_room_event(ChatroomEvent::AgentActivity {
-                            room_id,
-                            agent_id,
-                            activity,
-                        });
+                        if !active_rid.is_empty() {
+                            self.emit_room_event(ChatroomEvent::AgentActivity {
+                                room_id: active_rid,
+                                agent_id: updated.agent_id,
+                                activity,
+                            });
+                        }
                     }
                 }
             }
@@ -1610,10 +1820,7 @@ impl RoomCoordinator {
                         compaction_generation,
                         tokens_before,
                     ) {
-                        self.emit_room_event(ChatroomEvent::AgentUpdated {
-                            room_id: updated.room_id.clone(),
-                            agent: self.to_agent_public(updated),
-                        });
+                        self.emit_agent_updated_everywhere(&updated);
                     }
                 }
             }
@@ -1624,65 +1831,73 @@ impl RoomCoordinator {
                 ..
             } => {
                 if let Ok(Some(agent)) = self.store.get_agent_by_session(&env.session_id) {
-                    if let Ok(Some(room)) = self.store.get_room(&agent.room_id) {
-                        if room.workspace_path.is_none()
-                            && room.node_id.as_deref() != Some(to_node.as_str())
-                        {
-                            let _ = self
-                                .sync_floating_room_node(
-                                    &agent.room_id,
-                                    to_node.as_str(),
-                                    None,
-                                )
-                                .await;
+                    let active_rid = agent.active_room_id.as_deref().unwrap_or(&agent.room_id);
+                    if !active_rid.is_empty() {
+                        if let Ok(Some(room)) = self.store.get_room(active_rid) {
+                            if room.workspace_path.is_none()
+                                && room.node_id.as_deref() != Some(to_node.as_str())
+                            {
+                                let _ = self
+                                    .sync_floating_room_node(active_rid, to_node.as_str(), None)
+                                    .await;
+                            }
                         }
+                        self.emit_flow_status(
+                            active_rid,
+                            format!(
+                                "[🔄 节点自动漂移] @{} 从 {} 自动漂移至 {}，已初始化房间临时目录 {} ({})",
+                                agent.display_name(),
+                                from_node,
+                                to_node,
+                                Self::room_tmp_dir(active_rid),
+                                reason
+                            ),
+                        );
+                        self.emit_room_event(ChatroomEvent::AgentActivity {
+                            room_id: active_rid.to_string(),
+                            agent_id: agent.agent_id,
+                            activity: format!("🔄 节点已从 {from_node} 自动漂移至 {to_node}"),
+                        });
                     }
-                    self.emit_flow_status(
-                        &agent.room_id,
-                        format!(
-                            "[🔄 节点自动漂移] @{} 从 {} 自动漂移至 {}，已初始化房间临时目录 {} ({})",
-                            agent.name,
-                            from_node,
-                            to_node,
-                            Self::room_tmp_dir(&agent.room_id),
-                            reason
-                        ),
-                    );
-                    self.emit_room_event(ChatroomEvent::AgentActivity {
-                        room_id: agent.room_id,
-                        agent_id: agent.agent_id,
-                        activity: format!("🔄 节点已从 {from_node} 自动漂移至 {to_node}"),
-                    });
                 }
             }
             SessionEvent::BackgroundProcessStarted { process } => {
                 if let Ok(Some(agent)) = self.store.get_agent_by_session(&env.session_id) {
-                    let pid_str = process
-                        .pid
-                        .map(|p| p.to_string())
-                        .unwrap_or_else(|| "?".to_string());
-                    self.emit_flow_status(
-                        &agent.room_id,
-                        format!(
-                            "[⚙️ 后台任务启动] @{} 启动异步命令 (id={}, pid={}, lifecycle={:?})",
-                            agent.name, process.process_id, pid_str, process.lifecycle
-                        ),
-                    );
+                    let active_rid = agent.active_room_id.as_deref().unwrap_or(&agent.room_id);
+                    if !active_rid.is_empty() {
+                        let pid_str = process
+                            .pid
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| "?".to_string());
+                        self.emit_flow_status(
+                            active_rid,
+                            format!(
+                                "[⚙️ 后台任务启动] @{} 启动异步命令 (id={}, pid={}, lifecycle={:?})",
+                                agent.display_name(),
+                                process.process_id,
+                                pid_str,
+                                process.lifecycle
+                            ),
+                        );
+                    }
                 }
             }
             SessionEvent::BackgroundProcessExited { process } => {
                 if let Ok(Some(agent)) = self.store.get_agent_by_session(&env.session_id) {
-                    self.emit_flow_status(
-                        &agent.room_id,
-                        format!(
-                            "[✅ 后台任务结束] @{} 异步命令退出 (id={}, phase={:?}, exit_code={:?}, {}ms)",
-                            agent.name,
-                            process.process_id,
-                            process.phase,
-                            process.exit_code,
-                            process.duration_ms
-                        ),
-                    );
+                    let active_rid = agent.active_room_id.as_deref().unwrap_or(&agent.room_id);
+                    if !active_rid.is_empty() {
+                        self.emit_flow_status(
+                            active_rid,
+                            format!(
+                                "[✅ 后台任务结束] @{} 异步命令退出 (id={}, phase={:?}, exit_code={:?}, {}ms)",
+                                agent.display_name(),
+                                process.process_id,
+                                process.phase,
+                                process.exit_code,
+                                process.duration_ms
+                            ),
+                        );
+                    }
                 }
             }
             SessionEvent::ActivationCompleted { .. }
@@ -1699,90 +1914,125 @@ impl RoomCoordinator {
                     _ => None,
                 };
                 if let Ok(Some(agent)) = self.store.get_agent_by_session(&env.session_id) {
+                    let was_locked_at_start = self
+                        .was_locked_on_activation
+                        .lock()
+                        .expect("was_locked_on_activation mutex poisoned")
+                        .remove(&agent.agent_id);
+                    let was_silent_peek = self
+                        .silent_peek_agents
+                        .lock()
+                        .expect("silent_peek_agents mutex poisoned")
+                        .remove(&agent.agent_id);
                     if let Ok(updated) = self.store.update_agent_runtime_state(
                         &agent.agent_id,
                         AgentRuntimeState::Idle,
                         None,
                     ) {
-                        self.emit_room_event(ChatroomEvent::AgentUpdated {
-                            room_id: updated.room_id.clone(),
-                            agent: self.to_agent_public(updated.clone()),
-                        });
-                        let already_logged = env
-                            .activation_id
-                            .as_ref()
-                            .and_then(|aid| {
-                                self.store
-                                    .has_system_message_for_activation(&updated.room_id, aid)
-                                    .ok()
-                            })
-                            .unwrap_or(false);
-                        if let Some(err_msg) = fail_err {
-                            self.emit_flow_status(
-                                &updated.room_id,
-                                format!("[❌ 执行报错] @{} 内部执行报错: {}", updated.name, err_msg),
-                            );
-                            if !already_logged {
-                                if let Ok((sys_msg, updated_room)) = self.store.append_message(
-                                    &updated.room_id,
-                                    SenderKind::System,
-                                    "system",
-                                    "System",
-                                    format!("⚠️ @{} 内部执行报错：{}", updated.name, err_msg),
-                                    vec![],
-                                    vec![],
-                                    None,
-                                    false,
-                                    Some(env.session_id.clone()),
-                                    env.activation_id.clone(),
-                                ) {
-                                    self.emit_room_event(ChatroomEvent::MessagePosted {
-                                        room_id: updated.room_id.clone(),
-                                        message: sys_msg,
-                                    });
-                                    self.emit_room_event(ChatroomEvent::RoomUpdated {
-                                        room_id: updated.room_id.clone(),
-                                        room: updated_room,
-                                    });
+                        self.emit_agent_updated_everywhere(&updated);
+                        let active_rid = updated
+                            .active_room_id
+                            .clone()
+                            .or_else(|| updated.scope_room_id.clone())
+                            .unwrap_or_else(|| updated.room_id.clone());
+                        if !active_rid.is_empty() {
+                            let already_logged = env
+                                .activation_id
+                                .as_ref()
+                                .and_then(|aid| {
+                                    self.store
+                                        .has_system_message_for_activation(&active_rid, aid)
+                                        .ok()
+                                })
+                                .unwrap_or(false);
+                            if let Some(err_msg) = fail_err {
+                                self.emit_flow_status(
+                                    &active_rid,
+                                    format!(
+                                        "[❌ 执行报错] @{} 内部执行报错: {}",
+                                        updated.display_name(),
+                                        err_msg
+                                    ),
+                                );
+                                if !already_logged {
+                                    if let Ok((sys_msg, updated_room)) = self.store.append_message(
+                                        &active_rid,
+                                        SenderKind::System,
+                                        "system",
+                                        "System",
+                                        format!(
+                                            "⚠️ @{} 内部执行报错：{}",
+                                            updated.display_name(),
+                                            err_msg
+                                        ),
+                                        vec![],
+                                        vec![],
+                                        None,
+                                        false,
+                                        Some(env.session_id.clone()),
+                                        env.activation_id.clone(),
+                                    ) {
+                                        self.emit_room_event(ChatroomEvent::MessagePosted {
+                                            room_id: active_rid.clone(),
+                                            message: sys_msg,
+                                        });
+                                        self.emit_room_event(ChatroomEvent::RoomUpdated {
+                                            room_id: active_rid.clone(),
+                                            room: updated_room,
+                                        });
+                                    }
+                                }
+                            } else if let Some(reason) = interrupted_reason {
+                                self.emit_flow_status(
+                                    &active_rid,
+                                    format!(
+                                        "[⚠️ 任务中断] @{} 任务被中断: {}",
+                                        updated.display_name(),
+                                        reason
+                                    ),
+                                );
+                                if !already_logged {
+                                    if let Ok((sys_msg, updated_room)) = self.store.append_message(
+                                        &active_rid,
+                                        SenderKind::System,
+                                        "system",
+                                        "System",
+                                        format!(
+                                            "⚠️ @{} 任务执行已中断（Interrupted）：{}",
+                                            updated.display_name(),
+                                            reason
+                                        ),
+                                        vec![],
+                                        vec![],
+                                        None,
+                                        false,
+                                        Some(env.session_id.clone()),
+                                        env.activation_id.clone(),
+                                    ) {
+                                        self.emit_room_event(ChatroomEvent::MessagePosted {
+                                            room_id: active_rid.clone(),
+                                            message: sys_msg,
+                                        });
+                                        self.emit_room_event(ChatroomEvent::RoomUpdated {
+                                            room_id: active_rid.clone(),
+                                            room: updated_room,
+                                        });
+                                    }
                                 }
                             }
-                        } else if let Some(reason) = interrupted_reason {
-                            self.emit_flow_status(
-                                &updated.room_id,
-                                format!("[⚠️ 任务中断] @{} 任务被中断: {}", updated.name, reason),
-                            );
-                            if !already_logged {
-                                if let Ok((sys_msg, updated_room)) = self.store.append_message(
-                                    &updated.room_id,
-                                    SenderKind::System,
-                                    "system",
-                                    "System",
-                                    format!("⚠️ @{} 任务执行已中断（Interrupted）：{}", updated.name, reason),
-                                    vec![],
-                                    vec![],
-                                    None,
-                                    false,
-                                    Some(env.session_id.clone()),
-                                    env.activation_id.clone(),
-                                ) {
-                                    self.emit_room_event(ChatroomEvent::MessagePosted {
-                                        room_id: updated.room_id.clone(),
-                                        message: sys_msg,
-                                    });
-                                    self.emit_room_event(ChatroomEvent::RoomUpdated {
-                                        room_id: updated.room_id.clone(),
-                                        room: updated_room,
-                                    });
-                                }
-                            }
+                            self.emit_room_event(ChatroomEvent::AgentActivity {
+                                room_id: active_rid,
+                                agent_id: updated.agent_id.clone(),
+                                activity: String::new(),
+                            });
                         }
-                        self.emit_room_event(ChatroomEvent::AgentActivity {
-                            room_id: updated.room_id.clone(),
-                            agent_id: updated.agent_id.clone(),
-                            activity: String::new(),
-                        });
-                        self.on_agent_activation_finished(&updated, is_completed_ok)
-                            .await;
+                        self.on_agent_activation_finished(
+                            &updated,
+                            is_completed_ok,
+                            was_locked_at_start,
+                            was_silent_peek,
+                        )
+                        .await;
                     }
                 }
             }
@@ -1790,21 +2040,42 @@ impl RoomCoordinator {
         }
     }
 
-    async fn on_agent_activation_finished(&self, agent: &RoomAgent, completed_ok: bool) {
+    async fn on_agent_activation_finished(
+        &self,
+        agent: &RoomAgent,
+        completed_ok: bool,
+        was_locked_at_start: bool,
+        was_silent_peek: bool,
+    ) {
+        let active_rid = agent
+            .active_room_id
+            .clone()
+            .or_else(|| agent.scope_room_id.clone())
+            .unwrap_or_else(|| agent.room_id.clone());
+
+        // Refresh latest agent state to inspect `pending_handoff_room_id`
+        let latest_agent = self
+            .store
+            .get_agent(&agent.agent_id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| agent.clone());
+        let has_pending_handoff = latest_agent.pending_handoff_room_id.is_some();
+
         // 1. Check Direct-@ Auto-Nudge: if agent was explicitly @mentioned by a Human, completed without error,
-        //    and forgot to call `chatroom_speak`, send 1 lightweight reminder!
-        //    (When @mentioned by another Agent, silent observation is allowed to avoid polite ack loops.)
+        //    did NOT request a room handoff (`chatroom_enter_room`), and forgot to call `chatroom_speak`,
+        //    send 1 lightweight reminder!
         let (should_nudge, silent_agent_mention) = {
             let mut dm_guard = self
                 .direct_mentions
                 .lock()
                 .expect("direct_mentions mutex poisoned");
             if let Some(state) = dm_guard.get_mut(&agent.agent_id) {
-                if completed_ok && state.from_human && !state.spoke && !state.nudged {
+                if !has_pending_handoff && completed_ok && state.from_human && !state.spoke && !state.nudged {
                     state.nudged = true;
                     (true, false)
                 } else {
-                    let was_silent = completed_ok && !state.spoke;
+                    let was_silent = !has_pending_handoff && completed_ok && !state.spoke;
                     dm_guard.remove(&agent.agent_id);
                     (false, was_silent)
                 }
@@ -1813,24 +2084,27 @@ impl RoomCoordinator {
             }
         };
 
-        if should_nudge {
+        if should_nudge && !active_rid.is_empty() {
             self.emit_flow_status(
-                &agent.room_id,
+                &active_rid,
                 format!(
                     "[🔔 漏调提醒] @{} 被人类点名后完成内部回合但未调用 chatroom_speak -> 系统发送 1 次 Auto-Nudge 提醒",
-                    agent.name
+                    agent.display_name()
                 ),
             );
             let nudge_text = format!(
                 "[System Reminder for @{}]: You were explicitly @mentioned in the chatroom and finished your internal turn, \
                  but you did NOT call `chatroom_speak`. Nobody in the chatroom can see your internal output. \
                  Please call `chatroom_speak` now to post your reply or status update to the chatroom.",
-                agent.name
+                agent.display_name()
             );
             let mut metadata = BTreeMap::new();
             metadata.insert("source".to_string(), "auto_nudge".to_string());
             metadata.insert("sender_name".to_string(), "🔔 系统漏调提醒".to_string());
-            metadata.insert("preview".to_string(), "被人类点名后未调用 chatroom_speak 提醒".to_string());
+            metadata.insert(
+                "preview".to_string(),
+                "被人类点名后未调用 chatroom_speak 提醒".to_string(),
+            );
             let _ = self
                 .ragents_client
                 .enqueue_session_message(
@@ -1847,23 +2121,23 @@ impl RoomCoordinator {
             return;
         }
 
-        if silent_agent_mention {
+        if silent_agent_mention && !active_rid.is_empty() {
             self.emit_flow_status(
-                &agent.room_id,
+                &active_rid,
                 format!(
                     "[🤫 静默已读] @{} 完成点名回合，判断无需公开发言，静默结束",
-                    agent.name
+                    agent.display_name()
                 ),
             );
         }
 
-        // 2. Check if this agent was the active candidate in the room's sequential peek queue
-        let advance_peek = {
+        // 2. Check if this agent was the active candidate in its room's sequential peek queue
+        let advance_peek = if !active_rid.is_empty() {
             let mut peek_guard = self
                 .room_peek_states
                 .lock()
                 .expect("room_peek_states mutex poisoned");
-            if let Some(st) = peek_guard.get_mut(&agent.room_id) {
+            if let Some(st) = peek_guard.get_mut(&active_rid) {
                 if st.active_peeking_agent_id.as_deref() == Some(agent.agent_id.as_str()) {
                     st.active_peeking_agent_id = None;
                     true
@@ -1873,20 +2147,219 @@ impl RoomCoordinator {
             } else {
                 false
             }
+        } else {
+            false
         };
 
-        if advance_peek {
+        if advance_peek && !active_rid.is_empty() {
             self.emit_flow_status(
-                &agent.room_id,
+                &active_rid,
                 format!(
                     "[👀 窥屏完毕] @{} 完成本轮窥屏且未插话 -> 继续推进下一顺位",
-                    agent.name
+                    agent.display_name()
                 ),
             );
-            self.step_sequential_peek_queue(&agent.room_id).await;
+            self.step_sequential_peek_queue(&active_rid).await;
         }
-        if !agent.name.eq_ignore_ascii_case("Manager") {
-            self.schedule_room_peek_if_ready(&agent.room_id);
+
+        // 3. Execute pending `chatroom_enter_room` handoff if scheduled during this completed turn
+        if let Some(target_room_id) = latest_agent.pending_handoff_room_id.clone() {
+            if completed_ok {
+                let _ = self
+                    .switch_agent_to_room(
+                        &latest_agent.agent_id,
+                        &target_room_id,
+                        "chatroom_enter_room",
+                        true,
+                    )
+                    .await;
+                return;
+            } else {
+                let _ = self
+                    .store
+                    .set_agent_pending_handoff(&latest_agent.agent_id, None);
+            }
+        }
+
+        // 4. Refresh room lock if a non-silent task ran while locked (especially if lock expired mid-turn)
+        if !latest_agent.is_manager() {
+            let now = Utc::now();
+            if was_locked_at_start && !was_silent_peek {
+                if let Some(ref curr_rid) = latest_agent.active_room_id {
+                    let lock_secs = self.effective_lock_timeout_secs(&latest_agent);
+                    if let Ok(Some(refreshed)) = self.store.refresh_agent_room_lock(
+                        &latest_agent.agent_id,
+                        curr_rid,
+                        lock_secs,
+                    ) {
+                        self.known_locked_agents
+                            .lock()
+                            .expect("known_locked_agents mutex poisoned")
+                            .insert(refreshed.agent_id.clone());
+                        self.emit_agent_updated_everywhere(&refreshed);
+                    }
+                }
+            } else if !latest_agent.is_locked_at(now) {
+                // Agent is now Free (either was Free before a silent peek, or lock expired during a silent peek):
+                // notify UI and check if another joined room is waiting!
+                if self
+                    .known_locked_agents
+                    .lock()
+                    .expect("known_locked_agents mutex poisoned")
+                    .remove(&latest_agent.agent_id)
+                {
+                    if !active_rid.is_empty() {
+                        self.emit_flow_status(
+                            &active_rid,
+                            format!(
+                                "[🔓 锁定到期] @{} 静默窥屏后锁定已到期，转为 Free 状态",
+                                latest_agent.display_name()
+                            ),
+                        );
+                    }
+                    self.emit_agent_updated_everywhere(&latest_agent);
+                }
+                if self.evaluate_free_agent_dispatch(&latest_agent).await {
+                    return;
+                }
+            }
+            if !active_rid.is_empty() {
+                self.schedule_room_peek_if_ready(&active_rid);
+            }
+        }
+    }
+
+    pub fn build_chatroom_extension_config(
+        &self,
+        agent: &RoomAgent,
+        active_room: &Room,
+    ) -> serde_json::Value {
+        let base = self.callback_base_url.trim_end_matches('/');
+        let room_tmp_dir = Self::room_tmp_dir(&active_room.room_id);
+        let callback_url = format!("{base}/api/v1/internal/agent-speak");
+        let schedule_url = format!("{base}/api/v1/internal/agent-schedule");
+        let room_prompt_url = format!("{base}/api/v1/internal/room-prompt");
+        let enter_room_url = format!("{base}/api/v1/internal/enter-room");
+        let search_messages_url = format!("{base}/api/v1/internal/search-messages");
+        let room_context_url = format!("{base}/api/v1/internal/room-context");
+        let add_agent_url = format!("{base}/api/v1/internal/manager/add-agent");
+        let remove_agent_url = format!("{base}/api/v1/internal/manager/remove-agent");
+        let room_info_url = format!("{base}/api/v1/internal/manager/room-info");
+
+        if agent.is_manager() {
+            return serde_json::json!({
+                "is_manager": true,
+                "chatroom_callback_url": callback_url,
+                "chatroom_add_agent_url": add_agent_url,
+                "chatroom_remove_agent_url": remove_agent_url,
+                "chatroom_room_prompt_url": room_prompt_url,
+                "chatroom_room_info_url": room_info_url,
+                "chatroom_search_messages_url": search_messages_url,
+                "chatroom_room_context_url": room_context_url,
+                "room_id": active_room.room_id,
+                "room_name": active_room.name,
+                "workspace_path": active_room.workspace_path,
+                "room_tmp_dir": room_tmp_dir,
+                "room_prompts": active_room.room_prompts,
+                "agent_id": agent.agent_id,
+                "agent_name": "Manager",
+                "stored_agent_name": agent.name,
+                "agent_role": agent.role_title,
+                "agent_token": agent.agent_secret_token,
+            });
+        }
+
+        let now = Utc::now();
+        let lock_remaining_secs = agent
+            .room_locked_until
+            .and_then(|u| (u - now).to_std().ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let is_locked = agent.is_locked_at(now);
+        let badges = self.build_agent_membership_badges(agent);
+        let joined_rooms: Vec<serde_json::Value> = badges
+            .into_iter()
+            .map(|b| {
+                serde_json::json!({
+                    "room_id": b.room_id,
+                    "room_name": b.room_name,
+                    "node_id": b.node_id,
+                    "workspace_path": b.workspace_path,
+                    "is_active": b.is_active_room,
+                    "unread_count": b.unread_count,
+                    "unread_mentions": b.waiting_mention_count,
+                    "last_delivered_seq": b.last_delivered_seq,
+                    "room_last_seq": b.room_last_seq,
+                    "is_locked": is_locked && b.is_active_room,
+                    "lock_remaining_secs": if b.is_active_room { lock_remaining_secs } else { 0 },
+                })
+            })
+            .collect();
+
+        serde_json::json!({
+            "is_manager": false,
+            "chatroom_callback_url": callback_url,
+            "chatroom_schedule_url": schedule_url,
+            "chatroom_room_prompt_url": room_prompt_url,
+            "chatroom_enter_room_url": enter_room_url,
+            "chatroom_search_messages_url": search_messages_url,
+            "chatroom_room_context_url": room_context_url,
+            "room_id": active_room.room_id,
+            "room_name": active_room.name,
+            "workspace_path": active_room.workspace_path,
+            "room_tmp_dir": room_tmp_dir,
+            "room_prompts": active_room.room_prompts,
+            "joined_rooms": joined_rooms,
+            "is_free": !is_locked,
+            "lock_remaining_secs": lock_remaining_secs,
+            "agent_id": agent.agent_id,
+            "agent_name": agent.name,
+            "agent_role": agent.role_title,
+            "agent_token": agent.agent_secret_token,
+        })
+    }
+
+    pub async fn sync_agent_chatroom_context(&self, agent_id: &str) {
+        let Ok(Some(agent)) = self.store.get_agent(agent_id) else {
+            return;
+        };
+        let active_rid = agent
+            .active_room_id
+            .clone()
+            .or_else(|| agent.scope_room_id.clone());
+        let Some(rid) = active_rid else {
+            return;
+        };
+        let Ok(Some(room)) = self.store.get_room(&rid) else {
+            return;
+        };
+        let Ok(Some(sess)) = self
+            .ragents_client
+            .get_session(&agent.active_session_id)
+            .await
+        else {
+            return;
+        };
+        let desired_cfg = self.build_chatroom_extension_config(&agent, &room);
+        let mut exts = sess.spec.extensions.clone();
+        let mut changed = false;
+        for ext in &mut exts {
+            if ext.name == "chatroom" && ext.config != desired_cfg {
+                ext.config = desired_cfg.clone();
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = self
+                .ragents_client
+                .patch_session(
+                    &agent.active_session_id,
+                    PatchSessionSpecRequest {
+                        extensions: Some(exts),
+                        ..Default::default()
+                    },
+                )
+                .await;
         }
     }
 
@@ -1901,10 +2374,32 @@ impl RoomCoordinator {
             req.room_prompts,
         )?;
 
-        let default_name = req
+        let default_name = match req
             .default_agent_name
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "Assistant".to_string());
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            Some(explicit) => explicit,
+            None => {
+                let base = format!(
+                    "{}_Assistant",
+                    crate::store::sanitize_room_name_for_manager(&room.name)
+                );
+                let mut candidate = base.clone();
+                let mut suffix = 2u32;
+                while self
+                    .store
+                    .get_agent_by_name_any_room(&candidate)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    candidate = format!("{base}_{suffix}");
+                    suffix += 1;
+                }
+                candidate
+            }
+        };
         let default_role = req
             .default_agent_role
             .filter(|s| !s.trim().is_empty())
@@ -1930,6 +2425,8 @@ impl RoomCoordinator {
                     prompt_hint: req.prompt_hint.or(Some(mgr.default_prompt_hint)),
                     node_id: req.node_id.or(mgr.default_node_id),
                     workspace_path: req.workspace_path.or(mgr.default_workspace_root),
+                    room_lock_secs: None,
+                    initial_context_limit: None,
                 },
                 "system",
             )
@@ -1939,9 +2436,12 @@ impl RoomCoordinator {
         let pending_pool = self.build_room_pending_pool(&updated_room.room_id);
         Ok(RoomDetailResponse {
             room: updated_room,
-            manager_agent: Some(manager_agent.into()),
-            agents: vec![agent.into()],
+            manager_agent: Some(self.to_agent_public(manager_agent)),
+            agents: vec![self.to_agent_public(agent)],
             messages: vec![],
+            has_earlier_messages: false,
+            earliest_loaded_seq: None,
+            total_messages: 0,
             flow_logs: vec![],
             pending_pool,
         })
@@ -1958,6 +2458,9 @@ impl RoomCoordinator {
         let mgr = self.store.get_manager_settings()?;
 
         let agent_id = format!("agt_mgr_{}", Uuid::now_v7());
+        let stored_mgr_name =
+            self.store
+                .make_unique_manager_name(&room.name, &room.room_id, Some(&agent_id))?;
         let agent_secret_token = format!("agtok_{}{}", Uuid::now_v7(), Uuid::new_v4());
         let model_name = mgr.manager_model.clone();
         let reasoning_effort = mgr.default_reasoning_effort.clone();
@@ -1984,6 +2487,8 @@ impl RoomCoordinator {
         let remove_agent_url = format!("{base}/api/v1/internal/manager/remove-agent");
         let room_prompt_url = format!("{base}/api/v1/internal/room-prompt");
         let room_info_url = format!("{base}/api/v1/internal/manager/room-info");
+        let search_messages_url = format!("{base}/api/v1/internal/search-messages");
+        let room_context_url = format!("{base}/api/v1/internal/room-context");
 
         let room_tmp_dir = Self::room_tmp_dir(&room.room_id);
         let extra_tmp_dirs = vec![PathBuf::from(&room_tmp_dir)];
@@ -1999,6 +2504,8 @@ impl RoomCoordinator {
                 "chatroom_remove_agent_url": remove_agent_url,
                 "chatroom_room_prompt_url": room_prompt_url,
                 "chatroom_room_info_url": room_info_url,
+                "chatroom_search_messages_url": search_messages_url,
+                "chatroom_room_context_url": room_context_url,
                 "room_id": room.room_id,
                 "room_name": room.name,
                 "workspace_path": room.workspace_path,
@@ -2006,6 +2513,7 @@ impl RoomCoordinator {
                 "room_prompts": room.room_prompts,
                 "agent_id": agent_id,
                 "agent_name": "Manager",
+                "stored_agent_name": stored_mgr_name,
                 "agent_role": "聊天室管家",
                 "agent_token": agent_secret_token,
             }),
@@ -2060,8 +2568,14 @@ impl RoomCoordinator {
         let now = Utc::now();
         let manager_agent = RoomAgent {
             agent_id,
-            room_id: room.room_id,
-            name: "Manager".to_string(),
+            room_id: room.room_id.clone(),
+            agent_kind: AgentKind::RoomManager,
+            scope_room_id: Some(room.room_id.clone()),
+            active_room_id: Some(room.room_id.clone()),
+            room_lock_secs: None,
+            room_locked_until: None,
+            pending_handoff_room_id: None,
+            name: stored_mgr_name,
             role_title: "聊天室管家".to_string(),
             avatar: "🎩".to_string(),
             persona_prompt: mgr.manager_system_prompt,
@@ -2078,6 +2592,9 @@ impl RoomCoordinator {
                 working_session_id: sess_id,
                 compaction_session_id: None,
                 tokens_before: None,
+                room_id: Some(room.room_id.clone()),
+                room_name: Some(room.name.clone()),
+                transition_reason: Some("init".to_string()),
                 created_at: now,
             }],
             last_delivered_seq: room.last_msg_seq,
@@ -2088,7 +2605,13 @@ impl RoomCoordinator {
             created_at: now,
         };
 
-        let (inserted, _) = self.store.insert_agent(manager_agent)?;
+        let (inserted, _) = self.store.insert_agent_in_room(
+            manager_agent,
+            &room.room_id,
+            mgr.default_agent_join_context_limit,
+            None,
+            true,
+        )?;
         Ok(inserted)
     }
 
@@ -2104,15 +2627,15 @@ impl RoomCoordinator {
             .ok_or_else(|| anyhow::anyhow!("room {room_id} not found"))?;
         let mgr = self.store.get_manager_settings()?;
 
-        let clean_name: String = req
-            .name
-            .trim()
-            .trim_start_matches('@')
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        if clean_name.is_empty() || clean_name.eq_ignore_ascii_case("Manager") {
-            anyhow::bail!("Invalid or reserved agent name '{}'", req.name);
+        let clean_name = crate::store::validate_standard_agent_name(&req.name)?;
+        if let Some(dup) = self.store.get_agent_by_name_any_room(&clean_name)? {
+            anyhow::bail!(
+                "Agent 名称 '{}' 已存在（全局唯一，agent_id={}）。请更换其他名称（建议加房间前缀，如 '{}_{}'）。",
+                dup.name,
+                dup.agent_id,
+                crate::store::sanitize_room_name_for_manager(&room.name),
+                clean_name
+            );
         }
 
         let agent_id = format!("agt_{}", Uuid::now_v7());
@@ -2230,37 +2753,62 @@ impl RoomCoordinator {
             }
         };
 
+        let updated_room_snapshot = self.store.get_room(room_id)?.unwrap_or(room);
         let mut extensions = mgr.default_extensions;
         extensions.retain(|e| e.name != "chatroom");
         for ext in &mut extensions {
             ext.path = String::new();
         }
 
-        let callback_url = format!(
-            "{}/api/v1/internal/agent-speak",
-            self.callback_base_url.trim_end_matches('/')
-        );
-        let schedule_url = format!(
-            "{}/api/v1/internal/agent-schedule",
-            self.callback_base_url.trim_end_matches('/')
-        );
-        let room_prompt_url = format!(
-            "{}/api/v1/internal/room-prompt",
-            self.callback_base_url.trim_end_matches('/')
-        );
+        let base = self.callback_base_url.trim_end_matches('/');
+        let callback_url = format!("{base}/api/v1/internal/agent-speak");
+        let schedule_url = format!("{base}/api/v1/internal/agent-schedule");
+        let room_prompt_url = format!("{base}/api/v1/internal/room-prompt");
+        let enter_room_url = format!("{base}/api/v1/internal/enter-room");
+        let search_messages_url = format!("{base}/api/v1/internal/search-messages");
+        let room_context_url = format!("{base}/api/v1/internal/room-context");
+        let now = Utc::now();
+        let effective_lock_secs = req
+            .room_lock_secs
+            .unwrap_or(mgr.default_agent_room_lock_secs);
+        let initial_ctx_limit = req
+            .initial_context_limit
+            .unwrap_or(mgr.default_agent_join_context_limit)
+            .clamp(1, 200);
+        let joined_rooms_init = vec![serde_json::json!({
+            "room_id": updated_room_snapshot.room_id,
+            "room_name": updated_room_snapshot.name,
+            "node_id": updated_room_snapshot.node_id,
+            "workspace_path": pinned_workspace_str,
+            "is_active": true,
+            "unread_count": 0,
+            "unread_mentions": 0,
+            "last_delivered_seq": updated_room_snapshot.last_msg_seq,
+            "room_last_seq": updated_room_snapshot.last_msg_seq,
+            "is_locked": effective_lock_secs > 0,
+            "lock_remaining_secs": effective_lock_secs,
+        })];
+
         extensions.push(ExtensionSpec {
             name: "chatroom".to_string(),
             path: String::new(),
             enabled: true,
             config: serde_json::json!({
+                "is_manager": false,
                 "chatroom_callback_url": callback_url,
                 "chatroom_schedule_url": schedule_url,
                 "chatroom_room_prompt_url": room_prompt_url,
-                "room_id": room.room_id,
-                "room_name": room.name,
+                "chatroom_enter_room_url": enter_room_url,
+                "chatroom_search_messages_url": search_messages_url,
+                "chatroom_room_context_url": room_context_url,
+                "room_id": updated_room_snapshot.room_id,
+                "room_name": updated_room_snapshot.name,
                 "workspace_path": pinned_workspace_str,
                 "room_tmp_dir": room_tmp_dir,
-                "room_prompts": room.room_prompts,
+                "room_prompts": updated_room_snapshot.room_prompts,
+                "joined_rooms": joined_rooms_init,
+                "is_free": effective_lock_secs == 0,
+                "lock_remaining_secs": effective_lock_secs,
                 "agent_id": agent_id,
                 "agent_name": clean_name,
                 "agent_role": req.role_title,
@@ -2271,8 +2819,14 @@ impl RoomCoordinator {
         });
 
         let mut labels = BTreeMap::new();
-        labels.insert("ragents.chat.room_id".to_string(), room.room_id.clone());
-        labels.insert("ragents.chat.room_name".to_string(), room.name.clone());
+        labels.insert(
+            "ragents.chat.room_id".to_string(),
+            updated_room_snapshot.room_id.clone(),
+        );
+        labels.insert(
+            "ragents.chat.room_name".to_string(),
+            updated_room_snapshot.name.clone(),
+        );
         labels.insert("ragents.chat.agent_id".to_string(), agent_id.clone());
         labels.insert("ragents.chat.agent_name".to_string(), clean_name.clone());
         labels.insert("ragents.chat.role_title".to_string(), req.role_title.clone());
@@ -2309,10 +2863,20 @@ impl RoomCoordinator {
             .await?;
 
         let sess_id = SessionId::new(created_sess.session.metadata.id);
-        let now = Utc::now();
+        let locked_until = if effective_lock_secs > 0 {
+            Some(now + chrono::Duration::seconds(effective_lock_secs as i64))
+        } else {
+            None
+        };
         let agent = RoomAgent {
             agent_id,
-            room_id: room.room_id,
+            room_id: updated_room_snapshot.room_id.clone(),
+            agent_kind: AgentKind::Standard,
+            scope_room_id: None,
+            active_room_id: Some(updated_room_snapshot.room_id.clone()),
+            room_lock_secs: req.room_lock_secs,
+            room_locked_until: locked_until,
+            pending_handoff_room_id: None,
             name: clean_name,
             role_title: req.role_title,
             avatar: if req.avatar.trim().is_empty() {
@@ -2334,9 +2898,12 @@ impl RoomCoordinator {
                 working_session_id: sess_id,
                 compaction_session_id: None,
                 tokens_before: None,
+                room_id: Some(updated_room_snapshot.room_id.clone()),
+                room_name: Some(updated_room_snapshot.name.clone()),
+                transition_reason: Some("init".to_string()),
                 created_at: now,
             }],
-            last_delivered_seq: room.last_msg_seq,
+            last_delivered_seq: updated_room_snapshot.last_msg_seq,
             runtime_state: AgentRuntimeState::Idle,
             active_activation_id: None,
             agent_secret_token,
@@ -2344,11 +2911,21 @@ impl RoomCoordinator {
             created_at: now,
         };
 
-        let (inserted, updated_room) = self.store.insert_agent(agent)?;
-        self.emit_room_event(ChatroomEvent::AgentUpdated {
-            room_id: updated_room.room_id.clone(),
-            agent: inserted.clone().into(),
-        });
+        let initial_synced = updated_room_snapshot.last_msg_seq == 0;
+        let (inserted, updated_room) = self.store.insert_agent_in_room(
+            agent,
+            &updated_room_snapshot.room_id,
+            initial_ctx_limit,
+            Some(effective_lock_secs),
+            initial_synced,
+        )?;
+        if inserted.is_locked_at(Utc::now()) {
+            self.known_locked_agents
+                .lock()
+                .expect("known_locked_agents mutex poisoned")
+                .insert(inserted.agent_id.clone());
+        }
+        self.emit_agent_updated_everywhere(&inserted);
         self.emit_room_event(ChatroomEvent::RoomUpdated {
             room_id: updated_room.room_id.clone(),
             room: updated_room,
@@ -2356,9 +2933,89 @@ impl RoomCoordinator {
         Ok(inserted)
     }
 
-    pub async fn patch_agent_in_room(
+    pub async fn attach_existing_agent_to_room(
         &self,
         room_id: &str,
+        req: AttachAgentToRoomRequest,
+    ) -> anyhow::Result<RoomAgent> {
+        let mgr = self.store.get_manager_settings()?;
+        let limit = req
+            .initial_context_limit
+            .unwrap_or(mgr.default_agent_join_context_limit)
+            .clamp(1, 200);
+        let (attached, updated_room, _) =
+            self.store
+                .attach_existing_agent_to_room(room_id, &req.agent_id, limit)?;
+
+        self.sync_agent_chatroom_context(&attached.agent_id).await;
+        self.emit_agent_updated_everywhere(&attached);
+        self.emit_room_event(ChatroomEvent::RoomUpdated {
+            room_id: updated_room.room_id.clone(),
+            room: updated_room,
+        });
+        self.emit_flow_status(
+            room_id,
+            format!(
+                "[➕ 邀请成员] 已将全局智能体 @{} ({}) 拉入本房间 (入群上下文窗口 {} 条)",
+                attached.name, attached.role_title, limit
+            ),
+        );
+        Ok(attached)
+    }
+
+    pub async fn release_agent_lock(
+        &self,
+        agent_id: &str,
+        cancel_active: bool,
+    ) -> anyhow::Result<RoomAgent> {
+        let existing = self
+            .store
+            .get_agent(agent_id)?
+            .ok_or_else(|| anyhow::anyhow!("agent {agent_id} not found"))?;
+        if existing.is_manager() {
+            anyhow::bail!("Room @Manager 绑定在所属房间，不支持解除锁定");
+        }
+        if cancel_active {
+            if let Some(ref act_id) = existing.active_activation_id {
+                let _ = self.ragents_client.cancel_activation(act_id).await;
+            }
+        }
+        self.was_locked_on_activation
+            .lock()
+            .expect("was_locked_on_activation mutex poisoned")
+            .remove(agent_id);
+        self.known_locked_agents
+            .lock()
+            .expect("known_locked_agents mutex poisoned")
+            .remove(agent_id);
+
+        let released = self.store.release_agent_room_lock(agent_id)?;
+        if let Some(ref rid) = released.active_room_id {
+            self.emit_flow_status(
+                rid,
+                format!(
+                    "[🔓 手动释放] @{} 已被手动解除当前房间锁定，进入 Free 状态",
+                    released.name
+                ),
+            );
+        }
+        self.sync_agent_chatroom_context(&released.agent_id).await;
+        self.emit_agent_updated_everywhere(&released);
+
+        if released.runtime_state == AgentRuntimeState::Idle
+            && released.active_activation_id.is_none()
+        {
+            let coord = self.clone();
+            let ag_clone = released.clone();
+            tokio::spawn(async move {
+                let _ = coord.evaluate_free_agent_dispatch(&ag_clone).await;
+            });
+        }
+        Ok(released)
+    }
+
+    pub async fn patch_agent_global(
+        &self,
         agent_id: &str,
         patch: PatchAgentRequest,
     ) -> anyhow::Result<RoomAgent> {
@@ -2366,9 +3023,6 @@ impl RoomCoordinator {
             .store
             .get_agent(agent_id)?
             .ok_or_else(|| anyhow::anyhow!("agent {agent_id} not found"))?;
-        if existing.room_id != room_id {
-            anyhow::bail!("agent {agent_id} does not belong to room {room_id}");
-        }
 
         let prompt_changed = patch
             .persona_prompt
@@ -2406,10 +3060,48 @@ impl RoomCoordinator {
             )
             .await;
 
-        self.emit_room_event(ChatroomEvent::AgentUpdated {
-            room_id: room_id.to_string(),
-            agent: updated.clone().into(),
-        });
+        self.sync_agent_chatroom_context(&updated.agent_id).await;
+        self.emit_agent_updated_everywhere(&updated);
+        Ok(updated)
+    }
+
+    pub async fn patch_agent_in_room(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+        patch: PatchAgentRequest,
+    ) -> anyhow::Result<RoomAgent> {
+        let existing = self
+            .store
+            .get_agent_in_room(room_id, agent_id)?
+            .ok_or_else(|| anyhow::anyhow!("agent {agent_id} does not belong to room {room_id}"))?;
+        let _ = existing;
+        let updated = self.patch_agent_global(agent_id, patch).await?;
+        Ok(self
+            .store
+            .get_agent_in_room(room_id, agent_id)?
+            .unwrap_or(updated))
+    }
+
+    pub async fn patch_room_and_sync(
+        &self,
+        room_id: &str,
+        patch: PatchRoomRequest,
+    ) -> anyhow::Result<Room> {
+        let name_changed = patch.name.is_some();
+        let updated = self.store.patch_room(room_id, patch)?;
+        if name_changed {
+            if let Ok(Some(mgr)) = self.store.get_room_manager_agent(room_id) {
+                self.sync_agent_chatroom_context(&mgr.agent_id).await;
+                self.emit_agent_updated_everywhere(&mgr);
+            }
+            if let Ok(members) = self.store.list_room_agents(room_id) {
+                for m in members {
+                    self.sync_agent_chatroom_context(&m.agent_id).await;
+                    self.emit_agent_updated_everywhere(&m);
+                }
+            }
+        }
         Ok(updated)
     }
 
@@ -2419,25 +3111,70 @@ impl RoomCoordinator {
         agent_id: &str,
     ) -> anyhow::Result<()> {
         if let Ok(Some(ag)) = self.store.get_agent(agent_id) {
-            if ag.name.eq_ignore_ascii_case("Manager") {
+            if ag.is_manager() {
                 anyhow::bail!("cannot remove built-in @Manager agent");
             }
+            // If this agent is currently active in `room_id`, save its session permissions first
+            // so shared-workspace rooms keep their grants and cancel any running activation cleanly.
+            if ag.active_room_id.as_deref() == Some(room_id) {
+                if let Some(ref act_id) = ag.active_activation_id {
+                    let _ = self.ragents_client.cancel_activation(act_id).await;
+                }
+                if let (Ok(Some(room)), Ok(Some(sess))) = (
+                    self.store.get_room(room_id),
+                    self.ragents_client.get_session(&ag.active_session_id).await,
+                ) {
+                    let (pk_node, pk_ws) = crate::store::permission_key_for_room(&room);
+                    let _ = self.store.save_agent_workspace_permissions(
+                        agent_id,
+                        &pk_node,
+                        &pk_ws,
+                        &sess.spec.permissions,
+                    );
+                }
+            }
         }
-        let removed = self.store.remove_agent(room_id, agent_id)?;
-        let _ = self
-            .ragents_client
-            .patch_session(
-                &removed.active_session_id,
-                PatchSessionSpecRequest {
-                    desired_phase: Some(DesiredSessionPhase::Closed),
-                    ..Default::default()
-                },
-            )
-            .await;
+
+        let res = self.store.remove_agent_from_room(room_id, agent_id)?;
+        if res.deleted_agent || res.removed_agent.active_room_id.is_none() {
+            let _ = self
+                .ragents_client
+                .patch_session(
+                    &res.removed_agent.active_session_id,
+                    PatchSessionSpecRequest {
+                        desired_phase: Some(DesiredSessionPhase::Closed),
+                        ..Default::default()
+                    },
+                )
+                .await;
+        }
         self.emit_room_event(ChatroomEvent::AgentRemoved {
             room_id: room_id.to_string(),
             agent_id: agent_id.to_string(),
         });
+        if res.deleted_agent {
+            self.known_locked_agents
+                .lock()
+                .expect("known_locked_agents mutex poisoned")
+                .remove(agent_id);
+            self.was_locked_on_activation
+                .lock()
+                .expect("was_locked_on_activation mutex poisoned")
+                .remove(agent_id);
+            self.emit_room_event(ChatroomEvent::GlobalAgentRemoved {
+                agent_id: agent_id.to_string(),
+            });
+        } else {
+            self.sync_agent_chatroom_context(agent_id).await;
+            self.emit_agent_updated_everywhere(&res.removed_agent);
+            if res.removed_agent.active_room_id.is_none() {
+                let coord = self.clone();
+                let ag_clone = res.removed_agent.clone();
+                tokio::spawn(async move {
+                    let _ = coord.evaluate_free_agent_dispatch(&ag_clone).await;
+                });
+            }
+        }
         if let Ok(Some(room)) = self.store.get_room(room_id) {
             self.emit_room_event(ChatroomEvent::RoomUpdated {
                 room_id: room_id.to_string(),
@@ -2448,12 +3185,36 @@ impl RoomCoordinator {
     }
 
     pub async fn delete_room_and_sessions(&self, room_id: &str) -> anyhow::Result<()> {
-        let agents = self.store.delete_room(room_id)?;
-        for agent in agents {
+        // Save session permissions for agents currently active in `room_id` before deleting.
+        if let Ok(Some(room)) = self.store.get_room(room_id) {
+            let (pk_node, pk_ws) = crate::store::permission_key_for_room(&room);
+            if let Ok(members) = self.store.list_room_agents(room_id) {
+                for ag in members {
+                    if ag.active_room_id.as_deref() == Some(room_id) {
+                        if let Some(ref act_id) = ag.active_activation_id {
+                            let _ = self.ragents_client.cancel_activation(act_id).await;
+                        }
+                        if let Ok(Some(sess)) =
+                            self.ragents_client.get_session(&ag.active_session_id).await
+                        {
+                            let _ = self.store.save_agent_workspace_permissions(
+                                &ag.agent_id,
+                                &pk_node,
+                                &pk_ws,
+                                &sess.spec.permissions,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let deleted = self.store.delete_room(room_id)?;
+        if let Some(mgr) = deleted.manager_agent {
             let _ = self
                 .ragents_client
                 .patch_session(
-                    &agent.active_session_id,
+                    &mgr.active_session_id,
                     PatchSessionSpecRequest {
                         desired_phase: Some(DesiredSessionPhase::Closed),
                         ..Default::default()
@@ -2461,7 +3222,614 @@ impl RoomCoordinator {
                 )
                 .await;
         }
+        for res in deleted.affected_agents {
+            let ag = res.removed_agent;
+            if res.deleted_agent || ag.active_room_id.is_none() {
+                let _ = self
+                    .ragents_client
+                    .patch_session(
+                        &ag.active_session_id,
+                        PatchSessionSpecRequest {
+                            desired_phase: Some(DesiredSessionPhase::Closed),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+            }
+            if res.deleted_agent {
+                self.known_locked_agents
+                    .lock()
+                    .expect("known_locked_agents mutex poisoned")
+                    .remove(&ag.agent_id);
+                self.was_locked_on_activation
+                    .lock()
+                    .expect("was_locked_on_activation mutex poisoned")
+                    .remove(&ag.agent_id);
+                self.emit_room_event(ChatroomEvent::GlobalAgentRemoved {
+                    agent_id: ag.agent_id,
+                });
+            } else {
+                self.sync_agent_chatroom_context(&ag.agent_id).await;
+                self.emit_agent_updated_everywhere(&ag);
+                if ag.active_room_id.is_none() {
+                    let coord = self.clone();
+                    tokio::spawn(async move {
+                        let _ = coord.evaluate_free_agent_dispatch(&ag).await;
+                    });
+                }
+            }
+        }
         Ok(())
+    }
+
+    pub async fn switch_agent_to_room(
+        &self,
+        agent_id: &str,
+        target_room_id: &str,
+        reason: &str,
+        deliver_entry_context: bool,
+    ) -> anyhow::Result<RoomAgent> {
+        let switch_lock = self.agent_switch_lock(agent_id);
+        let _guard = switch_lock.lock().await;
+
+        let agent = self
+            .store
+            .get_agent(agent_id)?
+            .ok_or_else(|| anyhow::anyhow!("agent {agent_id} not found"))?;
+        if agent.is_manager() {
+            anyhow::bail!("Room Manager 无法切换到其他房间");
+        }
+        let target_room = self
+            .store
+            .get_room(target_room_id)?
+            .ok_or_else(|| anyhow::anyhow!("room {target_room_id} not found"))?;
+        if !self
+            .store
+            .is_agent_member_of_room(target_room_id, agent_id)?
+        {
+            anyhow::bail!(
+                "Agent @{} 未加入目标房间「{}」，禁止进入",
+                agent.name,
+                target_room.name
+            );
+        }
+
+        let mgr = self.store.get_manager_settings()?;
+        let lock_secs = agent.room_lock_secs.unwrap_or(mgr.default_agent_room_lock_secs);
+
+        if agent.active_room_id.as_deref() == Some(target_room_id) {
+            let locked = self
+                .store
+                .lock_agent_to_room(agent_id, target_room_id, lock_secs)?;
+            let _ = self.store.set_agent_pending_handoff(agent_id, None);
+            if lock_secs > 0 {
+                self.known_locked_agents
+                    .lock()
+                    .expect("known_locked_agents mutex poisoned")
+                    .insert(agent_id.to_string());
+            }
+            self.sync_agent_chatroom_context(agent_id).await;
+            self.emit_agent_updated_everywhere(&locked);
+            if deliver_entry_context {
+                let _ = self
+                    .deliver_entry_batch_after_switch(&target_room, &locked, reason)
+                    .await;
+            }
+            return Ok(self.store.get_agent(agent_id)?.unwrap_or(locked));
+        }
+
+        let old_room_id_opt = agent.active_room_id.clone();
+        let old_sid = agent.active_session_id.clone();
+
+        if let Some(ref old_rid) = old_room_id_opt {
+            self.cancel_agent_per_agent_timer(old_rid, agent_id);
+            {
+                let mut peek_guard = self
+                    .room_peek_states
+                    .lock()
+                    .expect("room_peek_states mutex poisoned");
+                if let Some(st) = peek_guard.get_mut(old_rid) {
+                    st.eligible_queue.retain(|(id, _)| id != agent_id);
+                    st.muted_queue.retain(|(id, _)| id != agent_id);
+                    if st.active_peeking_agent_id.as_deref() == Some(agent_id) {
+                        st.active_peeking_agent_id = None;
+                    }
+                }
+            }
+            let _ = self.store.discard_room_unpeeked_messages(old_rid, agent_id);
+            self.emit_flow_status(
+                old_rid,
+                format!(
+                    "[🚪 离开房间] @{} 离开本房间并进入「{}」({})，已丢弃未窥屏积压消息",
+                    agent.name, target_room.name, reason
+                ),
+            );
+        }
+
+        let old_sess_opt = self.ragents_client.get_session(&old_sid).await.ok().flatten();
+        if let Some(ref old_sess) = old_sess_opt {
+            if let Some(ref old_rid) = old_room_id_opt {
+                if let Ok(Some(old_room)) = self.store.get_room(old_rid) {
+                    let (pk_node, pk_ws) = crate::store::permission_key_for_room(&old_room);
+                    let _ = self.store.save_agent_workspace_permissions(
+                        agent_id,
+                        &pk_node,
+                        &pk_ws,
+                        &old_sess.spec.permissions,
+                    );
+                }
+            }
+        }
+
+        let effective_count = old_sess_opt
+            .as_ref()
+            .map(|s| s.status.effective_context_item_count)
+            .unwrap_or(0);
+        let sources = if effective_count > 0 {
+            vec![SessionSource {
+                kind: SessionSourceKind::ContinuedFrom,
+                session_id: old_sid.clone(),
+                from_context_pos: ContextPos::new(0),
+                through_context_pos: ContextPos::new(effective_count - 1),
+            }]
+        } else {
+            vec![]
+        };
+
+        let target_scheduling = match (&target_room.node_id, &target_room.workspace_path) {
+            (Some(nid), Some(ws)) => SchedulingMode::Pinned {
+                node_id: NodeId::new(nid.clone()),
+                workspace_path: PathBuf::from(ws),
+            },
+            _ => SchedulingMode::Floating {
+                node_selector: BTreeMap::new(),
+            },
+        };
+
+        let (target_pk_node, target_pk_ws) = crate::store::permission_key_for_room(&target_room);
+        let restored_permissions = self
+            .store
+            .load_agent_workspace_permissions(agent_id, &target_pk_node, &target_pk_ws)?
+            .unwrap_or_default();
+
+        let target_tmp_dir = Self::room_tmp_dir(&target_room.room_id);
+        let extra_tmp_dirs = vec![PathBuf::from(&target_tmp_dir)];
+
+        let mut base_extensions = old_sess_opt
+            .as_ref()
+            .map(|s| s.spec.extensions.clone())
+            .unwrap_or_else(|| mgr.default_extensions.clone());
+        base_extensions.retain(|e| e.name != "chatroom");
+        for ext in &mut base_extensions {
+            ext.path = String::new();
+        }
+        if !base_extensions.iter().any(|e| e.name == "session_history") {
+            base_extensions.push(ExtensionSpec {
+                name: "session_history".to_string(),
+                path: String::new(),
+                enabled: true,
+                config: serde_json::json!({}),
+                allowed_dirs: vec![],
+                filter_env: vec![],
+            });
+        }
+        if !base_extensions.iter().any(|e| e.name == "permissions") {
+            base_extensions.push(ExtensionSpec {
+                name: "permissions".to_string(),
+                path: String::new(),
+                enabled: true,
+                config: serde_json::json!({}),
+                allowed_dirs: vec![],
+                filter_env: vec![],
+            });
+        }
+
+        // Build chatroom config reflecting target room as active
+        let mut preview_agent = agent.clone();
+        preview_agent.active_room_id = Some(target_room.room_id.clone());
+        preview_agent.room_locked_until = if lock_secs > 0 {
+            Some(Utc::now() + chrono::Duration::seconds(lock_secs as i64))
+        } else {
+            None
+        };
+        let chatroom_cfg = self.build_chatroom_extension_config(&preview_agent, &target_room);
+        base_extensions.push(ExtensionSpec {
+            name: "chatroom".to_string(),
+            path: String::new(),
+            enabled: true,
+            config: chatroom_cfg,
+            allowed_dirs: vec![],
+            filter_env: vec!["RAGENTS_CHAT_AUTH_TOKEN".to_string()],
+        });
+
+        let mut labels = BTreeMap::new();
+        labels.insert("ragents.chat.room_id".to_string(), target_room.room_id.clone());
+        labels.insert("ragents.chat.room_name".to_string(), target_room.name.clone());
+        labels.insert("ragents.chat.agent_id".to_string(), agent.agent_id.clone());
+        labels.insert("ragents.chat.agent_name".to_string(), agent.name.clone());
+        labels.insert("ragents.chat.role_title".to_string(), agent.role_title.clone());
+        if target_room.workspace_path.is_none() {
+            if let Some(ref pref_nid) = target_room.node_id {
+                labels.insert("ragents.io/preferred-node".to_string(), pref_nid.clone());
+            }
+        }
+
+        let reasoning_cfg = build_reasoning_config(
+            agent.reasoning_effort.as_deref(),
+            agent.reasoning_summary.as_deref(),
+        );
+        let created_sess = self
+            .ragents_client
+            .create_session(CreateSessionRequest {
+                session_id: None,
+                labels,
+                spec: SessionSpec {
+                    scheduling: target_scheduling.clone(),
+                    sources,
+                    producer: None,
+                    desired_phase: DesiredSessionPhase::Open,
+                    system_prompt: Some(agent.persona_prompt.clone()),
+                    model: Some(ModelRequestSpec {
+                        name: agent.model.clone(),
+                        temperature: None,
+                        max_output_tokens: None,
+                        reasoning: reasoning_cfg,
+                        built_in_tools: build_built_in_tools(agent.web_search),
+                    }),
+                    extensions: base_extensions,
+                    permissions: restored_permissions,
+                    extra_tmp_dirs,
+                },
+                initial_message: None,
+            })
+            .await?;
+
+        let new_sid = SessionId::new(created_sess.session.metadata.id);
+        let _ = self
+            .ragents_client
+            .patch_session(
+                &old_sid,
+                PatchSessionSpecRequest {
+                    desired_phase: Some(DesiredSessionPhase::Closed),
+                    ..Default::default()
+                },
+            )
+            .await;
+
+        let switched_agent = self.store.record_agent_room_switch(
+            agent_id,
+            &target_room.room_id,
+            &target_room.name,
+            new_sid,
+            target_scheduling,
+            lock_secs,
+            old_room_id_opt.as_deref(),
+        )?;
+        if lock_secs > 0 {
+            self.known_locked_agents
+                .lock()
+                .expect("known_locked_agents mutex poisoned")
+                .insert(agent_id.to_string());
+        }
+
+        self.emit_flow_status(
+            &target_room.room_id,
+            format!(
+                "[🚪 进入房间] @{} 已切换进入「{}」({})，已继承 {} 条历史上下文并锁定 {}s",
+                switched_agent.name,
+                target_room.name,
+                reason,
+                effective_count,
+                lock_secs
+            ),
+        );
+        self.sync_agent_chatroom_context(agent_id).await;
+        self.emit_agent_updated_everywhere(&switched_agent);
+
+        if deliver_entry_context {
+            let _ = self
+                .deliver_entry_batch_after_switch(&target_room, &switched_agent, reason)
+                .await;
+        }
+        Ok(self.store.get_agent(agent_id)?.unwrap_or(switched_agent))
+    }
+
+    async fn deliver_entry_batch_after_switch(
+        &self,
+        room: &Room,
+        agent: &RoomAgent,
+        reason: &str,
+    ) -> anyhow::Result<()> {
+        let mgr = self.store.get_manager_settings()?;
+        let entry_msgs = self.store.collect_room_entry_messages(
+            &room.room_id,
+            agent,
+            mgr.default_agent_join_context_limit,
+        )?;
+        let from_human = entry_msgs.iter().any(|m| m.sender_kind == SenderKind::Human);
+        let has_realtime = entry_msgs.iter().any(|m| m.is_realtime);
+        let has_mention = entry_msgs.iter().any(|m| {
+            m.mentions
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(&agent.name))
+        });
+
+        let payload = if !entry_msgs.is_empty() {
+            let mut s = format!(
+                "=== [Entered Room \"{}\" (room_id={}, trigger={})] ===\n",
+                room.name, room.room_id, reason
+            );
+            s.push_str(&format_delivery_payload(
+                room,
+                agent,
+                &entry_msgs,
+                DeliveryMode::DirectMention,
+            ));
+            s
+        } else if reason == "chatroom_enter_room" {
+            format!(
+                "=== [Entered Room \"{}\" (room_id={}, trigger=chatroom_enter_room)] ===\n\
+                 You have successfully switched into room \"{}\". There are currently no unread messages \
+                 (latest seq: #{}). Use `chatroom_get_context` or `chatroom_search_messages` if you want to inspect history, \
+                 or call `chatroom_speak` if you wish to post to this room.",
+                room.name, room.room_id, room.name, room.last_msg_seq
+            )
+        } else {
+            return Ok(());
+        };
+
+        let max_seq = room.last_msg_seq;
+        self.store
+            .mark_membership_synced(&room.room_id, &agent.agent_id, max_seq)?;
+
+        if has_mention || reason == "chatroom_enter_room" {
+            let mut dm_guard = self
+                .direct_mentions
+                .lock()
+                .expect("direct_mentions mutex poisoned");
+            dm_guard.insert(
+                agent.agent_id.clone(),
+                DirectMentionState {
+                    from_human: from_human && has_mention,
+                    spoke: false,
+                    nudged: false,
+                },
+            );
+        }
+
+        let mut metadata = build_chatroom_queue_metadata(&entry_msgs, "room_entry", true);
+        if entry_msgs.is_empty() {
+            metadata.insert(
+                "sender_name".to_string(),
+                format!("🚪 进入房间: {}", room.name),
+            );
+            metadata.insert(
+                "preview".to_string(),
+                format!("切换进入「{}」", room.name),
+            );
+        }
+
+        let queue_kind = if has_realtime {
+            QueueKind::Realtime
+        } else {
+            QueueKind::Pending
+        };
+        let resp = self
+            .ragents_client
+            .enqueue_session_message(
+                &agent.active_session_id,
+                queue_kind,
+                EnqueueSessionMessageRequest {
+                    content: vec![MessageContent::InputText { text: payload }],
+                    tool_policy: QueueToolPolicy::with_enabled(["chatroom_speak".to_string()]),
+                    metadata,
+                    model_override: None,
+                },
+            )
+            .await?;
+
+        if let Some(spawned_act_id) = resp.spawned_activation_id {
+            if let Ok(thinking_agent) = self.store.update_agent_runtime_state(
+                &agent.agent_id,
+                AgentRuntimeState::Thinking,
+                Some(spawned_act_id),
+            ) {
+                self.emit_agent_updated_everywhere(&thinking_agent);
+            }
+        } else if let Ok(Some(refreshed)) = self.store.get_agent(&agent.agent_id) {
+            self.emit_agent_updated_everywhere(&refreshed);
+        }
+        Ok(())
+    }
+
+    pub async fn evaluate_free_agent_dispatch(&self, agent: &RoomAgent) -> bool {
+        if agent.is_manager() {
+            return false;
+        }
+        let now = Utc::now();
+        if agent.is_locked_at(now)
+            || agent.runtime_state != AgentRuntimeState::Idle
+            || agent.active_activation_id.is_some()
+            || agent.pending_handoff_room_id.is_some()
+        {
+            return false;
+        }
+        let Ok(memberships) = self.store.list_agent_memberships(&agent.agent_id) else {
+            return false;
+        };
+        if memberships.is_empty() {
+            return false;
+        }
+        let schedules = self
+            .store
+            .list_agent_schedules(&agent.agent_id)
+            .unwrap_or_default();
+
+        // Priority tier: 0 = @Manager message (highest), 1 = realtime, 2 = blocking/pending
+        #[derive(Debug, Clone)]
+        struct RoomCandidate {
+            room_id: String,
+            tier: u8,
+            unread_count: u64,
+            earliest_ts: chrono::DateTime<Utc>,
+            due_schedule_id: Option<String>,
+        }
+
+        let mut best: Option<RoomCandidate> = None;
+        for (m, room) in memberships {
+            let unread = self
+                .store
+                .list_room_messages_for_member(&room.room_id, m.last_delivered_seq, agent)
+                .unwrap_or_default();
+            let unread_count = unread.len() as u64;
+
+            let mention_msgs: Vec<&RoomMessage> = unread
+                .iter()
+                .filter(|msg| {
+                    msg.mentions
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(&agent.name))
+                })
+                .collect();
+
+            let due_sched = schedules
+                .iter()
+                .filter(|s| {
+                    s.enabled
+                        && s.room_id == room.room_id
+                        && s.next_run_at.map(|t| t <= now).unwrap_or(false)
+                })
+                .min_by_key(|s| s.next_run_at);
+
+            if mention_msgs.is_empty() && due_sched.is_none() {
+                continue;
+            }
+
+            let mut tier = 2u8;
+            if mention_msgs
+                .iter()
+                .any(|msg| msg.sender_kind == SenderKind::Manager)
+            {
+                tier = 0;
+            } else if mention_msgs.iter().any(|msg| msg.is_realtime)
+                || due_sched
+                    .map(|s| s.delivery_mode == ScheduleDeliveryMode::Realtime)
+                    .unwrap_or(false)
+            {
+                tier = 1;
+            }
+
+            let earliest_msg_ts = mention_msgs
+                .iter()
+                .map(|msg| msg.created_at)
+                .min()
+                .or_else(|| unread.first().map(|msg| msg.created_at));
+            let earliest_sched_ts = due_sched.and_then(|s| s.next_run_at);
+            let earliest_ts = match (earliest_msg_ts, earliest_sched_ts) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => now,
+            };
+
+            let cand = RoomCandidate {
+                room_id: room.room_id,
+                tier,
+                unread_count,
+                earliest_ts,
+                due_schedule_id: due_sched.map(|s| s.schedule_id.clone()),
+            };
+            let replaces = match &best {
+                None => true,
+                Some(cur) => {
+                    cand.tier < cur.tier
+                        || (cand.tier == cur.tier && cand.unread_count > cur.unread_count)
+                        || (cand.tier == cur.tier
+                            && cand.unread_count == cur.unread_count
+                            && cand.earliest_ts < cur.earliest_ts)
+                        || (cand.tier == cur.tier
+                            && cand.unread_count == cur.unread_count
+                            && cand.earliest_ts == cur.earliest_ts
+                            && cand.room_id < cur.room_id)
+                }
+            };
+            if replaces {
+                best = Some(cand);
+            }
+        }
+
+        let Some(winner) = best else {
+            return false;
+        };
+
+        if let Some(sched_id) = winner.due_schedule_id {
+            if agent.active_room_id.as_deref() != Some(winner.room_id.as_str())
+                && self
+                    .switch_agent_to_room(
+                        &agent.agent_id,
+                        &winner.room_id,
+                        "free_priority_schedule",
+                        false,
+                    )
+                    .await
+                    .is_err()
+            {
+                return false;
+            }
+            let _ = self
+                .trigger_agent_schedule(&agent.agent_id, &sched_id, false)
+                .await;
+            return true;
+        }
+
+        let reason = if agent.active_room_id.as_deref() == Some(winner.room_id.as_str()) {
+            "free_same_room_mention"
+        } else {
+            "free_cross_room_mention"
+        };
+        self.switch_agent_to_room(&agent.agent_id, &winner.room_id, reason, true)
+            .await
+            .is_ok()
+    }
+
+    pub async fn poll_free_agents_and_expirations(&self) {
+        let Ok(agents) = self.store.list_all_standard_agents() else {
+            return;
+        };
+        let now = Utc::now();
+        for ag in agents {
+            if ag.is_locked_at(now) {
+                self.known_locked_agents
+                    .lock()
+                    .expect("known_locked_agents mutex poisoned")
+                    .insert(ag.agent_id.clone());
+                continue;
+            }
+            let just_expired = self
+                .known_locked_agents
+                .lock()
+                .expect("known_locked_agents mutex poisoned")
+                .remove(&ag.agent_id);
+            if just_expired {
+                if let Some(ref active_rid) = ag.active_room_id {
+                    self.emit_flow_status(
+                        active_rid,
+                        format!(
+                            "[🔓 锁定到期] @{} 在本房间的锁定计时已过期，转为 Free 状态",
+                            ag.name
+                        ),
+                    );
+                }
+                self.sync_agent_chatroom_context(&ag.agent_id).await;
+                self.emit_agent_updated_everywhere(&ag);
+            }
+            if ag.runtime_state == AgentRuntimeState::Idle
+                && ag.active_activation_id.is_none()
+                && ag.pending_handoff_room_id.is_none()
+            {
+                let _ = self.evaluate_free_agent_dispatch(&ag).await;
+            }
+        }
     }
 
     pub async fn post_human_message(
@@ -2470,7 +3838,12 @@ impl RoomCoordinator {
         req: PostMessageRequest,
     ) -> anyhow::Result<RoomMessage> {
         let agents = self.store.list_room_agents(room_id)?;
-        let mut mentions = parse_mentions(&req.content, &req.mentions, &agents);
+        let mgr_name = self
+            .store
+            .get_room_manager_agent(room_id)?
+            .map(|m| m.name);
+        let mut mentions =
+            parse_mentions(&req.content, &req.mentions, &agents, mgr_name.as_deref());
 
         // Single-chat rule: if the room has only 1 agent and the human didn't explicitly @Manager or @Agent,
         // automatically @ that sole agent!
@@ -2478,7 +3851,8 @@ impl RoomCoordinator {
             mentions.push(agents[0].name.clone());
         }
 
-        let visible_to = resolve_explicit_mentions(&req.visible_to, &agents, None);
+        let visible_to =
+            resolve_explicit_mentions(&req.visible_to, &agents, None, mgr_name.as_deref());
         // Realtime delivery only applies to explicitly @mentioned targets; unmentioned members (or broadcasts with no @mentions) always treat it as non-realtime.
         let has_agent_mention = mentions
             .iter()
@@ -2526,7 +3900,9 @@ impl RoomCoordinator {
             .map_err(|e| (500, e.to_string()))?
             .ok_or_else(|| (404, format!("manager agent {} not found", req.agent_id)))?;
 
-        if mgr_agent.room_id != req.room_id || !mgr_agent.name.eq_ignore_ascii_case("Manager") {
+        if !mgr_agent.is_manager()
+            || mgr_agent.scope_room_id.as_deref() != Some(req.room_id.as_str())
+        {
             return Err((403, "only room @Manager can call chatroom_add_agent".to_string()));
         }
 
@@ -2535,13 +3911,15 @@ impl RoomCoordinator {
             return Err((401, "invalid agent_secret_token".to_string()));
         }
 
-        let clean_name: String = req
-            .name
-            .trim()
-            .trim_start_matches('@')
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
+        let room = self
+            .store
+            .get_room(&req.room_id)
+            .map_err(|e| (500, e.to_string()))?
+            .ok_or_else(|| (404, format!("room {} not found", req.room_id)))?;
+
+        let clean_name = crate::store::validate_standard_agent_name(&req.name)
+            .map_err(|e| (400, e.to_string()))?;
+
         let existing_agents = self
             .store
             .list_room_agents(&req.room_id)
@@ -2550,7 +3928,22 @@ impl RoomCoordinator {
             .into_iter()
             .find(|a| a.name.eq_ignore_ascii_case(&clean_name))
         {
-            return Ok(existing.into());
+            return Ok(self.to_agent_public(existing));
+        }
+
+        if let Some(dup) = self
+            .store
+            .get_agent_by_name_any_room(&clean_name)
+            .map_err(|e| (500, e.to_string()))?
+        {
+            let prefix = crate::store::sanitize_room_name_for_manager(&room.name);
+            return Err((
+                409,
+                format!(
+                    "Agent name '{}' already exists globally (another room's agent). @Manager can only create new agents for its own room and cannot view or invite agents from other rooms. Please pick a unique room-prefixed name such as '{}_{}'.",
+                    dup.name, prefix, clean_name
+                ),
+            ));
         }
 
         let available_models: Vec<String> = self
@@ -2591,6 +3984,8 @@ impl RoomCoordinator {
                     prompt_hint: Some(mgr_settings.default_prompt_hint),
                     node_id: None,
                     workspace_path: None,
+                    room_lock_secs: None,
+                    initial_context_limit: None,
                 },
                 "manager",
             )
@@ -2605,7 +4000,7 @@ impl RoomCoordinator {
             ),
         );
 
-        Ok(created.into())
+        Ok(self.to_agent_public(created))
     }
 
     pub async fn handle_internal_manager_remove_agent(
@@ -2619,7 +4014,9 @@ impl RoomCoordinator {
             .map_err(|e| (500, e.to_string()))?
             .ok_or_else(|| (404, format!("manager agent {} not found", req.agent_id)))?;
 
-        if mgr_agent.room_id != req.room_id || !mgr_agent.name.eq_ignore_ascii_case("Manager") {
+        if !mgr_agent.is_manager()
+            || mgr_agent.scope_room_id.as_deref() != Some(req.room_id.as_str())
+        {
             return Err((
                 403,
                 "only room @Manager can call chatroom_remove_agent".to_string(),
@@ -2671,7 +4068,9 @@ impl RoomCoordinator {
             .map_err(|e| (500, e.to_string()))?
             .ok_or_else(|| (404, format!("manager agent {} not found", req.agent_id)))?;
 
-        if mgr_agent.room_id != req.room_id || !mgr_agent.name.eq_ignore_ascii_case("Manager") {
+        if !mgr_agent.is_manager()
+            || mgr_agent.scope_room_id.as_deref() != Some(req.room_id.as_str())
+        {
             return Err((
                 403,
                 "only room @Manager can call chatroom_room_info".to_string(),
@@ -2694,8 +4093,12 @@ impl RoomCoordinator {
             .map_err(|e| (500, e.to_string()))?;
         let mut schedules = Vec::new();
         for a in &agents {
-            if let Ok(mut list) = self.store.list_agent_schedules(&a.agent_id) {
-                schedules.append(&mut list);
+            if let Ok(list) = self.store.list_agent_schedules(&a.agent_id) {
+                for s in list {
+                    if s.room_id == req.room_id {
+                        schedules.push(s);
+                    }
+                }
             }
         }
         let pending_pool = self.build_room_pending_pool(&req.room_id);
@@ -2741,11 +4144,21 @@ impl RoomCoordinator {
             .iter()
             .map(|a| (a.agent_id.as_str(), a.name.as_str()))
             .collect();
+        let now = Utc::now();
 
         let agents_json: Vec<serde_json::Value> = agents
             .iter()
             .enumerate()
             .map(|(idx, a)| {
+                let is_active_here = a.active_room_id.as_deref() == Some(room.room_id.as_str());
+                let is_free = !a.is_locked_at(now);
+                let active_room_name = a.active_room_id.as_deref().and_then(|rid| {
+                    if rid == room.room_id {
+                        Some(room.name.clone())
+                    } else {
+                        self.store.get_room(rid).ok().flatten().map(|r| r.name)
+                    }
+                });
                 serde_json::json!({
                     "index": idx,
                     "is_default_lead": idx == 0,
@@ -2759,6 +4172,11 @@ impl RoomCoordinator {
                     "web_search": a.web_search,
                     "prompt_hint": a.prompt_hint,
                     "runtime_state": a.runtime_state.as_str(),
+                    "is_active_here": is_active_here,
+                    "active_room_id": a.active_room_id,
+                    "active_room_name": active_room_name,
+                    "is_free": is_free,
+                    "room_locked_until": a.room_locked_until,
                     "active_session_id": a.active_session_id.as_str(),
                     "active_activation_id": a.active_activation_id.as_ref().map(|x| x.as_str()),
                     "last_delivered_seq": a.last_delivered_seq,
@@ -2791,6 +4209,7 @@ impl RoomCoordinator {
             "room": {
                 "room_id": room.room_id,
                 "name": room.name,
+                "suggested_agent_prefix": format!("{}_", crate::store::sanitize_room_name_for_manager(&room.name)),
                 "description": room.description,
                 "node_id": room.node_id,
                 "workspace_path": room.workspace_path,
@@ -2810,7 +4229,8 @@ impl RoomCoordinator {
             "room_prompts": format_room_prompts_response(&room),
             "manager_agent": {
                 "agent_id": mgr_agent.agent_id,
-                "name": mgr_agent.name,
+                "name": "Manager",
+                "stored_name": mgr_agent.name,
                 "role_title": mgr_agent.role_title,
                 "model": mgr_agent.model,
                 "reasoning_effort": mgr_agent.reasoning_effort,
@@ -2837,22 +4257,41 @@ impl RoomCoordinator {
         bearer_token: Option<&str>,
         req: InternalAgentSpeakRequest,
     ) -> Result<RoomMessage, (u16, String)> {
-        let agent = self
+        let base_agent = self
             .store
             .get_agent(&req.agent_id)
             .map_err(|e| (500, e.to_string()))?
             .ok_or_else(|| (404, format!("agent {} not found", req.agent_id)))?;
 
-        if agent.room_id != req.room_id {
-            return Err((403, "agent does not belong to target room".to_string()));
-        }
-
         let provided = bearer_token.unwrap_or("");
-        if !constant_time_eq(provided, &agent.agent_secret_token) {
+        if !constant_time_eq(provided, &base_agent.agent_secret_token) {
             return Err((401, "invalid agent_secret_token".to_string()));
         }
 
-        let is_manager = agent.name.eq_ignore_ascii_case("Manager");
+        let active_room_id = if base_agent.is_manager() {
+            base_agent.scope_room_id.clone()
+        } else {
+            base_agent.active_room_id.clone()
+        }
+        .ok_or_else(|| (403, "agent has no active room".to_string()))?;
+
+        if !req.room_id.trim().is_empty() && req.room_id != active_room_id {
+            return Err((
+                403,
+                format!(
+                    "agent is currently active in room '{active_room_id}', not '{}'; call chatroom_enter_room first if you want to switch rooms",
+                    req.room_id
+                ),
+            ));
+        }
+
+        let agent = self
+            .store
+            .get_agent_in_room(&active_room_id, &base_agent.agent_id)
+            .map_err(|e| (500, e.to_string()))?
+            .unwrap_or(base_agent);
+
+        let is_manager = agent.is_manager();
         let sender_kind = if is_manager {
             SenderKind::Manager
         } else {
@@ -2861,16 +4300,28 @@ impl RoomCoordinator {
 
         let agents = self
             .store
-            .list_room_agents(&req.room_id)
+            .list_room_agents(&active_room_id)
             .map_err(|e| (500, e.to_string()))?;
-        let mut mentions = resolve_explicit_mentions(&req.mentions, &agents, Some(&agent.name));
+        let mgr_name = self
+            .store
+            .get_room_manager_agent(&active_room_id)
+            .ok()
+            .flatten()
+            .map(|m| m.name);
+        let mut mentions = resolve_explicit_mentions(
+            &req.mentions,
+            &agents,
+            Some(&agent.display_name()),
+            mgr_name.as_deref(),
+        );
         // Enforce Lead-Agent handoff discipline for @Manager: never wake multiple newly recruited agents simultaneously
         if is_manager && mentions.len() > 1 {
             if let Some(lead) = agents.first() {
                 mentions = vec![lead.name.clone()];
             }
         }
-        let mut visible_to = resolve_explicit_mentions(&req.visible_to, &agents, None);
+        let mut visible_to =
+            resolve_explicit_mentions(&req.visible_to, &agents, None, mgr_name.as_deref());
         // If `visible_to` is specified, ensure any explicitly @mentioned target can also see the message
         if !visible_to.is_empty() {
             for m in &mentions {
@@ -2887,7 +4338,7 @@ impl RoomCoordinator {
             == ScheduleDeliveryMode::Realtime
             && has_agent_mention;
 
-        // Mark that this agent has spoken in its current turn
+        // Mark that this agent has spoken in its current turn (and is not a silent peek)
         {
             let mut dm_guard = self
                 .direct_mentions
@@ -2897,11 +4348,28 @@ impl RoomCoordinator {
                 st.spoke = true;
             }
         }
+        self.silent_peek_agents
+            .lock()
+            .expect("silent_peek_agents mutex poisoned")
+            .remove(&agent.agent_id);
+
+        if !is_manager {
+            let lock_secs = self.effective_lock_timeout_secs(&agent);
+            if lock_secs > 0 {
+                let _ = self
+                    .store
+                    .refresh_agent_room_lock(&agent.agent_id, &active_room_id, lock_secs);
+                self.known_locked_agents
+                    .lock()
+                    .expect("known_locked_agents mutex poisoned")
+                    .insert(agent.agent_id.clone());
+            }
+        }
 
         // Interrupt any ongoing sequential peek queue for this room because a new message just arrived!
         let room_mode = self
             .store
-            .get_room(&req.room_id)
+            .get_room(&active_room_id)
             .ok()
             .flatten()
             .map(|r| r.peek_idle_mode)
@@ -2911,7 +4379,7 @@ impl RoomCoordinator {
                 .room_peek_states
                 .lock()
                 .expect("room_peek_states mutex poisoned");
-            if let Some(st) = peek_guard.get_mut(&req.room_id) {
+            if let Some(st) = peek_guard.get_mut(&active_room_id) {
                 st.eligible_queue.clear();
                 st.muted_queue.clear();
                 let active_is_speaker =
@@ -2926,7 +4394,7 @@ impl RoomCoordinator {
         let (msg, updated_room) = self
             .store
             .append_message(
-                &req.room_id,
+                &active_room_id,
                 sender_kind,
                 &agent.agent_id,
                 &agent.name,
@@ -2941,20 +4409,15 @@ impl RoomCoordinator {
             .map_err(|e| (500, e.to_string()))?;
 
         self.emit_room_event(ChatroomEvent::MessagePosted {
-            room_id: req.room_id.clone(),
+            room_id: active_room_id.clone(),
             message: msg.clone(),
         });
         self.emit_room_event(ChatroomEvent::RoomUpdated {
-            room_id: req.room_id.clone(),
+            room_id: active_room_id.clone(),
             room: updated_room,
         });
-        if let Ok(Some(updated_sender)) = self.store.get_agent(&agent.agent_id) {
-            if updated_sender.last_delivered_seq != agent.last_delivered_seq {
-                self.emit_room_event(ChatroomEvent::AgentUpdated {
-                    room_id: req.room_id.clone(),
-                    agent: self.to_agent_public(updated_sender),
-                });
-            }
+        if let Ok(Some(updated_sender)) = self.store.get_agent_in_room(&active_room_id, &agent.agent_id) {
+            self.emit_agent_updated_everywhere(&updated_sender);
         }
 
         let coord = self.clone();
@@ -2966,10 +4429,10 @@ impl RoomCoordinator {
         Ok(msg)
     }
 
-    pub async fn handle_internal_agent_schedule(
+    pub async fn handle_internal_enter_room(
         &self,
         bearer_token: Option<&str>,
-        req: InternalAgentScheduleRequest,
+        req: InternalEnterRoomRequest,
     ) -> Result<serde_json::Value, (u16, String)> {
         let agent = self
             .store
@@ -2977,14 +4440,263 @@ impl RoomCoordinator {
             .map_err(|e| (500, e.to_string()))?
             .ok_or_else(|| (404, format!("agent {} not found", req.agent_id)))?;
 
-        if agent.room_id != req.room_id {
-            return Err((403, "agent does not belong to target room".to_string()));
-        }
-
         let provided = bearer_token.unwrap_or("");
         if !constant_time_eq(provided, &agent.agent_secret_token) {
             return Err((401, "invalid agent_secret_token".to_string()));
         }
+        if agent.is_manager() {
+            return Err((
+                403,
+                "Room @Manager is permanently bound to its room and cannot switch rooms".to_string(),
+            ));
+        }
+
+        let query_room = req.room.trim();
+        if query_room.is_empty() {
+            return Err((400, "missing target `room` (room_id or exact room name)".to_string()));
+        }
+        let memberships = self
+            .store
+            .list_agent_memberships(&agent.agent_id)
+            .map_err(|e| (500, e.to_string()))?;
+        let mut target_room: Option<Room> = None;
+        for (_, r) in memberships {
+            if r.room_id == query_room || r.name.eq_ignore_ascii_case(query_room) {
+                target_room = Some(r);
+                break;
+            }
+        }
+        let target_room = target_room.ok_or_else(|| {
+            (
+                403,
+                format!(
+                    "Access denied: room '{query_room}' is not in @{}'s joined rooms (room_memberships). You may only enter rooms you have already joined.",
+                    agent.name
+                ),
+            )
+        })?;
+
+        if agent.active_room_id.as_deref() == Some(target_room.room_id.as_str()) {
+            let lock_secs = self.effective_lock_timeout_secs(&agent);
+            if lock_secs > 0 {
+                if let Ok(locked) =
+                    self.store
+                        .lock_agent_to_room(&agent.agent_id, &target_room.room_id, lock_secs)
+                {
+                    self.known_locked_agents
+                        .lock()
+                        .expect("known_locked_agents mutex poisoned")
+                        .insert(agent.agent_id.clone());
+                    self.emit_agent_updated_everywhere(&locked);
+                }
+            }
+            return Ok(serde_json::json!({
+                "ok": true,
+                "already_active": true,
+                "room_id": target_room.room_id,
+                "room_name": target_room.name,
+            }));
+        }
+
+        self.store
+            .set_agent_pending_handoff(&agent.agent_id, Some(&target_room.room_id))
+            .map_err(|e| (500, e.to_string()))?;
+        self.silent_peek_agents
+            .lock()
+            .expect("silent_peek_agents mutex poisoned")
+            .remove(&agent.agent_id);
+
+        let reason_note = req
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("agent requested switch");
+        if let Some(ref cur_rid) = agent.active_room_id {
+            self.emit_flow_status(
+                cur_rid,
+                format!(
+                    "[🚪 请求切房] @{} 调用 chatroom_enter_room 准备前往「{}」({reason_note})",
+                    agent.name, target_room.name
+                ),
+            );
+        }
+        self.emit_flow_status(
+            &target_room.room_id,
+            format!(
+                "[🚪 准备迁入] @{} 请求切入本房间 ({reason_note})，当前回合结束后立即迁移会话",
+                agent.name
+            ),
+        );
+
+        Ok(serde_json::json!({
+            "ok": true,
+            "scheduled_switch": true,
+            "target_room_id": target_room.room_id,
+            "target_room_name": target_room.name,
+            "message": format!(
+                "Room switch to \"{}\" ({}) scheduled. Finish your current turn cleanly now (do NOT send empty @Manager messages); once this turn finishes, your session will switch to \"{}\" with full inherited context and deliver its recent/unread messages.",
+                target_room.name, target_room.room_id, target_room.name
+            ),
+        }))
+    }
+
+    pub async fn handle_internal_search_messages(
+        &self,
+        bearer_token: Option<&str>,
+        req: InternalSearchMessagesRequest,
+    ) -> Result<serde_json::Value, (u16, String)> {
+        let base_agent = self
+            .store
+            .get_agent(&req.agent_id)
+            .map_err(|e| (500, e.to_string()))?
+            .ok_or_else(|| (404, format!("agent {} not found", req.agent_id)))?;
+
+        let provided = bearer_token.unwrap_or("");
+        if !constant_time_eq(provided, &base_agent.agent_secret_token) {
+            return Err((401, "invalid agent_secret_token".to_string()));
+        }
+
+        let active_room_id = if base_agent.is_manager() {
+            base_agent.scope_room_id.clone()
+        } else {
+            base_agent.active_room_id.clone()
+        }
+        .ok_or_else(|| (403, "agent has no active room".to_string()))?;
+
+        let agent = self
+            .store
+            .get_agent_in_room(&active_room_id, &base_agent.agent_id)
+            .map_err(|e| (500, e.to_string()))?
+            .unwrap_or(base_agent);
+
+        let since_ts = match req
+            .start_time
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(parse_flexible_datetime(raw, false).map_err(|e| (400, e))?),
+            None => None,
+        };
+        let until_ts = match req
+            .end_time
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(parse_flexible_datetime(raw, true).map_err(|e| (400, e))?),
+            None => None,
+        };
+
+        let result = self
+            .store
+            .search_room_messages_for_agent(
+                &active_room_id,
+                &agent,
+                req.query.as_deref(),
+                req.sender_name.as_deref(),
+                since_ts,
+                until_ts,
+                req.page.unwrap_or(1),
+                req.page_size.unwrap_or(20),
+                req.sort.as_deref(),
+            )
+            .map_err(|e| (500, e.to_string()))?;
+
+        Ok(serde_json::json!({
+            "ok": true,
+            "room_id": active_room_id,
+            "result": result,
+        }))
+    }
+
+    pub async fn handle_internal_room_context(
+        &self,
+        bearer_token: Option<&str>,
+        req: InternalRoomContextRequest,
+    ) -> Result<serde_json::Value, (u16, String)> {
+        let base_agent = self
+            .store
+            .get_agent(&req.agent_id)
+            .map_err(|e| (500, e.to_string()))?
+            .ok_or_else(|| (404, format!("agent {} not found", req.agent_id)))?;
+
+        let provided = bearer_token.unwrap_or("");
+        if !constant_time_eq(provided, &base_agent.agent_secret_token) {
+            return Err((401, "invalid agent_secret_token".to_string()));
+        }
+
+        let active_room_id = if base_agent.is_manager() {
+            base_agent.scope_room_id.clone()
+        } else {
+            base_agent.active_room_id.clone()
+        }
+        .ok_or_else(|| (403, "agent has no active room".to_string()))?;
+
+        let agent = self
+            .store
+            .get_agent_in_room(&active_room_id, &base_agent.agent_id)
+            .map_err(|e| (500, e.to_string()))?
+            .unwrap_or(base_agent);
+
+        let result = self
+            .store
+            .get_room_context_slice_for_agent(
+                &active_room_id,
+                &agent,
+                req.before_seq,
+                req.end_seq,
+                req.start_seq,
+                req.limit.unwrap_or(20),
+            )
+            .map_err(|e| (500, e.to_string()))?;
+
+        Ok(serde_json::json!({
+            "ok": true,
+            "room_id": result.room_id,
+            "room_name": result.room_name,
+            "room_last_seq": result.room_last_seq,
+            "messages": result.messages,
+            "has_earlier": result.has_earlier,
+            "has_later": result.has_later,
+            "returned_first_seq": result.returned_first_seq,
+            "returned_last_seq": result.returned_last_seq,
+        }))
+    }
+
+    pub async fn handle_internal_agent_schedule(
+        &self,
+        bearer_token: Option<&str>,
+        req: InternalAgentScheduleRequest,
+    ) -> Result<serde_json::Value, (u16, String)> {
+        let base_agent = self
+            .store
+            .get_agent(&req.agent_id)
+            .map_err(|e| (500, e.to_string()))?
+            .ok_or_else(|| (404, format!("agent {} not found", req.agent_id)))?;
+
+        let provided = bearer_token.unwrap_or("");
+        if !constant_time_eq(provided, &base_agent.agent_secret_token) {
+            return Err((401, "invalid agent_secret_token".to_string()));
+        }
+
+        let active_room_id = if base_agent.is_manager() {
+            base_agent.scope_room_id.clone()
+        } else {
+            base_agent.active_room_id.clone()
+        }
+        .ok_or_else(|| (403, "agent has no active room".to_string()))?;
+
+        if !req.room_id.trim().is_empty() && req.room_id != active_room_id {
+            return Err((403, "agent is currently active in a different room".to_string()));
+        }
+
+        let agent = self
+            .store
+            .get_agent_in_room(&active_room_id, &base_agent.agent_id)
+            .map_err(|e| (500, e.to_string()))?
+            .unwrap_or(base_agent);
 
         let action = req.action.trim().to_ascii_lowercase();
         let now = Utc::now();
@@ -3210,7 +4922,9 @@ impl RoomCoordinator {
     ) -> anyhow::Result<()> {
         let mut session_ids = Vec::new();
         for ag in self.store.list_room_agents(room_id)? {
-            if !session_ids.contains(&ag.active_session_id) {
+            if ag.active_room_id.as_deref() == Some(room_id)
+                && !session_ids.contains(&ag.active_session_id)
+            {
                 session_ids.push(ag.active_session_id);
             }
         }
@@ -3325,35 +5039,48 @@ impl RoomCoordinator {
         bearer_token: Option<&str>,
         req: InternalRoomPromptRequest,
     ) -> Result<serde_json::Value, (u16, String)> {
-        let agent = self
+        let base_agent = self
             .store
             .get_agent(&req.agent_id)
             .map_err(|e| (500, e.to_string()))?
             .ok_or_else(|| (404, format!("agent {} not found", req.agent_id)))?;
 
-        if agent.room_id != req.room_id {
-            return Err((403, "agent does not belong to target room".to_string()));
-        }
-
         let provided = bearer_token.unwrap_or("");
-        if !constant_time_eq(provided, &agent.agent_secret_token) {
+        if !constant_time_eq(provided, &base_agent.agent_secret_token) {
             return Err((401, "invalid agent_secret_token".to_string()));
         }
+
+        let active_room_id = if base_agent.is_manager() {
+            base_agent.scope_room_id.clone()
+        } else {
+            base_agent.active_room_id.clone()
+        }
+        .ok_or_else(|| (403, "agent has no active room".to_string()))?;
+
+        if !req.room_id.trim().is_empty() && req.room_id != active_room_id {
+            return Err((403, "agent is currently active in a different room".to_string()));
+        }
+
+        let agent = self
+            .store
+            .get_agent_in_room(&active_room_id, &base_agent.agent_id)
+            .map_err(|e| (500, e.to_string()))?
+            .unwrap_or(base_agent);
 
         let action = req.action.trim().to_ascii_lowercase();
         if action == "list" || action == "get" {
             let room = self
                 .store
-                .get_room(&req.room_id)
+                .get_room(&active_room_id)
                 .map_err(|e| (500, e.to_string()))?
-                .ok_or_else(|| (404, format!("room {} not found", req.room_id)))?;
+                .ok_or_else(|| (404, format!("room {active_room_id} not found")))?;
             return Ok(format_room_prompts_response(&room));
         }
 
-        let is_manager = agent.name.eq_ignore_ascii_case("Manager");
+        let is_manager = agent.is_manager();
         let agents = self
             .store
-            .list_room_agents(&req.room_id)
+            .list_room_agents(&active_room_id)
             .map_err(|e| (500, e.to_string()))?;
         let lead_agent = agents.first();
         let is_lead = !is_manager
@@ -3400,10 +5127,10 @@ impl RoomCoordinator {
             room_prompts: None,
             expected_version: req.expected_version,
         };
-        let actor = format!("@{}", agent.name);
+        let actor = format!("@{}", agent.display_name());
         let (updated, changed) = self
             .store
-            .mutate_room_prompts(&req.room_id, &mutation, &actor)
+            .mutate_room_prompts(&active_room_id, &mutation, &actor)
             .map_err(|e| match e {
                 crate::store::ChatStoreError::NotFound(m) => (404, m),
                 crate::store::ChatStoreError::Conflict(m) => (409, m),
@@ -3412,7 +5139,7 @@ impl RoomCoordinator {
             })?;
 
         if changed {
-            self.sync_room_prompts_to_sessions(&req.room_id, &updated.room_prompts)
+            self.sync_room_prompts_to_sessions(&active_room_id, &updated.room_prompts)
                 .await
                 .map_err(|e| {
                     (
@@ -3422,11 +5149,11 @@ impl RoomCoordinator {
                 })?;
 
             self.emit_room_event(ChatroomEvent::RoomUpdated {
-                room_id: req.room_id.clone(),
+                room_id: active_room_id.clone(),
                 room: updated.clone(),
             });
             self.emit_flow_status(
-                &req.room_id,
+                &active_room_id,
                 format!(
                     "[📌 公共 Prompt] {} {} (v{}, 公告 {} 条)",
                     actor,
@@ -3449,10 +5176,7 @@ impl RoomCoordinator {
             });
         }
         if let Ok(Some(agent)) = self.store.get_agent(agent_id) {
-            self.emit_room_event(ChatroomEvent::AgentUpdated {
-                room_id: room_id.to_string(),
-                agent: self.to_agent_public(agent),
-            });
+            self.emit_agent_updated_everywhere(&agent);
         }
     }
 
@@ -3544,17 +5268,39 @@ impl RoomCoordinator {
         if sched.agent_id != agent_id {
             anyhow::bail!("schedule does not belong to target agent");
         }
-        let agent = self
+        let mut agent = self
             .store
-            .get_agent(agent_id)?
+            .get_agent_in_room(&sched.room_id, agent_id)?
+            .or_else(|| self.store.get_agent(agent_id).ok().flatten())
             .ok_or_else(|| anyhow::anyhow!("agent not found"))?;
         let room = self
             .store
-            .get_room(&agent.room_id)?
-            .ok_or_else(|| anyhow::anyhow!("room not found"))?;
+            .get_room(&sched.room_id)?
+            .ok_or_else(|| anyhow::anyhow!("room {} not found", sched.room_id))?;
 
         let now = Utc::now();
         let now_ms = now.timestamp_millis();
+
+        if !agent.is_manager() && agent.active_room_id.as_deref() != Some(room.room_id.as_str()) {
+            if agent.is_locked_at(now) {
+                if manual {
+                    anyhow::bail!(
+                        "Agent @{} 当前锁定于其他房间，请先解除锁定或等待到期后再手动跨房间执行此定时任务",
+                        agent.name
+                    );
+                }
+                return Ok(sched);
+            }
+            if agent.runtime_state != AgentRuntimeState::Idle
+                || agent.active_activation_id.is_some()
+            {
+                return Ok(sched);
+            }
+            agent = self
+                .switch_agent_to_room(&agent.agent_id, &room.room_id, "scheduled_task", false)
+                .await?;
+        }
+
         let is_busy =
             agent.runtime_state != AgentRuntimeState::Idle || agent.active_activation_id.is_some();
 
@@ -3631,15 +5377,9 @@ impl RoomCoordinator {
             ),
         );
 
-        // Include any unread room messages since `agent.last_delivered_seq` + the scheduled task prompt
         let unread = self
             .store
-            .list_room_messages_for_agent(
-                &room.room_id,
-                agent.last_delivered_seq,
-                &agent.agent_id,
-                &agent.name,
-            )
+            .list_room_messages_for_member(&room.room_id, agent.last_delivered_seq, &agent)
             .unwrap_or_default();
         let max_seq = room.last_msg_seq;
 
@@ -3698,7 +5438,22 @@ Task Instructions:\n\
 
         let updated_agent = self
             .store
-            .advance_agent_delivery_cursor(&agent.agent_id, max_seq)?;
+            .advance_agent_delivery_cursor(&room.room_id, &agent.agent_id, max_seq)?;
+        let _ = self
+            .store
+            .mark_membership_synced(&room.room_id, &agent.agent_id, max_seq);
+        if !updated_agent.is_manager() {
+            let lock_secs = self.effective_lock_timeout_secs(&updated_agent);
+            if lock_secs > 0 {
+                let _ = self
+                    .store
+                    .lock_agent_to_room(&updated_agent.agent_id, &room.room_id, lock_secs);
+                self.known_locked_agents
+                    .lock()
+                    .expect("known_locked_agents mutex poisoned")
+                    .insert(updated_agent.agent_id.clone());
+            }
+        }
 
         let resp = self
             .ragents_client
@@ -3714,9 +5469,12 @@ Task Instructions:\n\
             )
             .await?;
 
-        let mut final_agent = updated_agent.clone();
+        let mut final_agent = self
+            .store
+            .get_agent_in_room(&room.room_id, &updated_agent.agent_id)?
+            .unwrap_or(updated_agent);
         if let Some(act_id) = resp.spawned_activation_id {
-            if updated_agent.runtime_state == AgentRuntimeState::Idle {
+            if final_agent.runtime_state == AgentRuntimeState::Idle {
                 if let Ok(thinking_agent) = self.store.update_agent_runtime_state(
                     &agent.agent_id,
                     AgentRuntimeState::Thinking,
@@ -3726,10 +5484,7 @@ Task Instructions:\n\
                 }
             }
         }
-        self.emit_room_event(ChatroomEvent::AgentUpdated {
-            room_id: room.room_id.clone(),
-            agent: self.to_agent_public(final_agent),
-        });
+        self.emit_agent_updated_everywhere(&final_agent);
 
         Ok(updated_sched)
     }
@@ -3801,10 +5556,14 @@ Task Instructions:\n\
                 return;
             }
 
-            // 2. Wake up any explicitly @mentioned RoomAgents (via realtime queue or normal activation)
+            // 2. Wake up or route any explicitly @mentioned members depending on active room lock / Free status
             let mut mentioned_agent_ids = HashSet::new();
             let mut woken_names = Vec::new();
+            let mut deferred_locked_notes = Vec::new();
+            let mut free_switch_targets = Vec::new();
             let from_human = msg.sender_kind == SenderKind::Human;
+            let now = Utc::now();
+
             for mention_name in &msg.mentions {
                 if let Some(target_agent) = agents
                     .iter()
@@ -3814,15 +5573,70 @@ Task Instructions:\n\
                         continue;
                     }
                     mentioned_agent_ids.insert(target_agent.agent_id.clone());
-                    woken_names.push(format!("@{}", target_agent.name));
-                    let _ = self
-                        .deliver_direct_mention_to_agent(
-                            &room,
-                            target_agent,
-                            from_human,
-                            msg.is_realtime,
-                        )
-                        .await;
+                    if target_agent.active_room_id.as_deref() == Some(room.room_id.as_str()) {
+                        woken_names.push(format!("@{}", target_agent.name));
+                        let _ = self
+                            .deliver_direct_mention_to_agent(
+                                &room,
+                                target_agent,
+                                from_human,
+                                msg.is_realtime,
+                            )
+                            .await;
+                    } else if target_agent.is_locked_at(now) {
+                        let locked_room_name = target_agent
+                            .active_room_id
+                            .as_deref()
+                            .and_then(|rid| self.store.get_room(rid).ok().flatten())
+                            .map(|r| r.name)
+                            .unwrap_or_else(|| "其他房间".to_string());
+                        let rem_mins = target_agent
+                            .room_locked_until
+                            .and_then(|u| (u - now).to_std().ok())
+                            .map(|d| d.as_secs().div_ceil(60))
+                            .unwrap_or(0);
+                        deferred_locked_notes.push(format!(
+                            "@{} 锁定于「{}」(剩余~{}m)",
+                            target_agent.name, locked_room_name, rem_mins
+                        ));
+                        self.sync_agent_chatroom_context(&target_agent.agent_id)
+                            .await;
+                        self.emit_agent_updated_everywhere(target_agent);
+                    } else {
+                        // Agent is Free in another room (or active_room_id is None): update context & summon via priority scheduler!
+                        free_switch_targets.push(target_agent.clone());
+                        woken_names.push(format!("@{}(Free切入)", target_agent.name));
+                        self.sync_agent_chatroom_context(&target_agent.agent_id)
+                            .await;
+                        self.emit_agent_updated_everywhere(target_agent);
+                    }
+                }
+            }
+
+            if !deferred_locked_notes.is_empty() {
+                self.emit_flow_status(
+                    &room.room_id,
+                    format!(
+                        "[🔒 跨房间锁定] #{} 点名暂存未入队：{} (待解锁或 Free 后按优先级接取)",
+                        msg.msg_seq,
+                        deferred_locked_notes.join("、")
+                    ),
+                );
+            }
+
+            for free_target in free_switch_targets {
+                let coord = self.clone();
+                tokio::spawn(async move {
+                    let _ = coord.evaluate_free_agent_dispatch(&free_target).await;
+                });
+            }
+
+            // Refresh UI unread badges for non-active, unmentioned members of this room
+            for ag in &agents {
+                if !mentioned_agent_ids.contains(&ag.agent_id)
+                    && ag.active_room_id.as_deref() != Some(room.room_id.as_str())
+                {
+                    self.emit_agent_updated_everywhere(ag);
                 }
             }
 
@@ -3858,10 +5672,11 @@ Task Instructions:\n\
                     ),
                 );
                 return;
-            } else if !msg
-                .mentions
-                .iter()
-                .any(|m| m.eq_ignore_ascii_case("Manager"))
+            } else if deferred_locked_notes.is_empty()
+                && !msg
+                    .mentions
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case("Manager"))
             {
                 if !room.peek_enabled {
                     self.emit_flow_status(
@@ -3909,12 +5724,26 @@ Task Instructions:\n\
         from_human: bool,
         is_realtime: bool,
     ) -> anyhow::Result<()> {
-        let unread = self.store.list_room_messages_for_agent(
-            &room.room_id,
-            target_agent.last_delivered_seq,
-            &target_agent.agent_id,
-            &target_agent.name,
-        )?;
+        let mgr = self.store.get_manager_settings()?;
+        let membership = self.store.get_membership(&room.room_id, &target_agent.agent_id)?;
+        let needs_initial_window = membership
+            .as_ref()
+            .map(|m| !m.initial_context_synced)
+            .unwrap_or(false);
+
+        let unread = if needs_initial_window {
+            self.store.collect_room_entry_messages(
+                &room.room_id,
+                target_agent,
+                mgr.default_agent_join_context_limit,
+            )?
+        } else {
+            self.store.list_room_messages_for_member(
+                &room.room_id,
+                target_agent.last_delivered_seq,
+                target_agent,
+            )?
+        };
         if unread.is_empty() {
             return Ok(());
         }
@@ -3924,10 +5753,34 @@ Task Instructions:\n\
             format_delivery_payload(room, target_agent, &unread, DeliveryMode::DirectMention);
         let metadata = build_chatroom_queue_metadata(&unread, "chatroom_mention", true);
 
-        let updated_agent = self
+        let updated_agent = self.store.advance_agent_delivery_cursor(
+            &room.room_id,
+            &target_agent.agent_id,
+            max_seq,
+        )?;
+        let _ = self
             .store
-            .advance_agent_delivery_cursor(&target_agent.agent_id, max_seq)?;
+            .mark_membership_synced(&room.room_id, &target_agent.agent_id, max_seq);
         self.cancel_agent_per_agent_timer(&room.room_id, &target_agent.agent_id);
+
+        if !updated_agent.is_manager() {
+            let lock_secs = self.effective_lock_timeout_secs(&updated_agent);
+            if lock_secs > 0 {
+                let _ = self.store.lock_agent_to_room(
+                    &updated_agent.agent_id,
+                    &room.room_id,
+                    lock_secs,
+                );
+                self.known_locked_agents
+                    .lock()
+                    .expect("known_locked_agents mutex poisoned")
+                    .insert(updated_agent.agent_id.clone());
+            }
+        }
+        self.silent_peek_agents
+            .lock()
+            .expect("silent_peek_agents mutex poisoned")
+            .remove(&target_agent.agent_id);
 
         {
             let mut dm_guard = self
@@ -3963,7 +5816,10 @@ Task Instructions:\n\
             )
             .await?;
 
-        let mut final_agent = updated_agent;
+        let mut final_agent = self
+            .store
+            .get_agent_in_room(&room.room_id, &updated_agent.agent_id)?
+            .unwrap_or(updated_agent);
         if let Some(spawned_act_id) = resp.spawned_activation_id {
             if final_agent.runtime_state == AgentRuntimeState::Idle {
                 if let Ok(thinking_agent) = self.store.update_agent_runtime_state(
@@ -3975,10 +5831,7 @@ Task Instructions:\n\
                 }
             }
         }
-        self.emit_room_event(ChatroomEvent::AgentUpdated {
-            room_id: room.room_id.clone(),
-            agent: self.to_agent_public(final_agent),
-        });
+        self.emit_agent_updated_everywhere(&final_agent);
         Ok(())
     }
 
@@ -3989,12 +5842,9 @@ Task Instructions:\n\
         trigger_msg: &RoomMessage,
     ) -> anyhow::Result<()> {
         let mgr_agent = self.ensure_room_manager_agent(&room.room_id).await?;
-        let unread = self.store.list_room_messages_for_agent(
-            &room.room_id,
-            mgr_agent.last_delivered_seq,
-            &mgr_agent.agent_id,
-            &mgr_agent.name,
-        )?;
+        let unread = self
+            .store
+            .list_room_messages_for_member(&room.room_id, mgr_agent.last_delivered_seq, &mgr_agent)?;
         if unread.is_empty() {
             return Ok(());
         }
@@ -4022,12 +5872,18 @@ Task Instructions:\n\
                 } else {
                     a.role_title.clone()
                 };
+                let loc_tag = if a.active_room_id.as_deref() == Some(room.room_id.as_str()) {
+                    "active here".to_string()
+                } else {
+                    "locked/active in another room".to_string()
+                };
                 format!(
-                    "@{} ({}, model={}, state={})",
+                    "@{} ({}, model={}, state={}, {})",
                     a.name,
                     role_tag,
                     a.model,
-                    a.runtime_state.as_str()
+                    a.runtime_state.as_str(),
+                    loc_tag
                 )
             })
             .collect();
@@ -4039,16 +5895,19 @@ Task Instructions:\n\
             None => "Room currently has no participant agents; the first recruited agent will become the Default Room Lead.".to_string(),
         };
 
+        let suggested_prefix = crate::store::sanitize_room_name_for_manager(&room.name);
         let room_tmp_dir = Self::room_tmp_dir(&room.room_id);
         let mut formatted =
             format_delivery_payload(room, &mgr_agent, &unread, DeliveryMode::DirectMention);
         formatted.push_str(&format!(
             "\n\n=== [Manager Room & Cluster Status] ===\n\
              - Room: \"{}\" (id={}, node={}, workspace={:?}, room_tmp_dir={}, room_prompts_v={})\n\
+             - Suggested New Agent Name Prefix (globally unique): \"{}_\" (e.g. \"{}_Researcher\")\n\
              - Existing Participant Agents in Room: {:?}\n\
              - {}\n\
              - Available Models on Cluster: {:?} (default: {})\n\
-             - Inspection Tool: Call `chatroom_room_info` anytime to inspect complete live details (each agent's full persona_prompt, reasoning/web_search config, schedules, pending_pool, cluster_nodes, and room_prompts).\n\
+             - Inspection Tool: Call `chatroom_room_info` anytime to inspect complete live details of this room.\n\
+             - Scope Isolation: You can ONLY create new agents in THIS room (`{}`) and CANNOT view or invite agents from other rooms.\n\
              - Execution Order (when modifying roster): 1) Call `chatroom_add_agent` / `chatroom_remove_agent` FIRST. 2) Update `room_prompts[0]` via `chatroom_room_prompt(action=\"set_members\", ...)` if needed. 3) Call `chatroom_speak` ONCE to announce changes or answer the room question.",
             room.name,
             room.room_id,
@@ -4056,17 +5915,22 @@ Task Instructions:\n\
             room.workspace_path,
             room_tmp_dir,
             room.room_prompts_version,
+            suggested_prefix,
+            suggested_prefix,
             existing_summary,
             lead_hint,
             available_models,
-            mgr_settings.default_agent_model
+            mgr_settings.default_agent_model,
+            room.name
         ));
 
         let max_seq = room.last_msg_seq;
         let metadata = build_chatroom_queue_metadata(&unread, "chatroom_mention", true);
-        let updated_mgr = self
-            .store
-            .advance_agent_delivery_cursor(&mgr_agent.agent_id, max_seq)?;
+        let updated_mgr = self.store.advance_agent_delivery_cursor(
+            &room.room_id,
+            &mgr_agent.agent_id,
+            max_seq,
+        )?;
 
         {
             let mut dm_guard = self
@@ -4114,10 +5978,7 @@ Task Instructions:\n\
                 }
             }
         }
-        self.emit_room_event(ChatroomEvent::AgentUpdated {
-            room_id: room.room_id.clone(),
-            agent: self.to_agent_public(final_mgr),
-        });
+        self.emit_agent_updated_everywhere(&final_mgr);
         Ok(())
     }
 
@@ -4245,6 +6106,9 @@ Task Instructions:\n\
                     let st = guard.entry(room_id.to_string()).or_default();
 
                     for ag in &agents {
+                        if ag.active_room_id.as_deref() != Some(room_id) {
+                            continue;
+                        }
                         if ag.runtime_state != AgentRuntimeState::Idle {
                             let gen = st
                                 .per_agent_timer_gens
@@ -4265,12 +6129,7 @@ Task Instructions:\n\
 
                         let unread_msgs = self
                             .store
-                            .list_room_messages_for_agent(
-                                room_id,
-                                ag.last_delivered_seq,
-                                &ag.agent_id,
-                                &ag.name,
-                            )
+                            .list_room_messages_for_member(room_id, ag.last_delivered_seq, ag)
                             .unwrap_or_default();
                         let countable_unread = unread_msgs
                             .iter()
@@ -4362,15 +6221,16 @@ Task Instructions:\n\
         let Some(target_agent) = all_agents.iter().find(|a| a.agent_id == agent_id) else {
             return;
         };
-        if target_agent.runtime_state != AgentRuntimeState::Idle {
+        if target_agent.active_room_id.as_deref() != Some(room_id)
+            || target_agent.runtime_state != AgentRuntimeState::Idle
+        {
             return;
         }
 
-        let Ok(unread) = self.store.list_room_messages_for_agent(
+        let Ok(unread) = self.store.list_room_messages_for_member(
             room_id,
             target_agent.last_delivered_seq,
-            &target_agent.agent_id,
-            &target_agent.name,
+            target_agent,
         ) else {
             return;
         };
@@ -4461,10 +6321,12 @@ Task Instructions:\n\
         roll: u8,
         allow_speak: bool,
     ) -> bool {
-        let Ok(Some(fresh_agent)) = self.store.get_agent(&target_agent.agent_id) else {
+        let Ok(Some(fresh_agent)) = self.store.get_agent_in_room(&room.room_id, &target_agent.agent_id)
+        else {
             return false;
         };
-        if fresh_agent.runtime_state != AgentRuntimeState::Idle
+        if fresh_agent.active_room_id.as_deref() != Some(room.room_id.as_str())
+            || fresh_agent.runtime_state != AgentRuntimeState::Idle
             || fresh_agent.active_activation_id.is_some()
         {
             return false;
@@ -4501,13 +6363,21 @@ Task Instructions:\n\
             },
         );
 
-        let Ok(updated_agent) = self
-            .store
-            .advance_agent_delivery_cursor(&fresh_agent.agent_id, max_seq)
-        else {
+        let Ok(updated_agent) = self.store.advance_agent_delivery_cursor(
+            &room.room_id,
+            &fresh_agent.agent_id,
+            max_seq,
+        ) else {
             return false;
         };
+        let _ = self
+            .store
+            .mark_membership_synced(&room.room_id, &fresh_agent.agent_id, max_seq);
         self.cancel_agent_per_agent_timer(&room.room_id, &fresh_agent.agent_id);
+        self.silent_peek_agents
+            .lock()
+            .expect("silent_peek_agents mutex poisoned")
+            .insert(fresh_agent.agent_id.clone());
 
         self.emit_flow_status(
             &room.room_id,
@@ -4551,15 +6421,18 @@ Task Instructions:\n\
                         AgentRuntimeState::Thinking,
                         Some(act_id),
                     ) {
-                        self.emit_room_event(ChatroomEvent::AgentUpdated {
-                            room_id: room.room_id.clone(),
-                            agent: self.to_agent_public(thinking_agent),
-                        });
+                        self.emit_agent_updated_everywhere(&thinking_agent);
                     }
                 }
                 true
             }
-            Err(_) => false,
+            Err(_) => {
+                self.silent_peek_agents
+                    .lock()
+                    .expect("silent_peek_agents mutex poisoned")
+                    .remove(&fresh_agent.agent_id);
+                false
+            }
         }
     }
 
@@ -4575,12 +6448,16 @@ Task Instructions:\n\
             return;
         }
 
-        let Ok(agents) = self.store.list_room_agents(room_id) else {
+        let Ok(all_agents) = self.store.list_room_agents(room_id) else {
             return;
         };
+        let active_here: Vec<&RoomAgent> = all_agents
+            .iter()
+            .filter(|a| a.active_room_id.as_deref() == Some(room_id))
+            .collect();
 
-        // Wait until all agents in the room are Idle before starting a Global Peek & Interject round
-        let busy_names: Vec<String> = agents
+        // Wait until all active agents in this room are Idle before starting a Global Peek & Interject round
+        let busy_names: Vec<String> = active_here
             .iter()
             .filter(|a| a.runtime_state != AgentRuntimeState::Idle)
             .map(|a| format!("@{}", a.name))
@@ -4596,20 +6473,13 @@ Task Instructions:\n\
             return;
         }
 
-        // Find all agents that have countable unread messages meeting `peek_msg_interval`
-        // (@Manager's messages and @Manager-only requests do NOT count toward `peek_msg_interval`,
-        //  though they ARE still included in the unread context once a peek actually occurs!)
-        let candidates: Vec<&RoomAgent> = agents
-            .iter()
+        // Find all active agents in this room that have countable unread messages meeting `peek_msg_interval`
+        let candidates: Vec<&RoomAgent> = active_here
+            .into_iter()
             .filter(|a| {
                 let unread_msgs = self
                     .store
-                    .list_room_messages_for_agent(
-                        room_id,
-                        a.last_delivered_seq,
-                        &a.agent_id,
-                        &a.name,
-                    )
+                    .list_room_messages_for_member(room_id, a.last_delivered_seq, a)
                     .unwrap_or_default();
                 let countable_unread = unread_msgs
                     .iter()
@@ -4743,7 +6613,9 @@ Task Instructions:\n\
                 self.step_sequential_peek_queue(room_id).await;
                 return;
             };
-            if target_agent.runtime_state != AgentRuntimeState::Idle {
+            if target_agent.active_room_id.as_deref() != Some(room_id)
+                || target_agent.runtime_state != AgentRuntimeState::Idle
+            {
                 {
                     let mut guard = self
                         .room_peek_states
@@ -4757,11 +6629,10 @@ Task Instructions:\n\
                 return;
             }
 
-            let Ok(unread) = self.store.list_room_messages_for_agent(
+            let Ok(unread) = self.store.list_room_messages_for_member(
                 room_id,
                 target_agent.last_delivered_seq,
-                &target_agent.agent_id,
-                &target_agent.name,
+                target_agent,
             ) else {
                 return;
             };
@@ -4775,9 +6646,11 @@ Task Instructions:\n\
                         room.last_msg_seq
                     ),
                 );
-                let _ = self
-                    .store
-                    .advance_agent_delivery_cursor(&target_agent.agent_id, room.last_msg_seq);
+                let _ = self.store.advance_agent_delivery_cursor(
+                    room_id,
+                    &target_agent.agent_id,
+                    room.last_msg_seq,
+                );
                 {
                     let mut guard = self
                         .room_peek_states
@@ -4915,12 +6788,17 @@ fn format_single_room_message(m: &RoomMessage) -> String {
         let tags: Vec<String> = m.mentions.iter().map(|n| format!("@{n}")).collect();
         format!(" -> {}", tags.join(" "))
     };
+    let sender_label = if m.sender_kind == SenderKind::Manager {
+        "Manager"
+    } else {
+        m.sender_name.as_str()
+    };
     let visibility_part = if m.visible_to.is_empty() {
         String::new()
     } else {
-        let mut vis_tags = vec![format!("@{}", m.sender_name)];
+        let mut vis_tags = vec![format!("@{sender_label}")];
         for v in &m.visible_to {
-            if !v.eq_ignore_ascii_case(&m.sender_name) {
+            if !v.eq_ignore_ascii_case(sender_label) {
                 vis_tags.push(format!("@{v}"));
             }
         }
@@ -4928,7 +6806,7 @@ fn format_single_room_message(m: &RoomMessage) -> String {
     };
     format!(
         "[#{} | {} | {}{}{}{}]: {}",
-        m.msg_seq, time_str, m.sender_name, mention_part, visibility_part, reply_part, m.content
+        m.msg_seq, time_str, sender_label, mention_part, visibility_part, reply_part, m.content
     )
 }
 
@@ -4936,6 +6814,7 @@ pub fn resolve_explicit_mentions(
     explicit_mentions: &[String],
     room_agents: &[RoomAgent],
     exclude_self_name: Option<&str>,
+    manager_stored_name: Option<&str>,
 ) -> Vec<String> {
     let mut found = Vec::new();
     let mut push_unique = |canonical: String| {
@@ -4954,7 +6833,11 @@ pub fn resolve_explicit_mentions(
 
     for exp in explicit_mentions {
         let cleaned = exp.trim().trim_start_matches('@');
-        if cleaned.eq_ignore_ascii_case("Manager") {
+        if cleaned.eq_ignore_ascii_case("Manager")
+            || manager_stored_name
+                .map(|mn| cleaned.eq_ignore_ascii_case(mn))
+                .unwrap_or(false)
+        {
             push_unique("Manager".to_string());
         } else if cleaned.eq_ignore_ascii_case("Human") {
             push_unique("Human".to_string());
@@ -5011,6 +6894,7 @@ pub fn parse_mentions(
     content: &str,
     explicit_mentions: &[String],
     room_agents: &[RoomAgent],
+    manager_stored_name: Option<&str>,
 ) -> Vec<String> {
     let mut found = Vec::new();
     let mut push_unique = |canonical: String| {
@@ -5024,7 +6908,11 @@ pub fn parse_mentions(
 
     for exp in explicit_mentions {
         let cleaned = exp.trim().trim_start_matches('@');
-        if cleaned.eq_ignore_ascii_case("Manager") {
+        if cleaned.eq_ignore_ascii_case("Manager")
+            || manager_stored_name
+                .map(|mn| cleaned.eq_ignore_ascii_case(mn))
+                .unwrap_or(false)
+        {
             push_unique("Manager".to_string());
         } else if cleaned.eq_ignore_ascii_case("Human") {
             push_unique("Human".to_string());
@@ -5056,7 +6944,11 @@ pub fn parse_mentions(
         if candidate.is_empty() {
             break;
         }
-        if candidate.eq_ignore_ascii_case("Manager") {
+        if candidate.eq_ignore_ascii_case("Manager")
+            || manager_stored_name
+                .map(|mn| candidate.eq_ignore_ascii_case(mn))
+                .unwrap_or(false)
+        {
             push_unique("Manager".to_string());
         } else if candidate.eq_ignore_ascii_case("Human") {
             push_unique("Human".to_string());
@@ -5074,6 +6966,39 @@ pub fn parse_mentions(
     }
 
     found
+}
+
+fn parse_flexible_datetime(raw: &str, is_end_bound: bool) -> Result<chrono::DateTime<Utc>, String> {
+    let trimmed = raw.trim();
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return Ok(dt.with_timezone(&Utc));
+    }
+    let cst = chrono::FixedOffset::east_opt(DEFAULT_TZ_OFFSET_MINUTES * 60)
+        .unwrap_or_else(|| chrono::FixedOffset::east_opt(0).unwrap());
+    if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
+        if let Some(dt) = ndt.and_local_timezone(cst).single() {
+            return Ok(dt.with_timezone(&Utc));
+        }
+    }
+    if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M") {
+        if let Some(dt) = ndt.and_local_timezone(cst).single() {
+            return Ok(dt.with_timezone(&Utc));
+        }
+    }
+    if let Ok(nd) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        let time = if is_end_bound {
+            chrono::NaiveTime::from_hms_opt(23, 59, 59).unwrap()
+        } else {
+            chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap()
+        };
+        let ndt = nd.and_time(time);
+        if let Some(dt) = ndt.and_local_timezone(cst).single() {
+            return Ok(dt.with_timezone(&Utc));
+        }
+    }
+    Err(format!(
+        "invalid datetime '{raw}' (expected RFC3339, 'YYYY-MM-DD HH:MM:SS', 'YYYY-MM-DD HH:MM', or 'YYYY-MM-DD')"
+    ))
 }
 
 pub fn constant_time_eq(a: &str, b: &str) -> bool {

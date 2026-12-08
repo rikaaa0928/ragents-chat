@@ -86,16 +86,21 @@ pub fn build_chat_router(state: ChatServerState) -> Router {
         )
         .route(
             "/api/v1/rooms/{room_id}/messages",
-            post(handle_post_message),
+            get(handle_list_room_messages_page).post(handle_post_message),
         )
         .route(
             "/api/v1/rooms/{room_id}/resume-relay",
             post(handle_resume_relay),
         )
         .route("/api/v1/rooms/{room_id}/stream", get(handle_room_stream))
+        .route("/api/v1/events/stream", get(handle_global_stream))
         .route(
             "/api/v1/rooms/{room_id}/agents",
             post(handle_create_agent),
+        )
+        .route(
+            "/api/v1/rooms/{room_id}/agents/attach",
+            post(handle_attach_existing_agent),
         )
         .route(
             "/api/v1/rooms/{room_id}/recruit",
@@ -104,6 +109,15 @@ pub fn build_chat_router(state: ChatServerState) -> Router {
         .route(
             "/api/v1/rooms/{room_id}/agents/{agent_id}",
             patch(handle_patch_agent).delete(handle_remove_agent),
+        )
+        .route("/api/v1/agents", get(handle_list_global_agents))
+        .route(
+            "/api/v1/agents/{agent_id}",
+            get(handle_get_global_agent).patch(handle_patch_global_agent),
+        )
+        .route(
+            "/api/v1/agents/{agent_id}/release-lock",
+            post(handle_release_agent_lock),
         )
         .route(
             "/api/v1/agents/{agent_id}/inspector",
@@ -168,6 +182,18 @@ pub fn build_chat_router(state: ChatServerState) -> Router {
         .route(
             "/api/v1/internal/room-prompt",
             post(handle_internal_room_prompt),
+        )
+        .route(
+            "/api/v1/internal/enter-room",
+            post(handle_internal_enter_room),
+        )
+        .route(
+            "/api/v1/internal/search-messages",
+            post(handle_internal_search_messages),
+        )
+        .route(
+            "/api/v1/internal/room-context",
+            post(handle_internal_room_context),
         )
         .route(
             "/api/v1/internal/manager/add-agent",
@@ -235,6 +261,38 @@ fn verify_room_access(
         ));
     }
     Ok(room)
+}
+
+fn verify_agent_access(
+    state: &ChatServerState,
+    principal: &ChatPrincipal,
+    agent_id: &str,
+) -> Result<RoomAgent, ChatApiError> {
+    let agent = state
+        .coordinator
+        .store
+        .get_agent(agent_id)?
+        .ok_or_else(|| ChatApiError::Http(StatusCode::NOT_FOUND, "agent not found".into()))?;
+    if principal.is_admin {
+        return Ok(agent);
+    }
+    if agent.is_manager() {
+        let rid = agent
+            .scope_room_id
+            .as_deref()
+            .unwrap_or(&agent.room_id);
+        verify_room_access(state, principal, rid)?;
+        return Ok(agent);
+    }
+    let memberships = state.coordinator.store.list_agent_memberships(agent_id)?;
+    let joined_rooms: Vec<Room> = memberships.into_iter().map(|(_, r)| r).collect();
+    if !principal.can_access_agent(&joined_rooms) {
+        return Err(ChatApiError::Http(
+            StatusCode::FORBIDDEN,
+            "Forbidden: 当前用户无权访问该智能体关联的节点或工作区目录".into(),
+        ));
+    }
+    Ok(agent)
 }
 
 fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
@@ -510,6 +568,9 @@ async fn handle_delete_node(
                     default_extensions: None,
                     idle_peek_debounce_ms: None,
                     max_agent_relay_depth: None,
+                    default_agent_room_lock_secs: None,
+                    default_agent_join_context_limit: None,
+                    default_room_page_size: None,
                 },
             );
         }
@@ -613,13 +674,25 @@ async fn handle_create_room(
     Ok((StatusCode::CREATED, Json(detail)))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct RoomMessagesQuery {
+    before_seq: Option<u64>,
+    limit: Option<u32>,
+}
+
 async fn handle_get_room(
     State(state): State<ChatServerState>,
     headers: HeaderMap,
     Path(room_id): Path<String>,
+    Query(query): Query<RoomMessagesQuery>,
 ) -> Result<Json<RoomDetailResponse>, ChatApiError> {
     let principal = verify_user_auth(&state, &headers)?;
     let room = verify_room_access(&state, &principal, &room_id)?;
+    let mgr_settings = state.coordinator.store.get_manager_settings()?;
+    let limit = query
+        .limit
+        .unwrap_or(mgr_settings.default_room_page_size)
+        .clamp(1, 200);
     let manager_agent = match state.coordinator.ensure_room_manager_agent(&room_id).await {
         Ok(m) => Some(state.coordinator.to_agent_public_hydrated(m).await),
         Err(_) => None,
@@ -629,17 +702,43 @@ async fn handle_get_room(
     for a in raw_agents {
         agents.push(state.coordinator.to_agent_public_hydrated(a).await);
     }
-    let messages = state.coordinator.store.list_room_messages(&room_id, 0)?;
+    let page = state
+        .coordinator
+        .store
+        .list_room_messages_page(&room_id, query.before_seq, limit)?;
     let flow_logs = state.coordinator.get_room_flow_logs(&room_id);
     let pending_pool = state.coordinator.build_room_pending_pool(&room_id);
     Ok(Json(RoomDetailResponse {
         room,
         manager_agent,
         agents,
-        messages,
+        messages: page.messages,
+        has_earlier_messages: page.has_earlier,
+        earliest_loaded_seq: page.earliest_seq,
+        total_messages: page.total_messages,
         flow_logs,
         pending_pool,
     }))
+}
+
+async fn handle_list_room_messages_page(
+    State(state): State<ChatServerState>,
+    headers: HeaderMap,
+    Path(room_id): Path<String>,
+    Query(query): Query<RoomMessagesQuery>,
+) -> Result<Json<RoomMessagesPageResponse>, ChatApiError> {
+    let principal = verify_user_auth(&state, &headers)?;
+    verify_room_access(&state, &principal, &room_id)?;
+    let mgr_settings = state.coordinator.store.get_manager_settings()?;
+    let limit = query
+        .limit
+        .unwrap_or(mgr_settings.default_room_page_size)
+        .clamp(1, 200);
+    let page = state
+        .coordinator
+        .store
+        .list_room_messages_page(&room_id, query.before_seq, limit)?;
+    Ok(Json(page))
 }
 
 async fn handle_get_room_pending_pool(
@@ -699,7 +798,11 @@ async fn handle_patch_room(
         || patch.interject_enabled.is_some()
         || patch.mute_probability.is_some()
         || patch.max_agent_relay_depth.is_some();
-    let mut updated = state.coordinator.store.patch_room(&room_id, patch)?;
+    let mut updated = state
+        .coordinator
+        .patch_room_and_sync(&room_id, patch)
+        .await
+        .map_err(|e| ChatApiError::Http(StatusCode::BAD_REQUEST, e.to_string()))?;
     if let Some(target_nid) = requested_node_drift {
         updated = state
             .coordinator
@@ -824,8 +927,70 @@ async fn handle_room_stream(
                 | ChatroomEvent::PeekRoundStatus { room_id, .. }
                 | ChatroomEvent::AgentActivity { room_id, .. }
                 | ChatroomEvent::AgentSchedulesUpdated { room_id, .. } => room_id,
+                ChatroomEvent::GlobalAgentUpdated { .. }
+                | ChatroomEvent::GlobalAgentRemoved { .. } => continue,
             };
             if ev_room_id != &room_id {
+                continue;
+            }
+            if let Ok(json_str) = serde_json::to_string(&ev) {
+                if tx.send(Ok(SseEvent::default().data(json_str))).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let stream = futures::stream::unfold(out_rx, |mut r| async move {
+        r.recv().await.map(|item| (item, r))
+    });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+async fn handle_global_stream(
+    State(state): State<ChatServerState>,
+    headers: HeaderMap,
+) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ChatApiError> {
+    let principal = verify_user_auth(&state, &headers)?;
+    let mut rx = state.coordinator.subscribe_room_events();
+    let (tx, out_rx) = mpsc::unbounded_channel::<Result<SseEvent, Infallible>>();
+    let coord = state.coordinator.clone();
+
+    tokio::spawn(async move {
+        while let Ok(ev) = rx.recv().await {
+            let allowed = match &ev {
+                ChatroomEvent::GlobalAgentUpdated { agent } => {
+                    if principal.is_admin {
+                        true
+                    } else {
+                        agent.joined_rooms.iter().all(|jr| {
+                            principal.can_access_workspace(
+                                jr.node_id.as_deref(),
+                                jr.workspace_path.as_deref(),
+                            )
+                        })
+                    }
+                }
+                ChatroomEvent::GlobalAgentRemoved { .. } => true,
+                ChatroomEvent::RoomUpdated { room, .. } => {
+                    principal.can_access_workspace(room.node_id.as_deref(), room.workspace_path.as_deref())
+                }
+                ChatroomEvent::MessagePosted { room_id, .. }
+                | ChatroomEvent::MessageWithdrawn { room_id, .. } => {
+                    if principal.is_admin {
+                        true
+                    } else if let Ok(Some(room)) = coord.store.get_room(room_id) {
+                        principal.can_access_workspace(
+                            room.node_id.as_deref(),
+                            room.workspace_path.as_deref(),
+                        )
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if !allowed {
                 continue;
             }
             if let Ok(json_str) = serde_json::to_string(&ev) {
@@ -848,13 +1013,37 @@ async fn handle_create_agent(
     Path(room_id): Path<String>,
     Json(req): Json<CreateAgentRequest>,
 ) -> Result<(StatusCode, Json<RoomAgentPublic>), ChatApiError> {
-    verify_user_auth(&state, &headers)?;
+    let principal = verify_user_auth(&state, &headers)?;
+    verify_room_access(&state, &principal, &room_id)?;
     let agent = state
         .coordinator
         .create_agent_in_room(&room_id, req, "human")
         .await
         .map_err(|e| ChatApiError::Http(StatusCode::BAD_REQUEST, e.to_string()))?;
-    Ok((StatusCode::CREATED, Json(agent.into())))
+    Ok((
+        StatusCode::CREATED,
+        Json(state.coordinator.to_agent_public(agent)),
+    ))
+}
+
+async fn handle_attach_existing_agent(
+    State(state): State<ChatServerState>,
+    headers: HeaderMap,
+    Path(room_id): Path<String>,
+    Json(req): Json<AttachAgentToRoomRequest>,
+) -> Result<(StatusCode, Json<RoomAgentPublic>), ChatApiError> {
+    let principal = verify_user_auth(&state, &headers)?;
+    verify_room_access(&state, &principal, &room_id)?;
+    verify_agent_access(&state, &principal, &req.agent_id)?;
+    let attached = state
+        .coordinator
+        .attach_existing_agent_to_room(&room_id, req)
+        .await
+        .map_err(|e| ChatApiError::Http(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok((
+        StatusCode::CREATED,
+        Json(state.coordinator.to_agent_public_hydrated(attached).await),
+    ))
 }
 
 async fn handle_recruit_agent(
@@ -863,7 +1052,8 @@ async fn handle_recruit_agent(
     Path(room_id): Path<String>,
     Json(req): Json<RecruitAgentRequest>,
 ) -> Result<(StatusCode, Json<RoomMessage>), ChatApiError> {
-    verify_user_auth(&state, &headers)?;
+    let principal = verify_user_auth(&state, &headers)?;
+    verify_room_access(&state, &principal, &room_id)?;
     let msg = recruit_agents_via_manager(&state.coordinator, &room_id, &req.requirement, None)
         .await
         .map_err(|e| ChatApiError::Http(StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -876,7 +1066,9 @@ async fn handle_patch_agent(
     Path((room_id, agent_id)): Path<(String, String)>,
     Json(patch): Json<PatchAgentRequest>,
 ) -> Result<Json<RoomAgentPublic>, ChatApiError> {
-    verify_user_auth(&state, &headers)?;
+    let principal = verify_user_auth(&state, &headers)?;
+    verify_room_access(&state, &principal, &room_id)?;
+    verify_agent_access(&state, &principal, &agent_id)?;
     let updated = state
         .coordinator
         .patch_agent_in_room(&room_id, &agent_id, patch)
@@ -890,13 +1082,85 @@ async fn handle_remove_agent(
     headers: HeaderMap,
     Path((room_id, agent_id)): Path<(String, String)>,
 ) -> Result<Json<serde_json::Value>, ChatApiError> {
-    verify_user_auth(&state, &headers)?;
+    let principal = verify_user_auth(&state, &headers)?;
+    verify_room_access(&state, &principal, &room_id)?;
+    verify_agent_access(&state, &principal, &agent_id)?;
     state
         .coordinator
         .remove_agent_from_room(&room_id, &agent_id)
         .await
         .map_err(|e| ChatApiError::Http(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(json!({ "ok": true })))
+}
+
+async fn handle_list_global_agents(
+    State(state): State<ChatServerState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<RoomAgentPublic>>, ChatApiError> {
+    let principal = verify_user_auth(&state, &headers)?;
+    let raw_agents = state.coordinator.store.list_all_standard_agents()?;
+    let mut out = Vec::new();
+    for ag in raw_agents {
+        let pub_ag = state.coordinator.to_agent_public_hydrated(ag).await;
+        if principal.is_admin
+            || pub_ag.joined_rooms.iter().all(|jr| {
+                principal.can_access_workspace(
+                    jr.node_id.as_deref(),
+                    jr.workspace_path.as_deref(),
+                )
+            })
+        {
+            out.push(pub_ag);
+        }
+    }
+    Ok(Json(out))
+}
+
+async fn handle_get_global_agent(
+    State(state): State<ChatServerState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<String>,
+) -> Result<Json<RoomAgentPublic>, ChatApiError> {
+    let principal = verify_user_auth(&state, &headers)?;
+    let ag = verify_agent_access(&state, &principal, &agent_id)?;
+    Ok(Json(state.coordinator.to_agent_public_hydrated(ag).await))
+}
+
+async fn handle_patch_global_agent(
+    State(state): State<ChatServerState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<String>,
+    Json(patch): Json<PatchAgentRequest>,
+) -> Result<Json<RoomAgentPublic>, ChatApiError> {
+    let principal = verify_user_auth(&state, &headers)?;
+    verify_agent_access(&state, &principal, &agent_id)?;
+    let updated = state
+        .coordinator
+        .patch_agent_global(&agent_id, patch)
+        .await
+        .map_err(|e| ChatApiError::Http(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(state.coordinator.to_agent_public_hydrated(updated).await))
+}
+
+async fn handle_release_agent_lock(
+    State(state): State<ChatServerState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<RoomAgentPublic>, ChatApiError> {
+    let principal = verify_user_auth(&state, &headers)?;
+    verify_agent_access(&state, &principal, &agent_id)?;
+    let req: ReleaseAgentLockRequest = if body.is_empty() {
+        ReleaseAgentLockRequest::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
+    let released = state
+        .coordinator
+        .release_agent_lock(&agent_id, req.cancel_active)
+        .await
+        .map_err(|e| ChatApiError::Http(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(state.coordinator.to_agent_public_hydrated(released).await))
 }
 
 #[derive(Deserialize)]
@@ -985,12 +1249,8 @@ async fn handle_get_inspector(
     Path(agent_id): Path<String>,
     Query(query): Query<InspectorQuery>,
 ) -> Result<Json<InspectorResponse>, ChatApiError> {
-    verify_user_auth(&state, &headers)?;
-    let agent = state
-        .coordinator
-        .store
-        .get_agent(&agent_id)?
-        .ok_or_else(|| ChatApiError::Http(StatusCode::NOT_FOUND, "agent not found".into()))?;
+    let principal = verify_user_auth(&state, &headers)?;
+    let agent = verify_agent_access(&state, &principal, &agent_id)?;
 
     let selected_session_id = query
         .session_id
@@ -1106,14 +1366,11 @@ async fn handle_inspector_stream(
     Path(agent_id): Path<String>,
     Query(query): Query<InspectorQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ChatApiError> {
-    verify_user_auth(&state, &headers)?;
-    let agent = state
-        .coordinator
-        .store
-        .get_agent(&agent_id)?
-        .ok_or_else(|| ChatApiError::Http(StatusCode::NOT_FOUND, "agent not found".into()))?;
+    let principal = verify_user_auth(&state, &headers)?;
+    let agent = verify_agent_access(&state, &principal, &agent_id)?;
 
     let follow_latest = query.session_id.is_none();
+    let watched_agent_id = agent.agent_id.clone();
     let mut watched_session_id = query
         .session_id
         .filter(|s| !s.trim().is_empty())
@@ -1121,25 +1378,38 @@ async fn handle_inspector_stream(
         .unwrap_or_else(|| agent.active_session_id.clone());
 
     let mut rx = state.coordinator.subscribe_inspector_events();
+    let mut room_rx = state.coordinator.subscribe_room_events();
     let (tx, out_rx) = mpsc::unbounded_channel::<Result<SseEvent, Infallible>>();
 
     tokio::spawn(async move {
-        while let Ok(env) = rx.recv().await {
-            if env.session_id != watched_session_id {
-                continue;
-            }
-            if follow_latest {
-                if let SessionEvent::SessionCompacted {
-                    ref continued_session_id,
-                    ..
-                } = env.event
-                {
-                    watched_session_id = continued_session_id.clone();
+        loop {
+            tokio::select! {
+                res = rx.recv() => {
+                    let Ok(env) = res else { break; };
+                    if env.session_id != watched_session_id {
+                        continue;
+                    }
+                    if follow_latest {
+                        if let SessionEvent::SessionCompacted {
+                            ref continued_session_id,
+                            ..
+                        } = env.event
+                        {
+                            watched_session_id = continued_session_id.clone();
+                        }
+                    }
+                    if let Ok(json_str) = serde_json::to_string(&env) {
+                        if tx.send(Ok(SseEvent::default().data(json_str))).is_err() {
+                            break;
+                        }
+                    }
                 }
-            }
-            if let Ok(json_str) = serde_json::to_string(&env) {
-                if tx.send(Ok(SseEvent::default().data(json_str))).is_err() {
-                    break;
+                room_res = room_rx.recv(), if follow_latest => {
+                    if let Ok(ChatroomEvent::GlobalAgentUpdated { agent: pub_ag }) = room_res {
+                        if pub_ag.agent_id == watched_agent_id && pub_ag.active_session_id != watched_session_id {
+                            watched_session_id = pub_ag.active_session_id.clone();
+                        }
+                    }
                 }
             }
         }
@@ -1206,12 +1476,7 @@ async fn handle_revoke_agent_permission(
     Json(req): Json<RevokeAgentPermissionRuleRequest>,
 ) -> Result<Json<AgentPermissionSummary>, ChatApiError> {
     let principal = verify_user_auth(&state, &headers)?;
-    let agent = state
-        .coordinator
-        .store
-        .get_agent(&agent_id)?
-        .ok_or_else(|| ChatApiError::Http(StatusCode::NOT_FOUND, "agent not found".into()))?;
-    verify_room_access(&state, &principal, &agent.room_id)?;
+    verify_agent_access(&state, &principal, &agent_id)?;
 
     let summary = state
         .coordinator
@@ -1226,12 +1491,8 @@ async fn handle_cancel_agent_activation(
     headers: HeaderMap,
     Path(agent_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ChatApiError> {
-    verify_user_auth(&state, &headers)?;
-    let agent = state
-        .coordinator
-        .store
-        .get_agent(&agent_id)?
-        .ok_or_else(|| ChatApiError::Http(StatusCode::NOT_FOUND, "agent not found".into()))?;
+    let principal = verify_user_auth(&state, &headers)?;
+    let agent = verify_agent_access(&state, &principal, &agent_id)?;
 
     if let Some(ref act_id) = agent.active_activation_id {
         let _ = state
@@ -1256,12 +1517,7 @@ async fn handle_retry_agent_activation(
     body: Bytes,
 ) -> Result<Json<Activation>, ChatApiError> {
     let principal = verify_user_auth(&state, &headers)?;
-    let agent = state
-        .coordinator
-        .store
-        .get_agent(&agent_id)?
-        .ok_or_else(|| ChatApiError::Http(StatusCode::NOT_FOUND, "agent not found".into()))?;
-    verify_room_access(&state, &principal, &agent.room_id)?;
+    verify_agent_access(&state, &principal, &agent_id)?;
 
     let req: RetryAgentTurnRequest = if body.is_empty() {
         RetryAgentTurnRequest::default()
@@ -1283,12 +1539,7 @@ async fn handle_get_agent_queues(
     Path(agent_id): Path<String>,
 ) -> Result<Json<AgentMessageQueueSnapshot>, ChatApiError> {
     let principal = verify_user_auth(&state, &headers)?;
-    let agent = state
-        .coordinator
-        .store
-        .get_agent(&agent_id)?
-        .ok_or_else(|| ChatApiError::Http(StatusCode::NOT_FOUND, "agent not found".into()))?;
-    verify_room_access(&state, &principal, &agent.room_id)?;
+    let agent = verify_agent_access(&state, &principal, &agent_id)?;
     Ok(Json(
         state.coordinator.build_agent_message_queues(&agent).await,
     ))
@@ -1301,12 +1552,7 @@ async fn handle_get_agent_processes(
     Query(query): Query<InspectorQuery>,
 ) -> Result<Json<ListSessionProcessesResponse>, ChatApiError> {
     let principal = verify_user_auth(&state, &headers)?;
-    let agent = state
-        .coordinator
-        .store
-        .get_agent(&agent_id)?
-        .ok_or_else(|| ChatApiError::Http(StatusCode::NOT_FOUND, "agent not found".into()))?;
-    verify_room_access(&state, &principal, &agent.room_id)?;
+    let agent = verify_agent_access(&state, &principal, &agent_id)?;
     let target_session_id = query
         .session_id
         .filter(|s| !s.trim().is_empty())
@@ -1328,12 +1574,7 @@ async fn handle_stop_agent_process(
     Query(query): Query<InspectorQuery>,
 ) -> Result<Json<StopAgentProcessResponse>, ChatApiError> {
     let principal = verify_user_auth(&state, &headers)?;
-    let agent = state
-        .coordinator
-        .store
-        .get_agent(&agent_id)?
-        .ok_or_else(|| ChatApiError::Http(StatusCode::NOT_FOUND, "agent not found".into()))?;
-    verify_room_access(&state, &principal, &agent.room_id)?;
+    let agent = verify_agent_access(&state, &principal, &agent_id)?;
     let target_session_id = query
         .session_id
         .filter(|s| !s.trim().is_empty())
@@ -1361,13 +1602,22 @@ async fn handle_stop_agent_process(
         .as_ref()
         .map(|p| format!("{:?}", p.phase))
         .unwrap_or_else(|| "stopped".to_string());
-    state.coordinator.emit_flow_status(
-        &agent.room_id,
-        format!(
-            "[🛑 手动停止后台进程] @{} 停止进程 {} (phase={})",
-            agent.name, process_id, phase_label
-        ),
-    );
+    let flow_rid = agent
+        .active_room_id
+        .as_deref()
+        .or(agent.scope_room_id.as_deref())
+        .unwrap_or(&agent.room_id);
+    if !flow_rid.is_empty() {
+        state.coordinator.emit_flow_status(
+            flow_rid,
+            format!(
+                "[🛑 手动停止后台进程] @{} 停止进程 {} (phase={})",
+                agent.display_name(),
+                process_id,
+                phase_label
+            ),
+        );
+    }
 
     let pinned_node_id = match &agent.scheduling {
         SchedulingMode::Pinned { node_id, .. } => Some(node_id.clone()),
@@ -1397,7 +1647,8 @@ async fn handle_withdraw_queued_message(
     headers: HeaderMap,
     Path((agent_id, queue_id)): Path<(String, i64)>,
 ) -> Result<Json<WithdrawQueuedMessageResponse>, ChatApiError> {
-    verify_user_auth(&state, &headers)?;
+    let principal = verify_user_auth(&state, &headers)?;
+    verify_agent_access(&state, &principal, &agent_id)?;
     let resp = state
         .coordinator
         .withdraw_agent_queued_message(&agent_id, queue_id)
@@ -1536,18 +1787,70 @@ async fn handle_internal_room_prompt(
     Ok((StatusCode::OK, Json(res)))
 }
 
+async fn handle_internal_enter_room(
+    State(state): State<ChatServerState>,
+    headers: HeaderMap,
+    Json(req): Json<InternalEnterRoomRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ChatApiError> {
+    let bearer = extract_bearer_or_cookie_token(&headers);
+    let res = state
+        .coordinator
+        .handle_internal_enter_room(bearer.as_deref(), req)
+        .await
+        .map_err(|(code, err)| {
+            ChatApiError::Http(
+                StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
+                err,
+            )
+        })?;
+    Ok((StatusCode::OK, Json(res)))
+}
+
+async fn handle_internal_search_messages(
+    State(state): State<ChatServerState>,
+    headers: HeaderMap,
+    Json(req): Json<InternalSearchMessagesRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ChatApiError> {
+    let bearer = extract_bearer_or_cookie_token(&headers);
+    let res = state
+        .coordinator
+        .handle_internal_search_messages(bearer.as_deref(), req)
+        .await
+        .map_err(|(code, err)| {
+            ChatApiError::Http(
+                StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
+                err,
+            )
+        })?;
+    Ok((StatusCode::OK, Json(res)))
+}
+
+async fn handle_internal_room_context(
+    State(state): State<ChatServerState>,
+    headers: HeaderMap,
+    Json(req): Json<InternalRoomContextRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ChatApiError> {
+    let bearer = extract_bearer_or_cookie_token(&headers);
+    let res = state
+        .coordinator
+        .handle_internal_room_context(bearer.as_deref(), req)
+        .await
+        .map_err(|(code, err)| {
+            ChatApiError::Http(
+                StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
+                err,
+            )
+        })?;
+    Ok((StatusCode::OK, Json(res)))
+}
+
 async fn handle_list_agent_schedules(
     State(state): State<ChatServerState>,
     headers: HeaderMap,
     Path(agent_id): Path<String>,
 ) -> Result<Json<Vec<AgentSchedule>>, ChatApiError> {
     let principal = verify_user_auth(&state, &headers)?;
-    let agent = state
-        .coordinator
-        .store
-        .get_agent(&agent_id)?
-        .ok_or_else(|| ChatApiError::Http(StatusCode::NOT_FOUND, "agent not found".into()))?;
-    verify_room_access(&state, &principal, &agent.room_id)?;
+    verify_agent_access(&state, &principal, &agent_id)?;
     let schedules = state.coordinator.store.list_agent_schedules(&agent_id)?;
     Ok(Json(schedules))
 }
@@ -1559,12 +1862,7 @@ async fn handle_patch_agent_schedule(
     Json(patch): Json<PatchAgentScheduleRequest>,
 ) -> Result<Json<AgentSchedule>, ChatApiError> {
     let principal = verify_user_auth(&state, &headers)?;
-    let agent = state
-        .coordinator
-        .store
-        .get_agent(&agent_id)?
-        .ok_or_else(|| ChatApiError::Http(StatusCode::NOT_FOUND, "agent not found".into()))?;
-    verify_room_access(&state, &principal, &agent.room_id)?;
+    verify_agent_access(&state, &principal, &agent_id)?;
     let updated = state
         .coordinator
         .patch_agent_schedule_by_user(&agent_id, &schedule_id, patch)
@@ -1578,12 +1876,7 @@ async fn handle_delete_agent_schedule(
     Path((agent_id, schedule_id)): Path<(String, String)>,
 ) -> Result<Json<Vec<AgentSchedule>>, ChatApiError> {
     let principal = verify_user_auth(&state, &headers)?;
-    let agent = state
-        .coordinator
-        .store
-        .get_agent(&agent_id)?
-        .ok_or_else(|| ChatApiError::Http(StatusCode::NOT_FOUND, "agent not found".into()))?;
-    verify_room_access(&state, &principal, &agent.room_id)?;
+    verify_agent_access(&state, &principal, &agent_id)?;
     let remaining = state
         .coordinator
         .delete_agent_schedule_by_user(&agent_id, &schedule_id)
@@ -1597,12 +1890,7 @@ async fn handle_run_agent_schedule_now(
     Path((agent_id, schedule_id)): Path<(String, String)>,
 ) -> Result<Json<AgentSchedule>, ChatApiError> {
     let principal = verify_user_auth(&state, &headers)?;
-    let agent = state
-        .coordinator
-        .store
-        .get_agent(&agent_id)?
-        .ok_or_else(|| ChatApiError::Http(StatusCode::NOT_FOUND, "agent not found".into()))?;
-    verify_room_access(&state, &principal, &agent.room_id)?;
+    verify_agent_access(&state, &principal, &agent_id)?;
     let triggered = state
         .coordinator
         .trigger_agent_schedule(&agent_id, &schedule_id, true)

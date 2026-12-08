@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useRef, useEffect, useLayoutEffect, useMemo, useCallback } from 'react';
 import {
   ArrowUp,
   AtSign,
@@ -28,6 +28,7 @@ import { Room, RoomAgent, ChatMessage, SendShortcutMode } from '../types';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { copyTextToClipboard } from '../utils/clipboard';
 import { useStickyAutoScroll } from '../hooks/useStickyAutoScroll';
+import { getAgentDisplayName } from '../utils/agentDisplay';
 
 export interface UploadedTempAttachment {
   dist_id?: string;
@@ -68,8 +69,13 @@ interface PendingAttachmentItem {
 
 interface ChatAreaProps {
   room: Room | null;
+  managerAgent?: RoomAgent | null;
   agents: RoomAgent[];
   messages: ChatMessage[];
+  hasEarlierMessages?: boolean;
+  loadingEarlierMessages?: boolean;
+  totalMessages?: number;
+  onLoadEarlierMessages?: () => Promise<void> | void;
   selectedMentions: Set<string>;
   sendShortcutMode: SendShortcutMode;
   onChangeSendShortcutMode: (mode: SendShortcutMode) => void;
@@ -230,6 +236,7 @@ function findMentionedAgent(
 interface ChatMessageRowProps {
   message: ChatMessage;
   roomId?: string | null;
+  managerStoredName?: string | null;
   agents: RoomAgent[];
   agentLookup: Map<string, RoomAgent>;
   isMetaExpanded: boolean;
@@ -248,6 +255,7 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
   ({
     message: m,
     roomId,
+    managerStoredName,
     agents,
     agentLookup,
     isMetaExpanded,
@@ -268,6 +276,11 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
     const visibleTo = m.visible_to || [];
     const isWhisper = visibleTo.length > 0;
     const cleanedBody = stripLeadingRedundantMentions(m.content, mentions);
+    const senderDisplayName = isManager ? 'Manager' : m.sender_name;
+    const mapMentionDisplay = (tag: string) =>
+      managerStoredName && tag.toLowerCase() === managerStoredName.toLowerCase()
+        ? 'Manager'
+        : tag;
     const timeStr = new Date(m.created_at).toLocaleTimeString([], {
       hour: '2-digit',
       minute: '2-digit',
@@ -451,7 +464,7 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
           {/* Header Meta Line */}
           <div className="flex flex-wrap items-center gap-1.5 text-xs">
             <span className="font-semibold text-[13.5px] text-[var(--text-primary)]">
-              @{m.sender_name}
+              @{senderDisplayName}
             </span>
 
             {matchedAgent?.role_title && (
@@ -470,7 +483,7 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
                 key={tag}
                 className="px-1.5 py-0.2 rounded-md bg-blue-500/10 text-blue-600 dark:text-blue-400 font-medium text-[11px]"
               >
-                ➔ @{tag}
+                ➔ @{mapMentionDisplay(tag)}
               </span>
             ))}
 
@@ -480,10 +493,12 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
                 <Lock className="w-3 h-3" />
                 暗语 (仅{' '}
                 {[
-                  m.sender_name,
-                  ...visibleTo.filter(
-                    (v) => v.toLowerCase() !== m.sender_name.toLowerCase()
-                  ),
+                  senderDisplayName,
+                  ...visibleTo
+                    .map(mapMentionDisplay)
+                    .filter(
+                      (v) => v.toLowerCase() !== senderDisplayName.toLowerCase()
+                    ),
                 ]
                   .map((v) => '@' + v)
                   .join(', ')}{' '}
@@ -973,6 +988,11 @@ const ChatComposer: React.FC<ChatComposerProps> = React.memo(
                 {agents.map((a, idx) => {
                   const isSel = selectedMentions.has(a.name);
                   const isLead = idx === 0 && agents.length > 1;
+                  const lockedElsewhere =
+                    Boolean(a.is_locked) && a.active_room_id !== room.room_id;
+                  const isFreeElsewhere =
+                    a.is_locked === false && a.active_room_id !== room.room_id;
+                  const dispName = getAgentDisplayName(a);
                   return (
                     <button
                       key={a.agent_id}
@@ -984,13 +1004,27 @@ const ChatComposer: React.FC<ChatComposerProps> = React.memo(
                           : 'bg-[var(--bg-main)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-[var(--border-subtle)]'
                       }`}
                       title={
-                        isLead
-                          ? `@${a.name}（默认主导，点击可取消或切换点名目标）`
-                          : `点名唤醒 @${a.name}`
+                        lockedElsewhere
+                          ? `@${dispName} 当前锁定于「${a.active_room_name || '其他房间'}」，@点名 将暂存待其 Free 后投递`
+                          : isFreeElsewhere
+                          ? `@${dispName} 当前处于 Free 状态，@点名 将自动切入本房响应`
+                          : isLead
+                          ? `@${dispName}（默认主导，点击可取消或切换点名目标）`
+                          : `点名唤醒 @${dispName}`
                       }
                     >
                       <span>{a.avatar}</span>
-                      <span>@{a.name}</span>
+                      <span>@{dispName}</span>
+                      {lockedElsewhere && (
+                        <span className="text-[10px]" aria-hidden="true">
+                          🔒
+                        </span>
+                      )}
+                      {isFreeElsewhere && (
+                        <span className="text-[10px]" aria-hidden="true">
+                          🕊️
+                        </span>
+                      )}
                       {isLead && (
                         <span className="text-[10px] opacity-75">主导</span>
                       )}
@@ -1321,8 +1355,13 @@ ChatComposer.displayName = 'ChatComposer';
 export const ChatArea: React.FC<ChatAreaProps> = React.memo(
   ({
     room,
+    managerAgent,
     agents,
     messages,
+    hasEarlierMessages = false,
+    loadingEarlierMessages = false,
+    totalMessages = 0,
+    onLoadEarlierMessages,
     selectedMentions,
     sendShortcutMode,
     onChangeSendShortcutMode,
@@ -1376,13 +1415,26 @@ export const ChatArea: React.FC<ChatAreaProps> = React.memo(
     });
 
     const lastMsgSeq = messages[messages.length - 1]?.msg_seq ?? 0;
+    const firstMsgSeq = messages[0]?.msg_seq ?? 0;
     const prevLastMsgSeqRef = useRef(lastMsgSeq);
     const prevRoomIdRef = useRef(room?.room_id ?? null);
+    const anchorStateRef = useRef<{
+      roomId: string | null;
+      anchorSeq: number;
+      anchorTop: number;
+    } | null>(null);
+    const prevFirstSeqRef = useRef<{
+      roomId: string | null;
+      firstSeq: number;
+    }>({ roomId: room?.room_id ?? null, firstSeq: firstMsgSeq });
+    const entryGraceUntilRef = useRef<number>(performance.now() + 300);
 
     useEffect(() => {
       if (prevRoomIdRef.current !== (room?.room_id ?? null)) {
         prevRoomIdRef.current = room?.room_id ?? null;
         prevLastMsgSeqRef.current = lastMsgSeq;
+        anchorStateRef.current = null;
+        entryGraceUntilRef.current = performance.now() + 300;
         setHasUnreadBelow(false);
         return;
       }
@@ -1397,6 +1449,99 @@ export const ChatArea: React.FC<ChatAreaProps> = React.memo(
         prevLastMsgSeqRef.current = lastMsgSeq;
       }
     }, [room?.room_id, lastMsgSeq, pinnedToBottomRef, scrollToBottom]);
+
+    // Preserve exact viewport scroll anchor when older messages are prepended
+    useLayoutEffect(() => {
+      const curRoomId = room?.room_id ?? null;
+      const prev = prevFirstSeqRef.current;
+      prevFirstSeqRef.current = { roomId: curRoomId, firstSeq: firstMsgSeq };
+
+      const pending = anchorStateRef.current;
+      if (
+        pending &&
+        pending.roomId === curRoomId &&
+        prev.roomId === curRoomId &&
+        firstMsgSeq > 0 &&
+        firstMsgSeq < prev.firstSeq
+      ) {
+        anchorStateRef.current = null;
+        const el = scrollRef.current;
+        if (el) {
+          const anchorEl = el.querySelector(
+            `[data-msg-seq="${pending.anchorSeq}"]`
+          ) as HTMLElement | null;
+          if (anchorEl) {
+            const newTopPos =
+              anchorEl.getBoundingClientRect().top -
+              el.getBoundingClientRect().top +
+              el.scrollTop;
+            const delta = newTopPos - pending.anchorTop;
+            if (Math.abs(delta) > 0.5) {
+              el.scrollTop += delta;
+            }
+          }
+        }
+      }
+    }, [room?.room_id, firstMsgSeq, messages, scrollRef]);
+
+    const triggerLoadEarlier = useCallback(() => {
+      if (
+        !room?.room_id ||
+        !hasEarlierMessages ||
+        loadingEarlierMessages ||
+        !onLoadEarlierMessages
+      ) {
+        return;
+      }
+      const el = scrollRef.current;
+      const firstMsg = messages[0];
+      if (el && firstMsg) {
+        const anchorEl = el.querySelector(
+          `[data-msg-seq="${firstMsg.msg_seq}"]`
+        ) as HTMLElement | null;
+        if (anchorEl) {
+          const topPos =
+            anchorEl.getBoundingClientRect().top -
+            el.getBoundingClientRect().top +
+            el.scrollTop;
+          anchorStateRef.current = {
+            roomId: room.room_id,
+            anchorSeq: firstMsg.msg_seq,
+            anchorTop: topPos,
+          };
+        }
+      }
+      void onLoadEarlierMessages();
+    }, [
+      room?.room_id,
+      hasEarlierMessages,
+      loadingEarlierMessages,
+      onLoadEarlierMessages,
+      messages,
+      scrollRef,
+    ]);
+
+    const handleTimelineScroll = useCallback(
+      (e: React.UIEvent<HTMLDivElement>) => {
+        scrollContainerProps.onScroll();
+        const el = e.currentTarget;
+        if (
+          performance.now() > entryGraceUntilRef.current &&
+          hasEarlierMessages &&
+          !loadingEarlierMessages &&
+          el.scrollHeight > el.clientHeight &&
+          el.scrollTop <= 80
+        ) {
+          triggerLoadEarlier();
+        }
+      },
+      [
+        scrollContainerProps,
+        hasEarlierMessages,
+        loadingEarlierMessages,
+        triggerLoadEarlier,
+      ]
+    );
 
     useEffect(() => {
       if (isPinned) {
@@ -1460,9 +1605,42 @@ export const ChatArea: React.FC<ChatAreaProps> = React.memo(
         <div
           ref={scrollRef}
           {...scrollContainerProps}
+          onScroll={handleTimelineScroll}
           className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6 py-6"
         >
           <div ref={timelineContentRef} className="max-w-[780px] mx-auto space-y-6">
+            {messages.length > 0 && hasEarlierMessages && (
+              <div className="flex justify-center pb-1">
+                <button
+                  type="button"
+                  disabled={loadingEarlierMessages}
+                  onClick={triggerLoadEarlier}
+                  className="px-3.5 py-1 rounded-full bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60 transition-colors"
+                >
+                  {loadingEarlierMessages ? (
+                    <>
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      <span>正在加载更早消息...</span>
+                    </>
+                  ) : (
+                    <>
+                      <ChevronUp className="w-3.5 h-3.5" />
+                      <span>
+                        向上加载更早消息（当前 {messages.length}
+                        {totalMessages > 0 ? ` / 共 ${totalMessages}` : ''} 条）
+                      </span>
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+
+            {messages.length > 0 && !hasEarlierMessages && totalMessages > 0 && (
+              <div className="text-center text-[11px] text-[var(--text-muted)] pb-1">
+                已加载全部历史消息（共 {totalMessages} 条）
+              </div>
+            )}
+
             {messages.length === 0 ? (
               <div className="py-24 text-center space-y-3">
                 <div className="w-11 h-11 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] flex items-center justify-center mx-auto text-[var(--text-primary)]">
@@ -1481,26 +1659,28 @@ export const ChatArea: React.FC<ChatAreaProps> = React.memo(
               </div>
             ) : (
               messages.map((m) => (
-                <ChatMessageRow
-                  key={m.msg_seq}
-                  message={m}
-                  roomId={room?.room_id}
-                  agents={stableMentionAgents}
-                  agentLookup={agentLookup}
-                  isMetaExpanded={expandedMetaSeqs.has(m.msg_seq)}
-                  isRawMode={rawMessageSeqs.has(m.msg_seq)}
-                  isCopied={copiedMessageSeq === m.msg_seq}
-                  isDismissedSystem={
-                    m.sender_kind === 'system' &&
-                    dismissedSystemKeys.has(`${room?.room_id || ''}:${m.msg_seq}`)
-                  }
-                  onToggleMeta={toggleMsgMeta}
-                  onToggleRaw={toggleRawMessage}
-                  onCopyMessage={copyMessageContent}
-                  onDismissSystem={dismissSystemMessage}
-                  onRetryAgent={onRetryAgent}
-                  onInspectAgent={onInspectAgent}
-                />
+                <div key={m.msg_seq} data-msg-seq={m.msg_seq}>
+                  <ChatMessageRow
+                    message={m}
+                    roomId={room?.room_id}
+                    managerStoredName={managerAgent?.name}
+                    agents={stableMentionAgents}
+                    agentLookup={agentLookup}
+                    isMetaExpanded={expandedMetaSeqs.has(m.msg_seq)}
+                    isRawMode={rawMessageSeqs.has(m.msg_seq)}
+                    isCopied={copiedMessageSeq === m.msg_seq}
+                    isDismissedSystem={
+                      m.sender_kind === 'system' &&
+                      dismissedSystemKeys.has(`${room?.room_id || ''}:${m.msg_seq}`)
+                    }
+                    onToggleMeta={toggleMsgMeta}
+                    onToggleRaw={toggleRawMessage}
+                    onCopyMessage={copyMessageContent}
+                    onDismissSystem={dismissSystemMessage}
+                    onRetryAgent={onRetryAgent}
+                    onInspectAgent={onInspectAgent}
+                  />
+                </div>
               ))
             )}
           </div>

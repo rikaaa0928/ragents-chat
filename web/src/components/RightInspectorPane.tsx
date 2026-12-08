@@ -62,7 +62,13 @@ import {
   UiContribution,
   ChatPrincipal,
   ClusterNode,
+  ManagerSettings,
 } from '../types';
+import {
+  isManagerAgent,
+  getAgentDisplayName,
+  formatLockCountdown,
+} from '../utils/agentDisplay';
 
 function formatCompactTokens(n?: number | null): string {
   const val = Number(n || 0);
@@ -620,6 +626,7 @@ interface RightInspectorPaneProps {
   room: Room | null;
   managerAgent: RoomAgent | null;
   agents: RoomAgent[];
+  managerSettings?: ManagerSettings;
   agentActivities: Record<string, string>;
   inspector: InspectorSnapshot | null;
   availableModels: string[];
@@ -627,6 +634,8 @@ interface RightInspectorPaneProps {
   refreshingModels?: boolean;
   liveStreamStore: LiveStreamBufferStore;
   onSelectAgent: (agentId: string, sessionId?: string) => void;
+  onSelectRoom?: (roomId: string) => void;
+  onReleaseAgentLock?: (agentId: string) => void;
   onOpenRecruitModal: () => void;
   onOpenAddAgentModal: () => void;
   onOpenManagerSettings: () => void;
@@ -641,6 +650,7 @@ interface RightInspectorPaneProps {
       prompt_hint?: boolean;
       role_title?: string | null;
       persona_prompt?: string | null;
+      room_lock_secs?: number | null;
     }
   ) => void;
   onResolvePermission: (
@@ -694,6 +704,7 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
   room,
   managerAgent,
   agents,
+  managerSettings,
   agentActivities,
   inspector,
   availableModels,
@@ -701,6 +712,8 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
   refreshingModels = false,
   liveStreamStore,
   onSelectAgent,
+  onSelectRoom,
+  onReleaseAgentLock,
   onOpenRecruitModal,
   onOpenAddAgentModal,
   onOpenManagerSettings,
@@ -758,9 +771,11 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
     'all'
   );
 
-  // Prompt Editor Local Form State
+  // Prompt & Lock Editor Local Form State
   const [roleDraft, setRoleDraft] = useState('');
   const [promptDraft, setPromptDraft] = useState('');
+  const [lockSecsDraft, setLockSecsDraft] = useState('');
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [copiedBlockId, setCopiedBlockId] = useState<string | null>(null);
   const [rawBlockIds, setRawBlockIds] = useState<Record<string, boolean>>({});
   const [dismissedAlertIds, setDismissedAlertIds] = useState<Set<string>>(() => {
@@ -1144,8 +1159,32 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
     if (inspectedAgent) {
       setRoleDraft(inspectedAgent.role_title || '');
       setPromptDraft(inspectedAgent.persona_prompt || '');
+      setLockSecsDraft(
+        inspectedAgent.room_lock_secs !== null &&
+          inspectedAgent.room_lock_secs !== undefined
+          ? String(inspectedAgent.room_lock_secs)
+          : ''
+      );
     }
-  }, [inspectedAgent?.agent_id, inspectedAgent?.role_title, inspectedAgent?.persona_prompt]);
+  }, [
+    inspectedAgent?.agent_id,
+    inspectedAgent?.role_title,
+    inspectedAgent?.persona_prompt,
+    inspectedAgent?.room_lock_secs,
+  ]);
+
+  const anyCountdownActive =
+    workbenchOpen &&
+    (workbenchTab === 'inspector' || workbenchTab === 'roster') &&
+    (Boolean(inspectedAgent?.is_locked && inspectedAgent?.room_locked_until) ||
+      agents.some((a) => Boolean(a.is_locked && a.room_locked_until)));
+
+  useEffect(() => {
+    if (!anyCountdownActive) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [anyCountdownActive]);
 
   useEffect(() => {
     if (inspector?.pending_permissions && inspector.pending_permissions.length > 0) {
@@ -1367,7 +1406,8 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
             <div className="px-3 py-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0">
               {switcherAgents.map((ag) => {
                 const isActive = inspectedAgent?.agent_id === ag.agent_id;
-                const isMgr = String(ag.name).toLowerCase() === 'manager';
+                const isMgr = isManagerAgent(ag);
+                const dispName = getAgentDisplayName(ag);
                 return (
                   <button
                     key={ag.agent_id}
@@ -1381,7 +1421,7 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
                   >
                     {renderStatusDot(ag.runtime_state)}
                     <span>{isMgr ? '🎩' : ag.avatar}</span>
-                    <span>@{ag.name}</span>
+                    <span>@{dispName}</span>
                     {ag.runtime_state === 'waiting_permission' && (
                       <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse" />
                     )}
@@ -1401,9 +1441,11 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
               <div className="px-3.5 py-2 border-b border-[var(--border-subtle)] bg-[var(--bg-main)] flex items-center justify-between gap-2 shrink-0">
                 <div className="flex items-center gap-1.5 min-w-0 overflow-hidden">
                   {renderStatusDot(inspectedAgent.runtime_state)}
-                  <span className="text-sm shrink-0">{inspectedAgent.avatar}</span>
+                  <span className="text-sm shrink-0">
+                    {isManagerAgent(inspectedAgent) ? '🎩' : inspectedAgent.avatar}
+                  </span>
                   <span className="font-semibold text-[13px] text-[var(--text-primary)] shrink-0">
-                    @{inspectedAgent.name}
+                    @{getAgentDisplayName(inspectedAgent)}
                   </span>
                   <span
                     className="text-[10.5px] text-[var(--text-muted)] font-mono-code truncate min-w-0"
@@ -1460,6 +1502,61 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
                   </button>
                 </div>
               </div>
+
+              {/* Active Room / Lock Status & Multi-Room Strip (Standard Agents) */}
+              {!isManagerAgent(inspectedAgent) && (
+                <div className="px-3.5 py-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/70 flex flex-wrap items-center justify-between gap-1.5 text-[10.5px] shrink-0">
+                  <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                    {inspectedAgent.is_locked ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/12 border border-amber-500/30 text-amber-700 dark:text-amber-300 font-medium">
+                        <Lock className="w-3 h-3 shrink-0" />
+                        <span className="truncate max-w-[180px]">
+                          锁定「{inspectedAgent.active_room_name || inspectedAgent.active_room_id}」
+                        </span>
+                        {formatLockCountdown(inspectedAgent.room_locked_until, nowMs) && (
+                          <span className="font-mono-code">
+                            · {formatLockCountdown(inspectedAgent.room_locked_until, nowMs)}
+                          </span>
+                        )}
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/12 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 font-medium">
+                        <span>🕊️ Free</span>
+                        {inspectedAgent.active_room_name && (
+                          <span className="text-[var(--text-muted)] font-normal">
+                            · 当前位于「{inspectedAgent.active_room_name}」
+                          </span>
+                        )}
+                      </span>
+                    )}
+
+                    {inspectedAgent.active_room_id &&
+                      inspectedAgent.active_room_id !== room?.room_id &&
+                      onSelectRoom && (
+                        <button
+                          type="button"
+                          onClick={() => onSelectRoom(inspectedAgent.active_room_id!)}
+                          className="px-2 py-0.5 rounded-md bg-blue-500/12 hover:bg-blue-500/20 text-blue-600 dark:text-blue-300 font-medium cursor-pointer"
+                          title="在左侧主聊天区切换到该智能体当前所在房间"
+                        >
+                          跳转当前房间 →
+                        </button>
+                      )}
+                  </div>
+
+                  {inspectedAgent.is_locked && onReleaseAgentLock && (
+                    <button
+                      type="button"
+                      onClick={() => onReleaseAgentLock(inspectedAgent.agent_id)}
+                      className="px-2 py-0.5 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-700 dark:text-amber-300 font-medium inline-flex items-center gap-1 cursor-pointer shrink-0"
+                      title="手动解除房间锁定，立即转为 Free 状态按优先级接取待办"
+                    >
+                      <Unlock className="w-3 h-3" />
+                      <span>释放锁定</span>
+                    </button>
+                  )}
+                </div>
+              )}
 
               {/* Collapsible Config Drawer */}
               {configDrawerOpen && (
@@ -1675,6 +1772,44 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
                           className="w-3.5 h-3.5 accent-emerald-500 cursor-pointer"
                         />
                       </label>
+
+                      {!isManagerAgent(inspectedAgent) && (
+                        <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
+                          <div className="min-w-0">
+                            <div className="text-[11px] font-medium text-[var(--text-primary)]">
+                              ⏱️ 跨房锁定超时 (秒)
+                            </div>
+                            <div className="text-[10px] text-[var(--text-muted)] truncate">
+                              留空跟随全局 ({managerSettings?.default_agent_room_lock_secs ?? 3600}s)；填 0 不锁定
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <input
+                              type="number"
+                              min={0}
+                              placeholder={String(
+                                managerSettings?.default_agent_room_lock_secs ?? 3600
+                              )}
+                              value={lockSecsDraft}
+                              onChange={(e) => setLockSecsDraft(e.target.value)}
+                              className="w-20 px-2 py-1 rounded-md bg-[var(--bg-main)] border border-[var(--border-subtle)] font-mono-code text-[11px]"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const trimmed = lockSecsDraft.trim();
+                                const parsed = trimmed === '' ? null : Math.max(0, parseInt(trimmed, 10) || 0);
+                                onUpdateAgentConfig(inspectedAgent.agent_id, {
+                                  room_lock_secs: parsed,
+                                });
+                              }}
+                              className="px-2 py-1 rounded-md bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)] text-[10.5px] font-medium cursor-pointer"
+                            >
+                              应用
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -2248,6 +2383,11 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
                                     entry.working_session_id
                                   )
                                 }
+                                title={
+                                  entry.room_name
+                                    ? `房间: ${entry.room_name} (${entry.transition_reason || 'init'})`
+                                    : undefined
+                                }
                                 className={`px-2 py-0.5 rounded-md text-[11px] font-medium shrink-0 cursor-pointer ${
                                   isWorkSel
                                     ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)]'
@@ -2255,6 +2395,7 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
                                 }`}
                               >
                                 Gen {entry.generation}
+                                {entry.room_name ? ` · ${entry.room_name}` : ''}
                                 {isLatest ? ' (当前)' : ''}
                               </button>
                             </React.Fragment>
@@ -3279,6 +3420,15 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
               const isSelected = inspectedAgent?.agent_id === a.agent_id;
               const unread = Math.max(0, roomLastSeq - (a.last_delivered_seq || 0));
               const activity = agentActivities[a.agent_id] || '';
+              const dispName = getAgentDisplayName(a);
+              const lockedElsewhere =
+                Boolean(a.is_locked) && a.active_room_id !== room?.room_id;
+              const lockedHere =
+                Boolean(a.is_locked) && a.active_room_id === room?.room_id;
+              const countdown = a.is_locked
+                ? formatLockCountdown(a.room_locked_until, nowMs)
+                : null;
+              const joinedCount = a.joined_rooms?.length || 1;
               return (
                 <div
                   key={a.agent_id}
@@ -3289,19 +3439,29 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
                   className={`p-2.5 rounded-xl border cursor-pointer transition-all space-y-2 ${
                     isSelected
                       ? 'bg-[var(--bg-main)] border-[var(--border-default)] shadow-xs'
+                      : lockedElsewhere
+                      ? 'bg-[var(--bg-main)]/70 border-[var(--border-subtle)] opacity-85 hover:opacity-100 hover:bg-[var(--bg-hover)]'
                       : 'bg-[var(--bg-main)] border-[var(--border-subtle)] hover:bg-[var(--bg-hover)]'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-1.5">
-                    <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)] min-w-0">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)] min-w-0 flex-wrap">
                       {renderStatusDot(a.runtime_state)}
                       <span className="truncate">
-                        {a.avatar} @{a.name}
+                        {a.avatar} @{dispName}
                       </span>
                       {idx === 0 && agents.length > 1 && (
                         <span className="px-1.5 py-0.2 rounded bg-blue-500/12 text-blue-600 dark:text-blue-400 text-[9.5px] font-medium inline-flex items-center gap-0.5 shrink-0">
                           <Crown className="w-2.5 h-2.5" />
                           主导
+                        </span>
+                      )}
+                      {joinedCount > 1 && (
+                        <span
+                          className="px-1.5 py-0.2 rounded bg-violet-500/12 text-violet-600 dark:text-violet-300 text-[9.5px] font-medium shrink-0"
+                          title={`该智能体共加入了 ${joinedCount} 个房间`}
+                        >
+                          跨{joinedCount}房
                         </span>
                       )}
                       {(a.active_schedule_count || 0) > 0 && (
@@ -3324,10 +3484,64 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
                           onRemoveAgent(a.agent_id);
                         }}
                         className="p-1 rounded-md text-[var(--text-muted)] hover:text-red-500 hover:bg-red-500/10 cursor-pointer transition-colors"
-                        title="移除该 Agent"
+                        title={
+                          joinedCount > 1
+                            ? '从本房间移出（该智能体仍保留在其他已加入房间）'
+                            : '从本房间移除（最后一个房间，将销毁该智能体及会话）'
+                        }
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
+                    </div>
+                  </div>
+
+                  {/* Lock / Free status bar */}
+                  <div className="flex items-center justify-between gap-1.5 text-[10px]">
+                    {lockedElsewhere ? (
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/12 text-amber-700 dark:text-amber-300 truncate">
+                        <Lock className="w-2.5 h-2.5 shrink-0" />
+                        <span className="truncate">
+                          锁定于「{a.active_room_name || '其他房间'}」
+                        </span>
+                        {countdown && <span className="font-mono-code">{countdown}</span>}
+                      </span>
+                    ) : lockedHere ? (
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-600 dark:text-blue-300">
+                        <Lock className="w-2.5 h-2.5 shrink-0" />
+                        <span>本房锁定中</span>
+                        {countdown && <span className="font-mono-code">{countdown}</span>}
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/12 text-emerald-600 dark:text-emerald-400">
+                        <span>🕊️ Free</span>
+                        {a.active_room_id && a.active_room_id !== room?.room_id && (
+                          <span className="text-[var(--text-muted)]">
+                            (位于「{a.active_room_name || '他房'}」)
+                          </span>
+                        )}
+                      </span>
+                    )}
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      {(a.waiting_here_count || 0) > 0 && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-500 text-black font-mono-code font-bold text-[9.5px]">
+                          @{a.waiting_here_count}
+                        </span>
+                      )}
+                      {a.is_locked && onReleaseAgentLock && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onReleaseAgentLock(a.agent_id);
+                          }}
+                          title="手动释放锁定，进入 Free 状态"
+                          className="px-1.5 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 text-amber-700 dark:text-amber-300 font-medium inline-flex items-center gap-0.5 cursor-pointer"
+                        >
+                          <Unlock className="w-2.5 h-2.5" />
+                          <span>释放</span>
+                        </button>
+                      )}
                     </div>
                   </div>
 

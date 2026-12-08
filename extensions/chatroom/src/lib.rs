@@ -10,6 +10,26 @@ wit_bindgen::generate!({
 });
 
 #[derive(Debug, Clone, Default, Deserialize)]
+struct JoinedRoomSummary {
+    #[serde(default)]
+    room_id: String,
+    #[serde(default)]
+    room_name: String,
+    #[serde(default)]
+    workspace_path: Option<String>,
+    #[serde(default)]
+    is_active: bool,
+    #[serde(default)]
+    unread_count: u64,
+    #[serde(default)]
+    unread_mentions: u64,
+    #[serde(default)]
+    last_delivered_seq: u64,
+    #[serde(default)]
+    room_last_seq: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 struct ChatroomPluginConfig {
     #[serde(default)]
     is_manager: bool,
@@ -26,6 +46,12 @@ struct ChatroomPluginConfig {
     #[serde(default)]
     chatroom_room_info_url: String,
     #[serde(default)]
+    chatroom_enter_room_url: String,
+    #[serde(default)]
+    chatroom_search_messages_url: String,
+    #[serde(default)]
+    chatroom_room_context_url: String,
+    #[serde(default)]
     room_id: String,
     #[serde(default)]
     room_name: String,
@@ -35,6 +61,12 @@ struct ChatroomPluginConfig {
     room_tmp_dir: String,
     #[serde(default)]
     room_prompts: Vec<String>,
+    #[serde(default)]
+    joined_rooms: Vec<JoinedRoomSummary>,
+    #[serde(default)]
+    is_free: bool,
+    #[serde(default)]
+    lock_remaining_secs: u64,
     #[serde(default)]
     agent_id: String,
     #[serde(default)]
@@ -48,47 +80,90 @@ struct ChatroomPluginConfig {
 }
 
 impl ChatroomPluginConfig {
-    fn resolve_schedule_url(&self) -> String {
-        if !self.chatroom_schedule_url.trim().is_empty() {
-            return self.chatroom_schedule_url.trim().to_string();
+    fn resolve_internal_url(&self, explicit: &str, suffix: &str) -> String {
+        if !explicit.trim().is_empty() {
+            return explicit.trim().to_string();
         }
         if let Some(prefix) = self
             .chatroom_callback_url
             .trim()
             .strip_suffix("/api/v1/internal/agent-speak")
         {
-            return format!("{prefix}/api/v1/internal/agent-schedule");
+            return format!("{prefix}{suffix}");
         }
         String::new()
+    }
+
+    fn resolve_schedule_url(&self) -> String {
+        self.resolve_internal_url(&self.chatroom_schedule_url, "/api/v1/internal/agent-schedule")
     }
 
     fn resolve_room_prompt_url(&self) -> String {
-        if !self.chatroom_room_prompt_url.trim().is_empty() {
-            return self.chatroom_room_prompt_url.trim().to_string();
-        }
-        if let Some(prefix) = self
-            .chatroom_callback_url
-            .trim()
-            .strip_suffix("/api/v1/internal/agent-speak")
-        {
-            return format!("{prefix}/api/v1/internal/room-prompt");
-        }
-        String::new()
+        self.resolve_internal_url(&self.chatroom_room_prompt_url, "/api/v1/internal/room-prompt")
     }
 
     fn resolve_room_info_url(&self) -> String {
-        if !self.chatroom_room_info_url.trim().is_empty() {
-            return self.chatroom_room_info_url.trim().to_string();
-        }
-        if let Some(prefix) = self
-            .chatroom_callback_url
-            .trim()
-            .strip_suffix("/api/v1/internal/agent-speak")
-        {
-            return format!("{prefix}/api/v1/internal/manager/room-info");
-        }
-        String::new()
+        self.resolve_internal_url(
+            &self.chatroom_room_info_url,
+            "/api/v1/internal/manager/room-info",
+        )
     }
+
+    fn resolve_enter_room_url(&self) -> String {
+        self.resolve_internal_url(&self.chatroom_enter_room_url, "/api/v1/internal/enter-room")
+    }
+
+    fn resolve_search_messages_url(&self) -> String {
+        self.resolve_internal_url(
+            &self.chatroom_search_messages_url,
+            "/api/v1/internal/search-messages",
+        )
+    }
+
+    fn resolve_room_context_url(&self) -> String {
+        self.resolve_internal_url(&self.chatroom_room_context_url, "/api/v1/internal/room-context")
+    }
+}
+
+fn format_joined_rooms_section(cfg: &ChatroomPluginConfig) -> String {
+    if cfg.is_manager || cfg.joined_rooms.is_empty() {
+        return String::new();
+    }
+    let lock_status = if cfg.is_free {
+        "free".to_string()
+    } else {
+        format!("locked ({}s remaining)", cfg.lock_remaining_secs)
+    };
+    let mut lines = Vec::new();
+    for r in &cfg.joined_rooms {
+        let status = if r.is_active { "ACTIVE" } else { "STANDBY" };
+        let ws = r
+            .workspace_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("(floating)");
+        lines.push(format!(
+            "- \"{}\" (room_id=\"{}\") | [{}] | unread={}, unread_mentions={}, delivered={}/{}, workspace={}",
+            r.room_name,
+            r.room_id,
+            status,
+            r.unread_count,
+            r.unread_mentions,
+            r.last_delivered_seq,
+            r.room_last_seq,
+            ws
+        ));
+    }
+    format!(
+        "<joined_rooms active_room_id=\"{}\" active_room_name=\"{}\" lock_status=\"{}\">\n{}\n\
+Note: All active tools (`chatroom_speak`, `chatroom_search_messages`, `chatroom_get_context`, `chatroom_room_prompt`, `chatroom_schedule`, shell/files) act strictly on your currently ACTIVE room and its workspace. \
+To switch to another room listed above, call `chatroom_enter_room(room=\"...\")` and finish your turn cleanly (never emit blank messages); your session will switch with full context upon turn completion.\n</joined_rooms>",
+        cfg.room_id,
+        cfg.room_name,
+        lock_status,
+        lines.join("\n")
+    )
 }
 
 fn format_room_prompt_section(room_prompts: &[String]) -> String {
@@ -398,8 +473,11 @@ CRITICAL RULES FOR @MANAGER TOOL EXECUTION:\n\
 1. FULL ROOM VISIBILITY (`chatroom_room_info`):\n\
    - Call `chatroom_room_info` anytime to inspect the complete live room state: room metadata/node/workspace/tmp dir, every member agent's role/model/reasoning/state/persona_prompt, shared `room_prompts`, active schedules, pending pool, cluster nodes, and available models.\n\
    - Working agents rely on you whenever they ask questions about the room or teammates—always give accurate answers backed by `chatroom_room_info`.\n\
-2. ONE STEP AT A TIME (MODIFY ROSTER FIRST, SPEAK SECOND):\n\
+2. ONE STEP AT A TIME (MODIFY ROSTER FIRST, SPEAK SECOND) & GLOBALLY UNIQUE NAMING:\n\
    - When asked to recruit/add new specialist agents, call `chatroom_add_agent` for each required agent FIRST.\n\
+   - Agent names MUST be globally unique across the entire platform and CANNOT be `Manager` or end with `-Manager`.\n\
+   - ALWAYS prefix new agent names with `<RoomName>_` (using underscore `_`, e.g. if the room is \"amd-manager\", name them `amd_manager_Coder`, `amd_manager_Reviewer`).\n\
+   - You can ONLY create new agents inside THIS room (\"{room_name}\"); you CANNOT view or invite existing agents from other rooms.\n\
    - When asked to remove/dismiss existing agents, call `chatroom_remove_agent` FIRST.\n\
    - Wait until all `chatroom_add_agent` / `chatroom_remove_agent` tool calls have succeeded and updated the room.\n\
    - ONLY AFTER all roster modifications are complete, call `chatroom_speak` ONCE to announce the change in the chatroom.\n\
@@ -456,16 +534,23 @@ CRITICAL RULES FOR CHATROOM INTERACTION:\n\
    - When a scheduled task triggers (`<scheduled_task_trigger ...>`), you will be woken up in your private session with your `task_prompt`. Execute the required checks first, and call `chatroom_speak` if you need to report findings to @Human.\n\
 9. BACKGROUND PROCESS COMPLETION WAKEUPS (`[System Notification: Background Process Exited]`):\n\
    - When woken up automatically after a `lifecycle: \"session\"` background process finishes, inspect the exit status/logs (`process_logs`) and artifacts first, then call `chatroom_speak` if you need to report completion or failures to @Human or the room.\n\
+10. ACTIVE-ROOM HISTORY & CROSS-ROOM SWITCHING (`chatroom_search_messages`, `chatroom_get_context`, `chatroom_enter_room`):\n\
+   - On entering a room you receive up to the latest few messages (or from your earliest unread `@mention`). Use `chatroom_get_context` or `chatroom_search_messages` anytime to inspect older messages or search keywords/senders/dates in your CURRENTLY ACTIVE room.\n\
+   - If you belong to multiple rooms (listed in `<joined_rooms>`) and need to switch to another joined room, call `chatroom_enter_room(room=\"...\")` and finish your current turn cleanly (never emit empty `@Manager` messages). Your session will inherit your context and move to that room.\n\
 </chatroom_protocol>"
                     )
                 };
 
                 let room_prompt_section = format_room_prompt_section(&cfg.room_prompts);
-                let append_system_prompt = if room_prompt_section.is_empty() {
-                    protocol_prompt
-                } else {
-                    format!("{protocol_prompt}\n\n{room_prompt_section}")
-                };
+                let joined_rooms_section = format_joined_rooms_section(&cfg);
+                let mut prompt_parts = vec![protocol_prompt];
+                if !joined_rooms_section.is_empty() {
+                    prompt_parts.push(joined_rooms_section);
+                }
+                if !room_prompt_section.is_empty() {
+                    prompt_parts.push(room_prompt_section);
+                }
+                let append_system_prompt = prompt_parts.join("\n\n");
 
                 let mut tools = Vec::new();
                 if cfg.is_manager {
@@ -490,7 +575,7 @@ CRITICAL RULES FOR CHATROOM INTERACTION:\n\
                             "properties": {
                                 "name": {
                                     "type": "string",
-                                    "description": "Unique alphanumeric/Chinese handle without spaces or @ (e.g. 'Player1', 'SecAuditor', 'RustExpert')."
+                                    "description": "Globally unique alphanumeric/Chinese handle without spaces or @. Always prefix with '<RoomName>_' (e.g. 'myroom_SecAuditor', 'myroom_Coder'). Never use 'Manager' or '*-Manager'."
                                 },
                                 "role_title": {
                                     "type": "string",
@@ -637,6 +722,101 @@ CRITICAL RULES FOR CHATROOM INTERACTION:\n\
 
                 tools.push(json!({
                     "enabled": true,
+                    "concurrency_safe": true,
+                    "name": "chatroom_search_messages",
+                    "description": "Search message history in your CURRENTLY ACTIVE chatroom (supports keyword query, sender filter, date/time range, and pagination; automatically respects whisper visibility).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {
+                                "type": "string",
+                                "description": "Optional substring/keyword to search for in message content or sender name."
+                            },
+                            "sender_name": {
+                                "type": "string",
+                                "description": "Optional sender name filter (e.g. 'Human', 'Manager', or an agent's name)."
+                            },
+                            "start_time": {
+                                "type": "string",
+                                "description": "Optional inclusive lower time bound (RFC3339 or 'YYYY-MM-DD HH:MM:SS' / 'YYYY-MM-DD' in UTC+8)."
+                            },
+                            "end_time": {
+                                "type": "string",
+                                "description": "Optional inclusive upper time bound (RFC3339 or 'YYYY-MM-DD HH:MM:SS' / 'YYYY-MM-DD' in UTC+8)."
+                            },
+                            "page": {
+                                "type": "integer",
+                                "description": "1-based page number (default 1)."
+                            },
+                            "page_size": {
+                                "type": "integer",
+                                "description": "Results per page (default 20, max 100)."
+                            },
+                            "sort": {
+                                "type": "string",
+                                "enum": ["desc", "asc"],
+                                "description": "Sort order by message seq (default 'desc' = newest first)."
+                            }
+                        },
+                        "additionalProperties": false
+                    }
+                }));
+
+                tools.push(json!({
+                    "enabled": true,
+                    "concurrency_safe": true,
+                    "name": "chatroom_get_context",
+                    "description": "Fetch a slice/page of historical messages in your CURRENTLY ACTIVE chatroom (use `before_seq` to paginate backward, or `start_seq`..`end_seq` for an exact range; automatically respects whisper visibility).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "before_seq": {
+                                "type": "integer",
+                                "description": "Return up to `limit` visible messages strictly before this `msg_seq` (omit to fetch the latest `limit` messages)."
+                            },
+                            "start_seq": {
+                                "type": "integer",
+                                "description": "Optional inclusive lower `msg_seq` bound."
+                            },
+                            "end_seq": {
+                                "type": "integer",
+                                "description": "Optional inclusive upper `msg_seq` bound."
+                            },
+                            "limit": {
+                                "type": "integer",
+                                "description": "Maximum number of messages to return (default 20, max 200)."
+                            }
+                        },
+                        "additionalProperties": false
+                    }
+                }));
+
+                if !cfg.is_manager {
+                    tools.push(json!({
+                        "enabled": true,
+                        "concurrency_safe": false,
+                        "name": "chatroom_enter_room",
+                        "description": "Switch your active room to another room you have ALREADY JOINED (listed in `<joined_rooms>`). Validates membership, schedules session migration with inherited context upon finishing your current turn, and locks you to the target room.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "room": {
+                                    "type": "string",
+                                    "description": "Target `room_id` or exact `room_name` from `<joined_rooms>`."
+                                },
+                                "reason": {
+                                    "type": "string",
+                                    "description": "Optional short reason for switching rooms."
+                                }
+                            },
+                            "required": ["room"],
+                            "additionalProperties": false
+                        }
+                    }));
+                }
+
+                tools.push(json!({
+                    "enabled": true,
                     "concurrency_safe": false,
                     "name": "chatroom_speak",
                     "description": "Post a public message to the chatroom. Call this ONLY when you have substantive content to share. Do NOT call this for polite sign-offs ('收到', '已签收', '待命').",
@@ -707,7 +887,10 @@ CRITICAL RULES FOR CHATROOM INTERACTION:\n\
                         obj.insert("concurrency_safe".to_string(), json!(is_read));
                     }
                     Ok(json!({ "action": "continue", "payload": payload }).to_string())
-                } else if tool_name == "chatroom_room_info" {
+                } else if tool_name == "chatroom_room_info"
+                    || tool_name == "chatroom_search_messages"
+                    || tool_name == "chatroom_get_context"
+                {
                     if let Some(obj) = payload.as_object_mut() {
                         obj.insert("concurrency_safe".to_string(), json!(true));
                     }
@@ -1027,6 +1210,146 @@ CRITICAL RULES FOR CHATROOM INTERACTION:\n\
                                 success: false,
                                 output: format!(
                                     "Room prompt operation failed (HTTP {status}): {resp_body}"
+                                ),
+                                error: Some(format!("HTTP {status}: {resp_body}")),
+                            },
+                            Err(err) => ToolResult {
+                                success: false,
+                                output: format!("Failed to reach chatroom server: {err}"),
+                                error: Some(err),
+                            },
+                        };
+                        Ok(json!({ "action": "continue", "payload": result }).to_string())
+                    }
+                    "chatroom_enter_room" => {
+                        if cfg.is_manager {
+                            let res = ToolResult {
+                                success: false,
+                                output: "Permission denied: @Manager is scoped to its own room and cannot call chatroom_enter_room.".to_string(),
+                                error: Some("permission_denied".to_string()),
+                            };
+                            return Ok(json!({ "action": "continue", "payload": res }).to_string());
+                        }
+                        let mut payload = if call.arguments.is_object() {
+                            call.arguments
+                        } else {
+                            json!({})
+                        };
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.insert("agent_id".to_string(), json!(cfg.agent_id));
+                        }
+                        let enter_url = cfg.resolve_enter_room_url();
+                        if enter_url.is_empty() {
+                            let res = ToolResult {
+                                success: false,
+                                output: "chatroom_enter_room_url is not configured".to_string(),
+                                error: Some("missing_enter_room_url".to_string()),
+                            };
+                            return Ok(json!({ "action": "continue", "payload": res }).to_string());
+                        }
+                        let body_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+                        let result = match post_json_via_wasi_http(
+                            &enter_url,
+                            &cfg.agent_token,
+                            &body_bytes,
+                        ) {
+                            Ok((status, resp_body)) if (200..300).contains(&status) => ToolResult {
+                                success: true,
+                                output: resp_body,
+                                error: None,
+                            },
+                            Ok((status, resp_body)) => ToolResult {
+                                success: false,
+                                output: format!(
+                                    "Room switch failed (HTTP {status}): {resp_body}"
+                                ),
+                                error: Some(format!("HTTP {status}: {resp_body}")),
+                            },
+                            Err(err) => ToolResult {
+                                success: false,
+                                output: format!("Failed to reach chatroom server: {err}"),
+                                error: Some(err),
+                            },
+                        };
+                        Ok(json!({ "action": "continue", "payload": result }).to_string())
+                    }
+                    "chatroom_search_messages" => {
+                        let mut payload = if call.arguments.is_object() {
+                            call.arguments
+                        } else {
+                            json!({})
+                        };
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.insert("agent_id".to_string(), json!(cfg.agent_id));
+                        }
+                        let search_url = cfg.resolve_search_messages_url();
+                        if search_url.is_empty() {
+                            let res = ToolResult {
+                                success: false,
+                                output: "chatroom_search_messages_url is not configured".to_string(),
+                                error: Some("missing_search_messages_url".to_string()),
+                            };
+                            return Ok(json!({ "action": "continue", "payload": res }).to_string());
+                        }
+                        let body_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+                        let result = match post_json_via_wasi_http(
+                            &search_url,
+                            &cfg.agent_token,
+                            &body_bytes,
+                        ) {
+                            Ok((status, resp_body)) if (200..300).contains(&status) => ToolResult {
+                                success: true,
+                                output: resp_body,
+                                error: None,
+                            },
+                            Ok((status, resp_body)) => ToolResult {
+                                success: false,
+                                output: format!(
+                                    "Search messages failed (HTTP {status}): {resp_body}"
+                                ),
+                                error: Some(format!("HTTP {status}: {resp_body}")),
+                            },
+                            Err(err) => ToolResult {
+                                success: false,
+                                output: format!("Failed to reach chatroom server: {err}"),
+                                error: Some(err),
+                            },
+                        };
+                        Ok(json!({ "action": "continue", "payload": result }).to_string())
+                    }
+                    "chatroom_get_context" => {
+                        let mut payload = if call.arguments.is_object() {
+                            call.arguments
+                        } else {
+                            json!({})
+                        };
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.insert("agent_id".to_string(), json!(cfg.agent_id));
+                        }
+                        let ctx_url = cfg.resolve_room_context_url();
+                        if ctx_url.is_empty() {
+                            let res = ToolResult {
+                                success: false,
+                                output: "chatroom_room_context_url is not configured".to_string(),
+                                error: Some("missing_room_context_url".to_string()),
+                            };
+                            return Ok(json!({ "action": "continue", "payload": res }).to_string());
+                        }
+                        let body_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+                        let result = match post_json_via_wasi_http(
+                            &ctx_url,
+                            &cfg.agent_token,
+                            &body_bytes,
+                        ) {
+                            Ok((status, resp_body)) if (200..300).contains(&status) => ToolResult {
+                                success: true,
+                                output: resp_body,
+                                error: None,
+                            },
+                            Ok((status, resp_body)) => ToolResult {
+                                success: false,
+                                output: format!(
+                                    "Get context failed (HTTP {status}): {resp_body}"
                                 ),
                                 error: Some(format!("HTTP {status}: {resp_body}")),
                             },

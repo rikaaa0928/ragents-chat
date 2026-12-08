@@ -91,16 +91,19 @@ impl ChatPrincipal {
         if self.is_admin {
             return true;
         }
-        let pinned_agent = agents.iter().find_map(|a| match &a.scheduling {
-            ragents_protocol::SchedulingMode::Pinned {
-                node_id,
-                workspace_path,
-            } => Some((
-                node_id.as_str(),
-                workspace_path.to_str().unwrap_or_default(),
-            )),
-            _ => None,
-        });
+        let pinned_agent = agents
+            .iter()
+            .filter(|a| a.active_room_id.as_deref() == Some(&room.room_id))
+            .find_map(|a| match &a.scheduling {
+                ragents_protocol::SchedulingMode::Pinned {
+                    node_id,
+                    workspace_path,
+                } => Some((
+                    node_id.as_str(),
+                    workspace_path.to_str().unwrap_or_default(),
+                )),
+                _ => None,
+            });
         let eff_node = room
             .node_id
             .as_deref()
@@ -110,6 +113,15 @@ impl ChatPrincipal {
             .as_deref()
             .or_else(|| pinned_agent.map(|(_, w)| w));
         self.can_access_workspace(eff_node, eff_ws)
+    }
+
+    pub fn can_access_agent(&self, joined_rooms: &[Room]) -> bool {
+        if self.is_admin {
+            return true;
+        }
+        joined_rooms
+            .iter()
+            .all(|r| self.can_access_workspace(r.node_id.as_deref(), r.workspace_path.as_deref()))
     }
 
     pub fn can_approve_decision(&self, decision: &str) -> bool {

@@ -3,6 +3,7 @@ use crate::types::*;
 use chrono::{DateTime, Utc};
 use ragents_protocol::*;
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
@@ -20,6 +21,96 @@ pub enum ChatStoreError {
     Conflict(String),
     #[error("invalid input: {0}")]
     InvalidInput(String),
+}
+
+pub fn permission_key_for_room(room: &Room) -> (String, String) {
+    match (&room.node_id, &room.workspace_path) {
+        (Some(nid), Some(ws)) if !nid.trim().is_empty() && !ws.trim().is_empty() => (
+            nid.trim().to_string(),
+            normalize_and_resolve_workspace_path(Path::new(ws.trim()))
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        _ => ("__floating__".to_string(), room.room_id.clone()),
+    }
+}
+
+pub fn validate_standard_agent_name(raw: &str) -> Result<String, ChatStoreError> {
+    let clean: String = raw
+        .trim()
+        .trim_start_matches('@')
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let lower = clean.to_ascii_lowercase();
+    if clean.is_empty() || lower == "manager" || lower.ends_with("-manager") {
+        return Err(ChatStoreError::InvalidInput(format!(
+            "Agent 名称 '{raw}' 无效或为保留名（不允许使用 'Manager' 或以 '-Manager' 结尾）"
+        )));
+    }
+    Ok(clean)
+}
+
+pub fn sanitize_room_name_for_manager(room_name: &str) -> String {
+    let mut out = String::new();
+    let mut prev_underscore = false;
+    for ch in room_name.trim().trim_start_matches('@').chars() {
+        let disallowed = ch.is_whitespace()
+            || matches!(
+                ch,
+                ',' | '，' | ':' | '：' | ';' | '；' | '(' | ')' | '（' | '）' | '@' | '/' | '\\'
+            );
+        if disallowed {
+            if !prev_underscore && !out.is_empty() {
+                out.push('_');
+                prev_underscore = true;
+            }
+        } else {
+            out.push(ch);
+            prev_underscore = false;
+        }
+    }
+    let trimmed = out.trim_matches('_').to_string();
+    if trimmed.is_empty() {
+        "Room".to_string()
+    } else {
+        trimmed
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RemovedFromRoomResult {
+    pub removed_agent: RoomAgent,
+    pub remaining_memberships: usize,
+    pub deleted_agent: bool,
+    pub cleaned_permission_key: Option<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeletedRoomResult {
+    pub manager_agent: Option<RoomAgent>,
+    pub affected_agents: Vec<RemovedFromRoomResult>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RoomSearchResult {
+    pub total: usize,
+    pub page: u32,
+    pub page_size: u32,
+    pub has_more: bool,
+    pub results: Vec<RoomMessage>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RoomContextSliceResult {
+    pub room_id: String,
+    pub room_name: String,
+    pub room_last_seq: u64,
+    pub messages: Vec<RoomMessage>,
+    pub returned_first_seq: Option<u64>,
+    pub returned_last_seq: Option<u64>,
+    pub has_earlier: bool,
+    pub has_later: bool,
 }
 
 const ROOM_SELECT_COLS: &str =
@@ -100,20 +191,23 @@ impl ChatroomStore {
              PRAGMA busy_timeout = 5000;
 
              CREATE TABLE IF NOT EXISTS manager_settings (
-                 id                        INTEGER PRIMARY KEY CHECK (id = 1),
-                 manager_model             TEXT NOT NULL,
-                 manager_system_prompt     TEXT NOT NULL,
-                 default_node_id           TEXT,
-                 default_workspace_root    TEXT,
-                 default_agent_model       TEXT NOT NULL,
-                 default_reasoning_effort  TEXT,
-                 default_reasoning_summary TEXT,
-                 default_web_search        INTEGER NOT NULL DEFAULT 0,
-                 default_prompt_hint       INTEGER NOT NULL DEFAULT 0,
-                 default_extensions_json   TEXT NOT NULL,
-                 idle_peek_debounce_ms     INTEGER NOT NULL DEFAULT 800,
-                 max_agent_relay_depth     INTEGER NOT NULL DEFAULT 0,
-                 updated_at                TEXT NOT NULL
+                 id                              INTEGER PRIMARY KEY CHECK (id = 1),
+                 manager_model                   TEXT NOT NULL,
+                 manager_system_prompt           TEXT NOT NULL,
+                 default_node_id                 TEXT,
+                 default_workspace_root          TEXT,
+                 default_agent_model             TEXT NOT NULL,
+                 default_reasoning_effort        TEXT,
+                 default_reasoning_summary       TEXT,
+                 default_web_search              INTEGER NOT NULL DEFAULT 0,
+                 default_prompt_hint             INTEGER NOT NULL DEFAULT 0,
+                 default_extensions_json         TEXT NOT NULL,
+                 idle_peek_debounce_ms           INTEGER NOT NULL DEFAULT 800,
+                 max_agent_relay_depth           INTEGER NOT NULL DEFAULT 0,
+                 default_agent_room_lock_secs    INTEGER NOT NULL DEFAULT 3600,
+                 default_agent_join_context_limit INTEGER NOT NULL DEFAULT 10,
+                 default_room_page_size          INTEGER NOT NULL DEFAULT 50,
+                 updated_at                      TEXT NOT NULL
              );
 
              CREATE TABLE IF NOT EXISTS rooms (
@@ -139,10 +233,15 @@ impl ChatroomStore {
                  updated_at              TEXT NOT NULL
              );
 
-             CREATE TABLE IF NOT EXISTS room_agents (
+             CREATE TABLE IF NOT EXISTS agents (
                  agent_id                TEXT PRIMARY KEY,
-                 room_id                 TEXT NOT NULL REFERENCES rooms(room_id) ON DELETE CASCADE,
-                 name                    TEXT NOT NULL,
+                 agent_kind              TEXT NOT NULL DEFAULT 'standard',
+                 scope_room_id           TEXT REFERENCES rooms(room_id) ON DELETE CASCADE,
+                 active_room_id          TEXT REFERENCES rooms(room_id) ON DELETE SET NULL,
+                 room_lock_secs          INTEGER,
+                 room_locked_until       TEXT,
+                 pending_handoff_room_id TEXT,
+                 name                    TEXT NOT NULL UNIQUE COLLATE NOCASE,
                  role_title              TEXT NOT NULL,
                  avatar                  TEXT NOT NULL,
                  persona_prompt          TEXT NOT NULL,
@@ -155,16 +254,37 @@ impl ChatroomStore {
                  root_session_id         TEXT NOT NULL,
                  active_session_id       TEXT NOT NULL,
                  session_chain_json      TEXT NOT NULL,
-                 last_delivered_seq      INTEGER NOT NULL DEFAULT 0,
                  runtime_state           TEXT NOT NULL DEFAULT 'idle',
                  active_activation_id    TEXT,
                  agent_secret_token      TEXT NOT NULL,
                  created_by              TEXT NOT NULL,
-                 created_at              TEXT NOT NULL,
-                 UNIQUE (room_id, name)
+                 created_at              TEXT NOT NULL
              );
-             CREATE INDEX IF NOT EXISTS idx_room_agents_room ON room_agents(room_id);
-             CREATE INDEX IF NOT EXISTS idx_room_agents_active_session ON room_agents(active_session_id);
+             CREATE INDEX IF NOT EXISTS idx_agents_active_session ON agents(active_session_id);
+             CREATE INDEX IF NOT EXISTS idx_agents_active_room ON agents(active_room_id);
+             CREATE INDEX IF NOT EXISTS idx_agents_scope_room ON agents(scope_room_id);
+
+             CREATE TABLE IF NOT EXISTS room_memberships (
+                 room_id                TEXT NOT NULL REFERENCES rooms(room_id) ON DELETE CASCADE,
+                 agent_id               TEXT NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
+                 member_order           INTEGER NOT NULL DEFAULT 0,
+                 joined_at_seq          INTEGER NOT NULL DEFAULT 0,
+                 initial_context_limit  INTEGER NOT NULL DEFAULT 10,
+                 initial_context_synced INTEGER NOT NULL DEFAULT 0,
+                 last_delivered_seq     INTEGER NOT NULL DEFAULT 0,
+                 joined_at              TEXT NOT NULL,
+                 PRIMARY KEY (room_id, agent_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_room_memberships_agent ON room_memberships(agent_id);
+
+             CREATE TABLE IF NOT EXISTS agent_workspace_permissions (
+                 agent_id         TEXT NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
+                 node_id          TEXT NOT NULL,
+                 workspace_path   TEXT NOT NULL,
+                 permissions_json TEXT NOT NULL,
+                 updated_at       TEXT NOT NULL,
+                 PRIMARY KEY (agent_id, node_id, workspace_path)
+             );
 
              CREATE TABLE IF NOT EXISTS room_messages (
                  room_id                 TEXT NOT NULL REFERENCES rooms(room_id) ON DELETE CASCADE,
@@ -183,6 +303,7 @@ impl ChatroomStore {
                  created_at              TEXT NOT NULL,
                  PRIMARY KEY (room_id, msg_seq)
              );
+             CREATE INDEX IF NOT EXISTS idx_room_messages_room_time ON room_messages(room_id, created_at, msg_seq);
 
              CREATE TABLE IF NOT EXISTS chat_users_acl (
                  user_id                 TEXT PRIMARY KEY,
@@ -200,7 +321,7 @@ impl ChatroomStore {
              CREATE TABLE IF NOT EXISTS agent_schedules (
                  schedule_id             TEXT PRIMARY KEY,
                  room_id                 TEXT NOT NULL REFERENCES rooms(room_id) ON DELETE CASCADE,
-                 agent_id                TEXT NOT NULL REFERENCES room_agents(agent_id) ON DELETE CASCADE,
+                 agent_id                TEXT NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
                  title                   TEXT NOT NULL,
                  task_prompt             TEXT NOT NULL,
                  schedule_spec_json      TEXT NOT NULL,
@@ -219,10 +340,10 @@ impl ChatroomStore {
         )?;
 
         let default_mgr_prompt = "You are @Manager, the AI Chatroom Butler, Team Architect, and Room Information Authority. \
-You hold full visibility over the room's configuration, workspace/node bindings, shared room prompts, schedules, cluster nodes, available models, and every agent's complete profile:\n\
+You hold full visibility over the current room's configuration, workspace/node bindings, shared room prompts, schedules, cluster nodes, available models, and member profiles:\n\
 1. Call `chatroom_room_info` whenever you need the complete live room state, member details (models, roles, persona_prompts, states), cluster nodes, or available models—especially when a working agent asks you for room or teammate information.\n\
-2. When asked to recruit/add new specialist agents, call `chatroom_add_agent` for each required agent FIRST (designing a clear nickname, role_title, emoji avatar, detailed persona_prompt, and choosing an appropriate model from Available Models).\n\
-3. When asked to remove/dismiss existing agents, call `chatroom_remove_agent` FIRST.\n\
+2. When asked to recruit/add new specialist agents, call `chatroom_add_agent` for each required agent FIRST. Use the current room name + underscore `_` as a prefix for new agent names (e.g. `<RoomName>_Reviewer`, `<RoomName>_Coder`) to avoid global name collisions, and NEVER use 'Manager' or '-Manager'.\n\
+3. When asked to remove/dismiss existing agents from this room, call `chatroom_remove_agent` FIRST.\n\
 4. Keep `room_prompts[0]` (`chatroom_room_prompt(action='set_members')`) concise and accurate after team changes so working agents always see current member roles in their system prompt.\n\
 5. Finally, call `chatroom_speak` ONCE to answer room questions, announce changes, or hand off task coordination ONLY to the Room Lead Agent (do not wake up all newly recruited agents simultaneously).";
 
@@ -230,8 +351,9 @@ You hold full visibility over the room's configuration, workspace/node bindings,
         conn.execute(
             "INSERT OR IGNORE INTO manager_settings (
                 id, manager_model, manager_system_prompt, default_node_id, default_workspace_root,
-                default_agent_model, default_extensions_json, idle_peek_debounce_ms, max_agent_relay_depth, updated_at
-            ) VALUES (1, ?1, ?2, NULL, NULL, ?1, ?3, 800, 0, ?4)",
+                default_agent_model, default_extensions_json, idle_peek_debounce_ms, max_agent_relay_depth,
+                default_agent_room_lock_secs, default_agent_join_context_limit, default_room_page_size, updated_at
+            ) VALUES (1, ?1, ?2, NULL, NULL, ?1, ?3, 800, 0, 3600, 10, 50, ?4)",
             params![
                 default_model,
                 default_mgr_prompt,
@@ -258,7 +380,10 @@ You hold full visibility over the room's configuration, workspace/node bindings,
         let row = conn.query_row(
             "SELECT manager_model, manager_system_prompt, default_node_id, default_workspace_root,
                     default_agent_model, default_reasoning_effort, default_reasoning_summary,
-                    default_web_search, default_prompt_hint, default_extensions_json, idle_peek_debounce_ms, max_agent_relay_depth, updated_at
+                    default_web_search, default_prompt_hint, default_extensions_json,
+                    idle_peek_debounce_ms, max_agent_relay_depth,
+                    default_agent_room_lock_secs, default_agent_join_context_limit, default_room_page_size,
+                    updated_at
              FROM manager_settings WHERE id = 1",
             [],
             |r| {
@@ -275,7 +400,10 @@ You hold full visibility over the room's configuration, workspace/node bindings,
                     r.get::<_, String>(9)?,
                     r.get::<_, i64>(10)?,
                     r.get::<_, i64>(11)?,
-                    r.get::<_, String>(12)?,
+                    r.get::<_, i64>(12)?,
+                    r.get::<_, i64>(13)?,
+                    r.get::<_, i64>(14)?,
+                    r.get::<_, String>(15)?,
                 ))
             },
         )?;
@@ -293,7 +421,10 @@ You hold full visibility over the room's configuration, workspace/node bindings,
             default_extensions: serde_json::from_str(&row.9).unwrap_or_default(),
             idle_peek_debounce_ms: row.10 as u64,
             max_agent_relay_depth: row.11 as u32,
-            updated_at: parse_dt(&row.12),
+            default_agent_room_lock_secs: row.12.max(0) as u64,
+            default_agent_join_context_limit: row.13.clamp(0, 200) as u32,
+            default_room_page_size: row.14.clamp(10, 200) as u32,
+            updated_at: parse_dt(&row.15),
         })
     }
 
@@ -344,6 +475,15 @@ You hold full visibility over the room's configuration, workspace/node bindings,
         if let Some(depth) = patch.max_agent_relay_depth {
             current.max_agent_relay_depth = depth;
         }
+        if let Some(lock_secs) = patch.default_agent_room_lock_secs {
+            current.default_agent_room_lock_secs = lock_secs;
+        }
+        if let Some(ctx_limit) = patch.default_agent_join_context_limit {
+            current.default_agent_join_context_limit = ctx_limit.min(200);
+        }
+        if let Some(page_size) = patch.default_room_page_size {
+            current.default_room_page_size = page_size.clamp(10, 200);
+        }
         current.updated_at = Utc::now();
 
         let conn = self.conn.lock().expect("store mutex poisoned");
@@ -361,7 +501,10 @@ You hold full visibility over the room's configuration, workspace/node bindings,
                 default_extensions_json = ?10,
                 idle_peek_debounce_ms = ?11,
                 max_agent_relay_depth = ?12,
-                updated_at = ?13
+                default_agent_room_lock_secs = ?13,
+                default_agent_join_context_limit = ?14,
+                default_room_page_size = ?15,
+                updated_at = ?16
              WHERE id = 1",
             params![
                 &current.manager_model,
@@ -376,6 +519,9 @@ You hold full visibility over the room's configuration, workspace/node bindings,
                 serde_json::to_string(&current.default_extensions)?,
                 current.idle_peek_debounce_ms as i64,
                 current.max_agent_relay_depth as i64,
+                current.default_agent_room_lock_secs as i64,
+                current.default_agent_join_context_limit as i64,
+                current.default_room_page_size as i64,
                 current.updated_at.to_rfc3339(),
             ],
         )?;
@@ -415,6 +561,9 @@ You hold full visibility over the room's configuration, workspace/node bindings,
             default_workspace_root: None,
             idle_peek_debounce_ms: None,
             max_agent_relay_depth: None,
+            default_agent_room_lock_secs: None,
+            default_agent_join_context_limit: None,
+            default_room_page_size: None,
         })
     }
 
@@ -532,9 +681,11 @@ You hold full visibility over the room's configuration, workspace/node bindings,
         let sql = format!(
             "SELECT DISTINCT {ROOM_SELECT_COLS}
              FROM rooms r
-             LEFT JOIN room_agents a ON a.room_id = r.room_id
+             LEFT JOIN room_memberships m ON m.room_id = r.room_id
+             LEFT JOIN agents a ON a.agent_id = m.agent_id
              WHERE r.node_id = ?1
-                OR (json_extract(a.scheduling_json, '$.mode') = 'pinned'
+                OR (a.active_room_id = r.room_id
+                    AND json_extract(a.scheduling_json, '$.mode') = 'pinned'
                     AND json_extract(a.scheduling_json, '$.node_id') = ?1)
              ORDER BY r.updated_at DESC"
         );
@@ -674,13 +825,68 @@ You hold full visibility over the room's configuration, workspace/node bindings,
         Ok((room, true))
     }
 
-    pub fn patch_room(&self, room_id: &str, patch: PatchRoomRequest) -> Result<Room, ChatStoreError> {
+    pub fn make_unique_manager_name_conn(
+        conn: &Connection,
+        room_name: &str,
+        room_id: &str,
+        exclude_agent_id: Option<&str>,
+    ) -> Result<String, ChatStoreError> {
+        let base = sanitize_room_name_for_manager(room_name);
+        let primary = format!("{base}-Manager");
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM agents WHERE lower(name) = lower(?1) AND (?2 IS NULL OR agent_id != ?2) LIMIT 1",
+                params![&primary, exclude_agent_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Ok(primary);
+        }
+        let short_room = room_id.strip_prefix("room_").unwrap_or(room_id);
+        let short: String = short_room.chars().take(8).collect();
+        for suffix in 0usize.. {
+            let candidate = if suffix == 0 {
+                format!("{base}_{short}-Manager")
+            } else {
+                format!("{base}_{short}_{suffix}-Manager")
+            };
+            let clash: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM agents WHERE lower(name) = lower(?1) AND (?2 IS NULL OR agent_id != ?2) LIMIT 1",
+                    params![&candidate, exclude_agent_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if clash.is_none() {
+                return Ok(candidate);
+            }
+        }
+        unreachable!()
+    }
+
+    pub fn make_unique_manager_name(
+        &self,
+        room_name: &str,
+        room_id: &str,
+        exclude_agent_id: Option<&str>,
+    ) -> Result<String, ChatStoreError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut room = Self::load_room_from_conn(&conn, room_id)?
+        Self::make_unique_manager_name_conn(&conn, room_name, room_id, exclude_agent_id)
+    }
+
+    pub fn patch_room(&self, room_id: &str, patch: PatchRoomRequest) -> Result<Room, ChatStoreError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let mut room = Self::load_room_from_conn(&tx, room_id)?
             .ok_or_else(|| ChatStoreError::NotFound(format!("room {room_id}")))?;
+        let old_name = room.name.clone();
 
         if let Some(name) = patch.name {
-            room.name = name;
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                room.name = trimmed.to_string();
+            }
         }
         if let Some(desc) = patch.description {
             room.description = desc;
@@ -708,7 +914,7 @@ You hold full visibility over the room's configuration, workspace/node bindings,
         }
         room.updated_at = Utc::now();
 
-        conn.execute(
+        tx.execute(
             "UPDATE rooms SET
                 name = ?1,
                 description = ?2,
@@ -735,6 +941,26 @@ You hold full visibility over the room's configuration, workspace/node bindings,
                 room_id,
             ],
         )?;
+
+        if room.name != old_name {
+            if let Some(mgr_id) = tx
+                .query_row(
+                    "SELECT agent_id FROM agents WHERE agent_kind = 'room_manager' AND scope_room_id = ?1 LIMIT 1",
+                    params![room_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                let next_mgr_name =
+                    Self::make_unique_manager_name_conn(&tx, &room.name, room_id, Some(&mgr_id))?;
+                tx.execute(
+                    "UPDATE agents SET name = ?1 WHERE agent_id = ?2",
+                    params![next_mgr_name, mgr_id],
+                )?;
+            }
+        }
+
+        tx.commit()?;
         Ok(room)
     }
 
@@ -748,28 +974,126 @@ You hold full visibility over the room's configuration, workspace/node bindings,
             .ok_or_else(|| ChatStoreError::NotFound(format!("room {room_id}")))
     }
 
-    pub fn delete_room(&self, room_id: &str) -> Result<Vec<RoomAgent>, ChatStoreError> {
-        let mut agents = self.list_room_agents(room_id)?;
-        if let Ok(Some(mgr)) = self.get_room_manager_agent(room_id) {
-            agents.push(mgr);
+    pub fn delete_room(&self, room_id: &str) -> Result<DeletedRoomResult, ChatStoreError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let room = Self::load_room_from_conn(&tx, room_id)?
+            .ok_or_else(|| ChatStoreError::NotFound(format!("room {room_id}")))?;
+        let deleted_perm_key = permission_key_for_room(&room);
+
+        let manager_agent = Self::get_room_manager_agent_conn(&tx, room_id)?;
+        let member_agents = Self::list_room_agents_conn(&tx, room_id)?;
+
+        // Deleting the room cascades room_memberships, room_messages, agent_schedules,
+        // and the scoped room_manager agent, while setting active_room_id = NULL on agents
+        // whose active room was this room.
+        tx.execute("DELETE FROM rooms WHERE room_id = ?1", params![room_id])?;
+
+        let mut affected_agents = Vec::with_capacity(member_agents.len());
+        for mut agent in member_agents {
+            let remaining_rooms = Self::list_agent_joined_rooms_conn(&tx, &agent.agent_id)?;
+            let remaining_memberships = remaining_rooms.len();
+            let mut deleted_agent = false;
+            let mut cleaned_permission_key = None;
+
+            if remaining_memberships == 0 {
+                tx.execute(
+                    "DELETE FROM agents WHERE agent_id = ?1",
+                    params![&agent.agent_id],
+                )?;
+                deleted_agent = true;
+            } else {
+                if agent.active_room_id.as_deref() == Some(room_id) {
+                    tx.execute(
+                        "UPDATE agents SET active_room_id = NULL, room_locked_until = NULL, pending_handoff_room_id = NULL WHERE agent_id = ?1",
+                        params![&agent.agent_id],
+                    )?;
+                    agent.active_room_id = None;
+                    agent.room_locked_until = None;
+                    agent.pending_handoff_room_id = None;
+                }
+                let still_uses_perm_key = remaining_rooms
+                    .iter()
+                    .any(|r| permission_key_for_room(r) == deleted_perm_key);
+                if !still_uses_perm_key {
+                    let removed = tx.execute(
+                        "DELETE FROM agent_workspace_permissions WHERE agent_id = ?1 AND node_id = ?2 AND workspace_path = ?3",
+                        params![&agent.agent_id, &deleted_perm_key.0, &deleted_perm_key.1],
+                    )?;
+                    if removed > 0 {
+                        cleaned_permission_key = Some(deleted_perm_key.clone());
+                    }
+                }
+            }
+
+            affected_agents.push(RemovedFromRoomResult {
+                removed_agent: agent,
+                remaining_memberships,
+                deleted_agent,
+                cleaned_permission_key,
+            });
         }
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let affected = conn.execute("DELETE FROM rooms WHERE room_id = ?1", params![room_id])?;
-        if affected == 0 {
-            return Err(ChatStoreError::NotFound(format!("room {room_id}")));
-        }
-        Ok(agents)
+
+        tx.commit()?;
+        Ok(DeletedRoomResult {
+            manager_agent,
+            affected_agents,
+        })
     }
 
-    pub fn insert_agent(&self, mut agent: RoomAgent) -> Result<(RoomAgent, Room), ChatStoreError> {
+    pub fn insert_agent_in_room(
+        &self,
+        mut agent: RoomAgent,
+        room_id: &str,
+        initial_context_limit: u32,
+        lock_secs: Option<u64>,
+        initial_context_synced: bool,
+    ) -> Result<(RoomAgent, Room), ChatStoreError> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
 
-        let mut room = Self::load_room_from_conn(&tx, &agent.room_id)?
-            .ok_or_else(|| ChatStoreError::NotFound(format!("room {}", agent.room_id)))?;
+        let mut room = Self::load_room_from_conn(&tx, room_id)?
+            .ok_or_else(|| ChatStoreError::NotFound(format!("room {room_id}")))?;
 
-        room.updated_at = Utc::now();
+        match agent.agent_kind {
+            AgentKind::Standard => {
+                agent.name = validate_standard_agent_name(&agent.name)?;
+                agent.scope_room_id = None;
+            }
+            AgentKind::RoomManager => {
+                agent.scope_room_id = Some(room_id.to_string());
+                agent.name = Self::make_unique_manager_name_conn(
+                    &tx,
+                    &room.name,
+                    room_id,
+                    Some(&agent.agent_id),
+                )?;
+            }
+        }
+
+        let dup_exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM agents WHERE lower(name) = lower(?1) LIMIT 1",
+                params![&agent.name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if dup_exists.is_some() {
+            return Err(ChatStoreError::Conflict(format!(
+                "Agent 名称 '{}' 已存在（全局唯一）",
+                agent.name
+            )));
+        }
+
+        let now = Utc::now();
+        room.updated_at = now;
+        agent.active_room_id = Some(room_id.to_string());
         agent.last_delivered_seq = room.last_msg_seq;
+        if let Some(secs) = lock_secs {
+            if secs > 0 {
+                agent.room_locked_until = Some(now + chrono::Duration::seconds(secs as i64));
+            }
+        }
 
         tx.execute(
             "UPDATE rooms SET updated_at = ?1 WHERE room_id = ?2",
@@ -777,17 +1101,23 @@ You hold full visibility over the room's configuration, workspace/node bindings,
         )?;
 
         tx.execute(
-            "INSERT INTO room_agents (
-                agent_id, room_id, name, role_title, avatar, persona_prompt,
+            "INSERT INTO agents (
+                agent_id, agent_kind, scope_room_id, active_room_id,
+                room_lock_secs, room_locked_until, pending_handoff_room_id,
+                name, role_title, avatar, persona_prompt,
                 model, reasoning_effort, reasoning_summary, web_search, prompt_hint, scheduling_json,
                 root_session_id, active_session_id,
-                session_chain_json, last_delivered_seq,
-                runtime_state, active_activation_id,
+                session_chain_json, runtime_state, active_activation_id,
                 agent_secret_token, created_by, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
             params![
                 &agent.agent_id,
-                &agent.room_id,
+                agent.agent_kind.as_str(),
+                &agent.scope_room_id,
+                &agent.active_room_id,
+                agent.room_lock_secs.map(|s| s as i64),
+                agent.room_locked_until.map(|dt| dt.to_rfc3339()),
+                &agent.pending_handoff_room_id,
                 &agent.name,
                 &agent.role_title,
                 &agent.avatar,
@@ -801,7 +1131,6 @@ You hold full visibility over the room's configuration, workspace/node bindings,
                 agent.root_session_id.as_str(),
                 agent.active_session_id.as_str(),
                 serde_json::to_string(&agent.session_chain)?,
-                agent.last_delivered_seq as i64,
                 agent.runtime_state.as_str(),
                 agent.active_activation_id.as_ref().map(|a| a.as_str()),
                 &agent.agent_secret_token,
@@ -810,54 +1139,193 @@ You hold full visibility over the room's configuration, workspace/node bindings,
             ],
         )?;
 
+        let next_order: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(member_order), 0) + 1 FROM room_memberships WHERE room_id = ?1",
+            params![room_id],
+            |r| r.get(0),
+        )?;
+        let synced_flag = if initial_context_synced || agent.agent_kind == AgentKind::RoomManager {
+            1i64
+        } else {
+            0i64
+        };
+        tx.execute(
+            "INSERT INTO room_memberships (
+                room_id, agent_id, member_order, joined_at_seq,
+                initial_context_limit, initial_context_synced, last_delivered_seq, joined_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                room_id,
+                &agent.agent_id,
+                next_order,
+                room.last_msg_seq as i64,
+                initial_context_limit.min(200) as i64,
+                synced_flag,
+                room.last_msg_seq as i64,
+                now.to_rfc3339(),
+            ],
+        )?;
+
         tx.commit()?;
         Ok((agent, room))
     }
 
+    pub fn attach_existing_agent_to_room(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+        initial_context_limit: u32,
+    ) -> Result<(RoomAgent, Room, RoomMembership), ChatStoreError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+
+        let mut room = Self::load_room_from_conn(&tx, room_id)?
+            .ok_or_else(|| ChatStoreError::NotFound(format!("room {room_id}")))?;
+        let agent = Self::get_agent_conn(&tx, agent_id, Some(room_id))?
+            .ok_or_else(|| ChatStoreError::NotFound(format!("agent {agent_id}")))?;
+        if agent.agent_kind != AgentKind::Standard {
+            return Err(ChatStoreError::InvalidInput(
+                "Room Manager 不可跨房间加入其他房间".to_string(),
+            ));
+        }
+
+        let already_member: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM room_memberships WHERE room_id = ?1 AND agent_id = ?2 LIMIT 1",
+                params![room_id, agent_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if already_member.is_some() {
+            return Err(ChatStoreError::Conflict(format!(
+                "Agent '{}' 已经在该房间中",
+                agent.name
+            )));
+        }
+
+        let now = Utc::now();
+        room.updated_at = now;
+        tx.execute(
+            "UPDATE rooms SET updated_at = ?1 WHERE room_id = ?2",
+            params![now.to_rfc3339(), room_id],
+        )?;
+
+        let next_order: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(member_order), 0) + 1 FROM room_memberships WHERE room_id = ?1",
+            params![room_id],
+            |r| r.get(0),
+        )?;
+        let limit = initial_context_limit.min(200);
+        tx.execute(
+            "INSERT INTO room_memberships (
+                room_id, agent_id, member_order, joined_at_seq,
+                initial_context_limit, initial_context_synced, last_delivered_seq, joined_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7)",
+            params![
+                room_id,
+                agent_id,
+                next_order,
+                room.last_msg_seq as i64,
+                limit as i64,
+                room.last_msg_seq as i64,
+                now.to_rfc3339(),
+            ],
+        )?;
+
+        let membership = Self::get_membership_conn(&tx, room_id, agent_id)?
+            .ok_or_else(|| ChatStoreError::NotFound(format!("membership {room_id}/{agent_id}")))?;
+        let refreshed_agent = Self::get_agent_conn(&tx, agent_id, Some(room_id))?
+            .ok_or_else(|| ChatStoreError::NotFound(format!("agent {agent_id}")))?;
+        tx.commit()?;
+        Ok((refreshed_agent, room, membership))
+    }
+
+    const AGENT_SELECT_COLS: &str =
+        "a.agent_id, a.agent_kind, a.scope_room_id, a.active_room_id,
+         a.room_lock_secs, a.room_locked_until, a.pending_handoff_room_id,
+         a.name, a.role_title, a.avatar, a.persona_prompt,
+         a.model, a.reasoning_effort, a.reasoning_summary, a.web_search, a.prompt_hint, a.scheduling_json,
+         a.root_session_id, a.active_session_id,
+         a.session_chain_json,
+         COALESCE(m.last_delivered_seq, 0),
+         a.runtime_state, a.active_activation_id,
+         a.agent_secret_token, a.created_by, a.created_at,
+         COALESCE(m.room_id, a.active_room_id, a.scope_room_id, '')";
+
     fn row_to_agent(r: &rusqlite::Row<'_>) -> rusqlite::Result<RoomAgent> {
-        let scheduling_str: String = r.get(11)?;
-        let chain_str: String = r.get(14)?;
-        let state_str: String = r.get(16)?;
-        let act_opt: Option<String> = r.get(17)?;
-        let created_str: String = r.get(20)?;
+        let kind_str: String = r.get(1)?;
+        let lock_secs: Option<i64> = r.get(4)?;
+        let locked_until_str: Option<String> = r.get(5)?;
+        let scheduling_str: String = r.get(16)?;
+        let chain_str: String = r.get(19)?;
+        let state_str: String = r.get(21)?;
+        let act_opt: Option<String> = r.get(22)?;
+        let created_str: String = r.get(25)?;
         Ok(RoomAgent {
             agent_id: r.get(0)?,
-            room_id: r.get(1)?,
-            name: r.get(2)?,
-            role_title: r.get(3)?,
-            avatar: r.get(4)?,
-            persona_prompt: r.get(5)?,
-            model: r.get(6)?,
-            reasoning_effort: r.get(7)?,
-            reasoning_summary: r.get(8)?,
-            web_search: r.get::<_, i64>(9)? != 0,
-            prompt_hint: r.get::<_, i64>(10)? != 0,
+            room_id: r.get(26)?,
+            agent_kind: AgentKind::from_str(&kind_str),
+            scope_room_id: r.get(2)?,
+            active_room_id: r.get(3)?,
+            room_lock_secs: lock_secs.map(|v| v.max(0) as u64),
+            room_locked_until: locked_until_str.as_deref().map(parse_dt),
+            pending_handoff_room_id: r.get(6)?,
+            name: r.get(7)?,
+            role_title: r.get(8)?,
+            avatar: r.get(9)?,
+            persona_prompt: r.get(10)?,
+            model: r.get(11)?,
+            reasoning_effort: r.get(12)?,
+            reasoning_summary: r.get(13)?,
+            web_search: r.get::<_, i64>(14)? != 0,
+            prompt_hint: r.get::<_, i64>(15)? != 0,
             scheduling: serde_json::from_str(&scheduling_str).unwrap_or(SchedulingMode::Floating {
                 node_selector: Default::default(),
             }),
-            root_session_id: SessionId::new(r.get::<_, String>(12)?),
-            active_session_id: SessionId::new(r.get::<_, String>(13)?),
+            root_session_id: SessionId::new(r.get::<_, String>(17)?),
+            active_session_id: SessionId::new(r.get::<_, String>(18)?),
             session_chain: serde_json::from_str(&chain_str).unwrap_or_default(),
-            last_delivered_seq: r.get::<_, i64>(15)? as u64,
+            last_delivered_seq: r.get::<_, i64>(20)?.max(0) as u64,
             runtime_state: AgentRuntimeState::from_str(&state_str),
             active_activation_id: act_opt.map(ActivationId::new),
-            agent_secret_token: r.get(18)?,
-            created_by: r.get(19)?,
+            agent_secret_token: r.get(23)?,
+            created_by: r.get(24)?,
             created_at: parse_dt(&created_str),
         })
     }
 
-    pub fn list_room_agents(&self, room_id: &str) -> Result<Vec<RoomAgent>, ChatStoreError> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT agent_id, room_id, name, role_title, avatar, persona_prompt,
-                    model, reasoning_effort, reasoning_summary, web_search, prompt_hint, scheduling_json,
-                    root_session_id, active_session_id,
-                    session_chain_json, last_delivered_seq,
-                    runtime_state, active_activation_id,
-                    agent_secret_token, created_by, created_at
-             FROM room_agents WHERE room_id = ?1 AND lower(name) != 'manager' ORDER BY created_at ASC",
-        )?;
+    fn get_agent_conn(
+        conn: &Connection,
+        agent_id: &str,
+        context_room_id: Option<&str>,
+    ) -> Result<Option<RoomAgent>, ChatStoreError> {
+        let sql = format!(
+            "SELECT {}
+             FROM agents a
+             LEFT JOIN room_memberships m
+               ON m.agent_id = a.agent_id
+              AND m.room_id = COALESCE(?2, a.active_room_id)
+             WHERE a.agent_id = ?1",
+            Self::AGENT_SELECT_COLS
+        );
+        conn.query_row(&sql, params![agent_id, context_room_id], Self::row_to_agent)
+            .optional()
+            .map_err(Into::into)
+    }
+
+    fn list_room_agents_conn(
+        conn: &Connection,
+        room_id: &str,
+    ) -> Result<Vec<RoomAgent>, ChatStoreError> {
+        let sql = format!(
+            "SELECT {}
+             FROM room_memberships m
+             JOIN agents a ON a.agent_id = m.agent_id
+             WHERE m.room_id = ?1 AND a.agent_kind = 'standard'
+             ORDER BY m.member_order ASC, m.joined_at ASC",
+            Self::AGENT_SELECT_COLS
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![room_id], Self::row_to_agent)?;
         let mut out = Vec::new();
         for r in rows {
@@ -866,41 +1334,153 @@ You hold full visibility over the room's configuration, workspace/node bindings,
         Ok(out)
     }
 
-    pub fn get_room_manager_agent(
-        &self,
+    fn get_room_manager_agent_conn(
+        conn: &Connection,
         room_id: &str,
     ) -> Result<Option<RoomAgent>, ChatStoreError> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let sql = format!(
+            "SELECT {}
+             FROM agents a
+             LEFT JOIN room_memberships m
+               ON m.agent_id = a.agent_id AND m.room_id = ?1
+             WHERE a.agent_kind = 'room_manager' AND a.scope_room_id = ?1
+             LIMIT 1",
+            Self::AGENT_SELECT_COLS
+        );
+        conn.query_row(&sql, params![room_id], Self::row_to_agent)
+            .optional()
+            .map_err(Into::into)
+    }
+
+    fn list_agent_joined_rooms_conn(
+        conn: &Connection,
+        agent_id: &str,
+    ) -> Result<Vec<Room>, ChatStoreError> {
+        let sql = format!(
+            "SELECT {ROOM_SELECT_COLS}
+             FROM room_memberships m
+             JOIN rooms r ON r.room_id = m.room_id
+             WHERE m.agent_id = ?1
+             ORDER BY m.joined_at ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![agent_id], parse_room_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    fn get_membership_conn(
+        conn: &Connection,
+        room_id: &str,
+        agent_id: &str,
+    ) -> Result<Option<RoomMembership>, ChatStoreError> {
         conn.query_row(
-            "SELECT agent_id, room_id, name, role_title, avatar, persona_prompt,
-                    model, reasoning_effort, reasoning_summary, web_search, prompt_hint, scheduling_json,
-                    root_session_id, active_session_id,
-                    session_chain_json, last_delivered_seq,
-                    runtime_state, active_activation_id,
-                    agent_secret_token, created_by, created_at
-             FROM room_agents WHERE room_id = ?1 AND lower(name) = 'manager' LIMIT 1",
-            params![room_id],
-            Self::row_to_agent,
+            "SELECT room_id, agent_id, member_order, joined_at_seq,
+                    initial_context_limit, initial_context_synced, last_delivered_seq, joined_at
+             FROM room_memberships WHERE room_id = ?1 AND agent_id = ?2",
+            params![room_id, agent_id],
+            |r| {
+                Ok(RoomMembership {
+                    room_id: r.get(0)?,
+                    agent_id: r.get(1)?,
+                    member_order: r.get(2)?,
+                    joined_at_seq: r.get::<_, i64>(3)?.max(0) as u64,
+                    initial_context_limit: r.get::<_, i64>(4)?.clamp(0, 200) as u32,
+                    initial_context_synced: r.get::<_, i64>(5)? != 0,
+                    last_delivered_seq: r.get::<_, i64>(6)?.max(0) as u64,
+                    joined_at: parse_dt(&r.get::<_, String>(7)?),
+                })
+            },
         )
         .optional()
         .map_err(Into::into)
     }
 
+    pub fn list_room_agents(&self, room_id: &str) -> Result<Vec<RoomAgent>, ChatStoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Self::list_room_agents_conn(&conn, room_id)
+    }
+
+    pub fn get_room_manager_agent(
+        &self,
+        room_id: &str,
+    ) -> Result<Option<RoomAgent>, ChatStoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Self::get_room_manager_agent_conn(&conn, room_id)
+    }
+
+    pub fn list_all_standard_agents(&self) -> Result<Vec<RoomAgent>, ChatStoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let sql = format!(
+            "SELECT {}
+             FROM agents a
+             LEFT JOIN room_memberships m
+               ON m.agent_id = a.agent_id AND m.room_id = a.active_room_id
+             WHERE a.agent_kind = 'standard'
+             ORDER BY a.created_at ASC",
+            Self::AGENT_SELECT_COLS
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], Self::row_to_agent)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     pub fn get_agent(&self, agent_id: &str) -> Result<Option<RoomAgent>, ChatStoreError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        conn.query_row(
-            "SELECT agent_id, room_id, name, role_title, avatar, persona_prompt,
-                    model, reasoning_effort, reasoning_summary, web_search, prompt_hint, scheduling_json,
-                    root_session_id, active_session_id,
-                    session_chain_json, last_delivered_seq,
-                    runtime_state, active_activation_id,
-                    agent_secret_token, created_by, created_at
-             FROM room_agents WHERE agent_id = ?1",
-            params![agent_id],
-            Self::row_to_agent,
-        )
-        .optional()
-        .map_err(Into::into)
+        Self::get_agent_conn(&conn, agent_id, None)
+    }
+
+    pub fn get_agent_by_name_any_room(
+        &self,
+        name: &str,
+    ) -> Result<Option<RoomAgent>, ChatStoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let sql = format!(
+            "SELECT {}
+             FROM agents a
+             LEFT JOIN room_memberships m
+               ON m.agent_id = a.agent_id AND m.room_id = a.active_room_id
+             WHERE lower(a.name) = lower(?1)
+             LIMIT 1",
+            Self::AGENT_SELECT_COLS
+        );
+        conn.query_row(&sql, params![name.trim().trim_start_matches('@')], Self::row_to_agent)
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn get_membership(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+    ) -> Result<Option<RoomMembership>, ChatStoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Self::get_membership_conn(&conn, room_id, agent_id)
+    }
+
+    pub fn get_agent_in_room(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+    ) -> Result<Option<RoomAgent>, ChatStoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let sql = format!(
+            "SELECT {}
+             FROM room_memberships m
+             JOIN agents a ON a.agent_id = m.agent_id
+             WHERE m.room_id = ?1 AND m.agent_id = ?2",
+            Self::AGENT_SELECT_COLS
+        );
+        conn.query_row(&sql, params![room_id, agent_id], Self::row_to_agent)
+            .optional()
+            .map_err(Into::into)
     }
 
     pub fn get_agent_by_session(
@@ -908,19 +1488,97 @@ You hold full visibility over the room's configuration, workspace/node bindings,
         session_id: &SessionId,
     ) -> Result<Option<RoomAgent>, ChatStoreError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        conn.query_row(
-            "SELECT agent_id, room_id, name, role_title, avatar, persona_prompt,
-                    model, reasoning_effort, reasoning_summary, web_search, prompt_hint, scheduling_json,
-                    root_session_id, active_session_id,
-                    session_chain_json, last_delivered_seq,
-                    runtime_state, active_activation_id,
-                    agent_secret_token, created_by, created_at
-             FROM room_agents WHERE active_session_id = ?1",
-            params![session_id.as_str()],
-            Self::row_to_agent,
-        )
-        .optional()
-        .map_err(Into::into)
+        let sql = format!(
+            "SELECT {}
+             FROM agents a
+             LEFT JOIN room_memberships m
+               ON m.agent_id = a.agent_id AND m.room_id = a.active_room_id
+             WHERE a.active_session_id = ?1",
+            Self::AGENT_SELECT_COLS
+        );
+        conn.query_row(&sql, params![session_id.as_str()], Self::row_to_agent)
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_agent_memberships(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<(RoomMembership, Room)>, ChatStoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let sql = format!(
+            "SELECT m.room_id, m.agent_id, m.member_order, m.joined_at_seq,
+                    m.initial_context_limit, m.initial_context_synced, m.last_delivered_seq, m.joined_at,
+                    {ROOM_SELECT_COLS}
+             FROM room_memberships m
+             JOIN rooms r ON r.room_id = m.room_id
+             WHERE m.agent_id = ?1
+             ORDER BY m.joined_at ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![agent_id], |r| {
+            let membership = RoomMembership {
+                room_id: r.get(0)?,
+                agent_id: r.get(1)?,
+                member_order: r.get(2)?,
+                joined_at_seq: r.get::<_, i64>(3)?.max(0) as u64,
+                initial_context_limit: r.get::<_, i64>(4)?.clamp(0, 200) as u32,
+                initial_context_synced: r.get::<_, i64>(5)? != 0,
+                last_delivered_seq: r.get::<_, i64>(6)?.max(0) as u64,
+                joined_at: parse_dt(&r.get::<_, String>(7)?),
+            };
+            let mode_str: String = r.get(23)?;
+            let prompts_raw: String = r.get(24)?;
+            let prompts = normalize_room_prompts(
+                serde_json::from_str::<Vec<String>>(&prompts_raw)
+                    .unwrap_or_else(|_| vec![String::new()]),
+            );
+            let updated_at_opt: Option<String> = r.get(26)?;
+            let room = Room {
+                room_id: r.get(8)?,
+                name: r.get(9)?,
+                description: r.get(10)?,
+                node_id: r.get(21)?,
+                workspace_path: r.get(22)?,
+                room_prompts: prompts,
+                room_prompts_version: r.get::<_, i64>(25)? as u64,
+                room_prompts_updated_at: updated_at_opt.as_deref().map(parse_dt),
+                room_prompts_updated_by: r.get(27)?,
+                last_msg_seq: r.get::<_, i64>(11)? as u64,
+                peek_enabled: r.get::<_, i64>(12)? != 0,
+                peek_idle_mode: PeekIdleMode::from_str(&mode_str),
+                peek_idle_secs: r.get::<_, i64>(13)? as u64,
+                peek_msg_interval: r.get::<_, i64>(14)? as u32,
+                interject_enabled: r.get::<_, i64>(15)? != 0,
+                mute_probability: (r.get::<_, i64>(16)?.clamp(0, 100)) as u8,
+                max_agent_relay_depth: r.get::<_, i64>(17)? as u32,
+                consecutive_agent_msgs: r.get::<_, i64>(18)? as u32,
+                created_at: parse_dt(&r.get::<_, String>(19)?),
+                updated_at: parse_dt(&r.get::<_, String>(20)?),
+            };
+            Ok((membership, room))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn is_agent_member_of_room(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+    ) -> Result<bool, ChatStoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM room_memberships WHERE room_id = ?1 AND agent_id = ?2 LIMIT 1",
+                params![room_id, agent_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
     }
 
     pub fn update_agent_model_and_reasoning(
@@ -956,9 +1614,12 @@ You hold full visibility over the room's configuration, workspace/node bindings,
         if let Some(ph) = patch.prompt_hint {
             agent.prompt_hint = ph;
         }
+        if let Some(lock_opt) = patch.room_lock_secs {
+            agent.room_lock_secs = lock_opt;
+        }
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute(
-            "UPDATE room_agents SET role_title = ?1, persona_prompt = ?2, model = ?3, reasoning_effort = ?4, reasoning_summary = ?5, web_search = ?6, prompt_hint = ?7 WHERE agent_id = ?8",
+            "UPDATE agents SET role_title = ?1, persona_prompt = ?2, model = ?3, reasoning_effort = ?4, reasoning_summary = ?5, web_search = ?6, prompt_hint = ?7, room_lock_secs = ?8 WHERE agent_id = ?9",
             params![
                 &agent.role_title,
                 &agent.persona_prompt,
@@ -967,33 +1628,91 @@ You hold full visibility over the room's configuration, workspace/node bindings,
                 &agent.reasoning_summary,
                 i64::from(agent.web_search),
                 i64::from(agent.prompt_hint),
+                agent.room_lock_secs.map(|s| s as i64),
                 agent_id,
             ],
         )?;
         Ok(agent)
     }
 
-    pub fn remove_agent(&self, room_id: &str, agent_id: &str) -> Result<RoomAgent, ChatStoreError> {
-        let existing = self
-            .get_agent(agent_id)?
+    pub fn remove_agent_from_room(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+    ) -> Result<RemovedFromRoomResult, ChatStoreError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+
+        let room = Self::load_room_from_conn(&tx, room_id)?
+            .ok_or_else(|| ChatStoreError::NotFound(format!("room {room_id}")))?;
+        let mut agent = Self::get_agent_conn(&tx, agent_id, Some(room_id))?
             .ok_or_else(|| ChatStoreError::NotFound(format!("agent {agent_id}")))?;
-        if existing.room_id != room_id {
+
+        if agent.agent_kind == AgentKind::RoomManager {
+            return Err(ChatStoreError::InvalidInput(
+                "不能移除房间内置 @Manager".to_string(),
+            ));
+        }
+
+        let deleted_membership = tx.execute(
+            "DELETE FROM room_memberships WHERE room_id = ?1 AND agent_id = ?2",
+            params![room_id, agent_id],
+        )?;
+        if deleted_membership == 0 {
             return Err(ChatStoreError::NotFound(format!(
                 "agent {agent_id} in room {room_id}"
             )));
         }
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
-        let tx = conn.transaction()?;
+
         tx.execute(
-            "DELETE FROM room_agents WHERE agent_id = ?1 AND room_id = ?2",
-            params![agent_id, room_id],
+            "DELETE FROM agent_schedules WHERE room_id = ?1 AND agent_id = ?2",
+            params![room_id, agent_id],
         )?;
         tx.execute(
             "UPDATE rooms SET updated_at = ?1 WHERE room_id = ?2",
             params![Utc::now().to_rfc3339(), room_id],
         )?;
+
+        let remaining_rooms = Self::list_agent_joined_rooms_conn(&tx, agent_id)?;
+        let remaining_memberships = remaining_rooms.len();
+        let mut deleted_agent = false;
+        let mut cleaned_permission_key = None;
+
+        if remaining_memberships == 0 {
+            tx.execute("DELETE FROM agents WHERE agent_id = ?1", params![agent_id])?;
+            deleted_agent = true;
+        } else {
+            if agent.active_room_id.as_deref() == Some(room_id) {
+                tx.execute(
+                    "UPDATE agents SET active_room_id = NULL, room_locked_until = NULL, pending_handoff_room_id = NULL WHERE agent_id = ?1",
+                    params![agent_id],
+                )?;
+                agent.active_room_id = None;
+                agent.room_locked_until = None;
+                agent.pending_handoff_room_id = None;
+            }
+            let perm_key = permission_key_for_room(&room);
+            let still_shared = remaining_rooms
+                .iter()
+                .any(|r| permission_key_for_room(r) == perm_key);
+            if !still_shared {
+                let removed = tx.execute(
+                    "DELETE FROM agent_workspace_permissions WHERE agent_id = ?1 AND node_id = ?2 AND workspace_path = ?3",
+                    params![agent_id, &perm_key.0, &perm_key.1],
+                )?;
+                if removed > 0 {
+                    cleaned_permission_key = Some(perm_key);
+                }
+            }
+        }
+
         tx.commit()?;
-        Ok(existing)
+        Ok(RemovedFromRoomResult {
+            removed_agent: agent,
+            remaining_memberships,
+            deleted_agent,
+            cleaned_permission_key,
+        })
     }
 
     pub fn update_agent_runtime_state(
@@ -1004,16 +1723,221 @@ You hold full visibility over the room's configuration, workspace/node bindings,
     ) -> Result<RoomAgent, ChatStoreError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute(
-            "UPDATE room_agents SET runtime_state = ?1, active_activation_id = ?2 WHERE agent_id = ?3",
+            "UPDATE agents SET runtime_state = ?1, active_activation_id = ?2 WHERE agent_id = ?3",
             params![
                 state.as_str(),
                 active_activation_id.as_ref().map(|a| a.as_str()),
                 agent_id,
             ],
         )?;
-        drop(conn);
-        self.get_agent(agent_id)?
+        Self::get_agent_conn(&conn, agent_id, None)?
             .ok_or_else(|| ChatStoreError::NotFound(format!("agent {agent_id}")))
+    }
+
+    pub fn lock_agent_to_room(
+        &self,
+        agent_id: &str,
+        room_id: &str,
+        lock_secs: u64,
+    ) -> Result<RoomAgent, ChatStoreError> {
+        let now = Utc::now();
+        let locked_until = now + chrono::Duration::seconds(lock_secs as i64);
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE agents SET active_room_id = ?1, room_locked_until = ?2 WHERE agent_id = ?3",
+            params![room_id, locked_until.to_rfc3339(), agent_id],
+        )?;
+        Self::get_agent_conn(&conn, agent_id, Some(room_id))?
+            .ok_or_else(|| ChatStoreError::NotFound(format!("agent {agent_id}")))
+    }
+
+    pub fn refresh_agent_room_lock(
+        &self,
+        agent_id: &str,
+        expected_room_id: &str,
+        lock_secs: u64,
+    ) -> Result<Option<RoomAgent>, ChatStoreError> {
+        let now = Utc::now();
+        let locked_until = now + chrono::Duration::seconds(lock_secs as i64);
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let changed = conn.execute(
+            "UPDATE agents SET room_locked_until = ?1 WHERE agent_id = ?2 AND active_room_id = ?3",
+            params![locked_until.to_rfc3339(), agent_id, expected_room_id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        Self::get_agent_conn(&conn, agent_id, Some(expected_room_id))
+    }
+
+    pub fn release_agent_room_lock(&self, agent_id: &str) -> Result<RoomAgent, ChatStoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE agents SET room_locked_until = NULL, pending_handoff_room_id = NULL WHERE agent_id = ?1",
+            params![agent_id],
+        )?;
+        Self::get_agent_conn(&conn, agent_id, None)?
+            .ok_or_else(|| ChatStoreError::NotFound(format!("agent {agent_id}")))
+    }
+
+    pub fn set_agent_pending_handoff(
+        &self,
+        agent_id: &str,
+        target_room_id: Option<&str>,
+    ) -> Result<RoomAgent, ChatStoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE agents SET pending_handoff_room_id = ?1 WHERE agent_id = ?2",
+            params![target_room_id, agent_id],
+        )?;
+        Self::get_agent_conn(&conn, agent_id, None)?
+            .ok_or_else(|| ChatStoreError::NotFound(format!("agent {agent_id}")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_agent_room_switch(
+        &self,
+        agent_id: &str,
+        target_room_id: &str,
+        target_room_name: &str,
+        new_session_id: SessionId,
+        new_scheduling: SchedulingMode,
+        new_lock_secs: u64,
+        from_room_id: Option<&str>,
+    ) -> Result<RoomAgent, ChatStoreError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+
+        let mut agent = Self::get_agent_conn(&tx, agent_id, from_room_id)?
+            .ok_or_else(|| ChatStoreError::NotFound(format!("agent {agent_id}")))?;
+        let now = Utc::now();
+        let locked_until = if new_lock_secs > 0 {
+            Some(now + chrono::Duration::seconds(new_lock_secs as i64))
+        } else {
+            None
+        };
+
+        let generation = agent
+            .session_chain
+            .last()
+            .map(|e| e.generation + 1)
+            .unwrap_or(1);
+        agent.session_chain.push(SessionChainEntry {
+            generation,
+            working_session_id: new_session_id.clone(),
+            compaction_session_id: None,
+            tokens_before: None,
+            room_id: Some(target_room_id.to_string()),
+            room_name: Some(target_room_name.to_string()),
+            transition_reason: Some("room_switch".to_string()),
+            created_at: now,
+        });
+
+        tx.execute(
+            "UPDATE agents SET
+                active_room_id = ?1,
+                room_locked_until = ?2,
+                pending_handoff_room_id = NULL,
+                scheduling_json = ?3,
+                active_session_id = ?4,
+                session_chain_json = ?5,
+                runtime_state = 'idle',
+                active_activation_id = NULL
+             WHERE agent_id = ?6",
+            params![
+                target_room_id,
+                locked_until.map(|dt| dt.to_rfc3339()),
+                serde_json::to_string(&new_scheduling)?,
+                new_session_id.as_str(),
+                serde_json::to_string(&agent.session_chain)?,
+                agent_id,
+            ],
+        )?;
+
+        tx.commit()?;
+        Self::get_agent_conn(&conn, agent_id, Some(target_room_id))?
+            .ok_or_else(|| ChatStoreError::NotFound(format!("agent {agent_id}")))
+    }
+
+    pub fn discard_room_unpeeked_messages(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+    ) -> Result<(), ChatStoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE room_memberships
+             SET last_delivered_seq = MAX(
+                     last_delivered_seq,
+                     COALESCE((SELECT last_msg_seq FROM rooms WHERE room_id = ?1), 0)
+                 ),
+                 initial_context_synced = 1
+             WHERE room_id = ?1 AND agent_id = ?2",
+            params![room_id, agent_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_membership_synced(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+        delivered_seq: u64,
+    ) -> Result<(), ChatStoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE room_memberships
+             SET last_delivered_seq = MAX(last_delivered_seq, ?3),
+                 initial_context_synced = 1
+             WHERE room_id = ?1 AND agent_id = ?2",
+            params![room_id, agent_id, delivered_seq as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_agent_workspace_permissions(
+        &self,
+        agent_id: &str,
+        node_id: &str,
+        workspace_path: &str,
+        permissions: &PermissionPolicyLayer,
+    ) -> Result<(), ChatStoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT INTO agent_workspace_permissions (agent_id, node_id, workspace_path, permissions_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(agent_id, node_id, workspace_path)
+             DO UPDATE SET permissions_json = excluded.permissions_json, updated_at = excluded.updated_at",
+            params![
+                agent_id,
+                node_id,
+                workspace_path,
+                serde_json::to_string(permissions)?,
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_agent_workspace_permissions(
+        &self,
+        agent_id: &str,
+        node_id: &str,
+        workspace_path: &str,
+    ) -> Result<Option<PermissionPolicyLayer>, ChatStoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT permissions_json FROM agent_workspace_permissions
+                 WHERE agent_id = ?1 AND node_id = ?2 AND workspace_path = ?3",
+                params![agent_id, node_id, workspace_path],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            None => Ok(None),
+        }
     }
 
     pub fn update_agent_compaction(
@@ -1030,17 +1954,25 @@ You hold full visibility over the room's configuration, workspace/node bindings,
             .ok_or_else(|| ChatStoreError::NotFound(format!("agent {agent_id}")))?;
         agent.active_session_id = continued_session_id.clone();
         agent.active_activation_id = Some(continued_activation_id.clone());
+        let active_room_name = agent
+            .active_room_id
+            .as_deref()
+            .and_then(|rid| self.get_room(rid).ok().flatten())
+            .map(|r| r.name);
         agent.session_chain.push(SessionChainEntry {
             generation,
             working_session_id: continued_session_id.clone(),
             compaction_session_id: Some(compaction_session_id),
             tokens_before: Some(tokens_before),
+            room_id: agent.active_room_id.clone(),
+            room_name: active_room_name,
+            transition_reason: Some("compaction".to_string()),
             created_at: Utc::now(),
         });
 
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute(
-            "UPDATE room_agents SET active_session_id = ?1, active_activation_id = ?2, session_chain_json = ?3 WHERE agent_id = ?4",
+            "UPDATE agents SET active_session_id = ?1, active_activation_id = ?2, session_chain_json = ?3 WHERE agent_id = ?4",
             params![
                 continued_session_id.as_str(),
                 continued_activation_id.as_str(),
@@ -1053,18 +1985,18 @@ You hold full visibility over the room's configuration, workspace/node bindings,
 
     pub fn advance_agent_delivery_cursor(
         &self,
+        room_id: &str,
         agent_id: &str,
         delivered_seq: u64,
     ) -> Result<RoomAgent, ChatStoreError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute(
-            "UPDATE room_agents SET
+            "UPDATE room_memberships SET
                 last_delivered_seq = MAX(last_delivered_seq, ?1)
-             WHERE agent_id = ?2",
-            params![delivered_seq as i64, agent_id],
+             WHERE room_id = ?2 AND agent_id = ?3",
+            params![delivered_seq as i64, room_id, agent_id],
         )?;
-        drop(conn);
-        self.get_agent(agent_id)?
+        Self::get_agent_conn(&conn, agent_id, Some(room_id))?
             .ok_or_else(|| ChatStoreError::NotFound(format!("agent {agent_id}")))
     }
 
@@ -1161,17 +2093,21 @@ You hold full visibility over the room's configuration, workspace/node bindings,
             ],
         )?;
 
-        // If an Agent or Manager sent this message, advance its own `last_delivered_seq` to `msg.msg_seq`
-        // whenever there are no deliverable unread messages from other senders in `(cur_seq, msg.msg_seq)`.
+        // If an Agent or Manager sent this message, advance its own membership `last_delivered_seq`
+        // to `msg.msg_seq` whenever there are no deliverable unread messages in `(cur_seq, msg.msg_seq)`.
         if matches!(sender_kind, SenderKind::Agent | SenderKind::Manager) {
-            let agent_row: Option<(String, i64)> = tx
+            let agent_row: Option<(String, String, i64)> = tx
                 .query_row(
-                    "SELECT name, last_delivered_seq FROM room_agents WHERE agent_id = ?1",
-                    params![sender_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    "SELECT a.name, a.agent_kind, m.last_delivered_seq
+                     FROM agents a
+                     JOIN room_memberships m ON m.agent_id = a.agent_id AND m.room_id = ?1
+                     WHERE a.agent_id = ?2",
+                    params![room_id, sender_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            if let Some((agent_name, cur_seq)) = agent_row {
+            if let Some((agent_name, agent_kind_str, cur_seq)) = agent_row {
+                let is_mgr = AgentKind::from_str(&agent_kind_str) == AgentKind::RoomManager;
                 let cur_seq_u64 = cur_seq.max(0) as u64;
                 if cur_seq_u64 < msg.msg_seq {
                     let mut has_unread_gap = false;
@@ -1185,37 +2121,15 @@ You hold full visibility over the room's configuration, workspace/node bindings,
                     )?;
                     let rows = stmt.query_map(
                         params![room_id, cur_seq_u64 as i64, msg.msg_seq as i64],
-                        |r| {
-                            let mentions_str: String = r.get(7)?;
-                            let visible_str: String = r.get(8)?;
-                            Ok(RoomMessage {
-                                room_id: r.get(0)?,
-                                msg_seq: r.get::<_, i64>(1)? as u64,
-                                message_id: r.get(2)?,
-                                sender_kind: SenderKind::from_str(&r.get::<_, String>(3)?),
-                                sender_id: r.get(4)?,
-                                sender_name: r.get(5)?,
-                                content: r.get(6)?,
-                                mentions: serde_json::from_str(&mentions_str).unwrap_or_default(),
-                                visible_to: serde_json::from_str(&visible_str).unwrap_or_default(),
-                                reply_to_seq: r.get::<_, Option<i64>>(9)?.map(|s| s as u64),
-                                is_realtime: r.get::<_, i64>(10).unwrap_or(0) != 0,
-                                source_session_id: r
-                                    .get::<_, Option<String>>(11)?
-                                    .map(SessionId::new),
-                                source_activation_id: r
-                                    .get::<_, Option<String>>(12)?
-                                    .map(ActivationId::new),
-                                created_at: parse_dt(&r.get::<_, String>(13)?),
-                            })
-                        },
+                        row_to_room_message,
                     )?;
                     for row in rows {
                         let gap_msg = row?;
-                        if Self::is_message_deliverable_to_agent(
+                        if Self::is_message_deliverable_to_member(
                             &gap_msg,
                             sender_id,
                             &agent_name,
+                            is_mgr,
                         ) {
                             has_unread_gap = true;
                             break;
@@ -1224,8 +2138,9 @@ You hold full visibility over the room's configuration, workspace/node bindings,
                     drop(stmt);
                     if !has_unread_gap {
                         tx.execute(
-                            "UPDATE room_agents SET last_delivered_seq = MAX(last_delivered_seq, ?1) WHERE agent_id = ?2",
-                            params![msg.msg_seq as i64, sender_id],
+                            "UPDATE room_memberships SET last_delivered_seq = MAX(last_delivered_seq, ?1)
+                             WHERE room_id = ?2 AND agent_id = ?3",
+                            params![msg.msg_seq as i64, room_id, sender_id],
                         )?;
                     }
                 }
@@ -1247,26 +2162,7 @@ You hold full visibility over the room's configuration, workspace/node bindings,
                     content, mentions_json, visible_to_json, reply_to_seq, is_realtime, source_session_id, source_activation_id, created_at
              FROM room_messages WHERE room_id = ?1 AND msg_seq > ?2 ORDER BY msg_seq ASC",
         )?;
-        let rows = stmt.query_map(params![room_id, after_seq as i64], |r| {
-            let mentions_str: String = r.get(7)?;
-            let visible_str: String = r.get(8)?;
-            Ok(RoomMessage {
-                room_id: r.get(0)?,
-                msg_seq: r.get::<_, i64>(1)? as u64,
-                message_id: r.get(2)?,
-                sender_kind: SenderKind::from_str(&r.get::<_, String>(3)?),
-                sender_id: r.get(4)?,
-                sender_name: r.get(5)?,
-                content: r.get(6)?,
-                mentions: serde_json::from_str(&mentions_str).unwrap_or_default(),
-                visible_to: serde_json::from_str(&visible_str).unwrap_or_default(),
-                reply_to_seq: r.get::<_, Option<i64>>(9)?.map(|s| s as u64),
-                is_realtime: r.get::<_, i64>(10).unwrap_or(0) != 0,
-                source_session_id: r.get::<_, Option<String>>(11)?.map(SessionId::new),
-                source_activation_id: r.get::<_, Option<String>>(12)?.map(ActivationId::new),
-                created_at: parse_dt(&r.get::<_, String>(13)?),
-            })
-        })?;
+        let rows = stmt.query_map(params![room_id, after_seq as i64], row_to_room_message)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -1274,32 +2170,140 @@ You hold full visibility over the room's configuration, workspace/node bindings,
         Ok(out)
     }
 
-    /// Returns true if `msg` should be delivered into `(agent_id, agent_name)`'s unread queue:
-    /// - `System` messages are UI-only notifications and never enter agent unread queues.
-    /// - Messages authored by this agent itself are never re-delivered into its own queue.
-    /// - Messages with `visible_to.is_empty()` are public; otherwise `agent_name` must appear in `visible_to`.
+    pub fn list_room_messages_page(
+        &self,
+        room_id: &str,
+        before_seq: Option<u64>,
+        limit: u32,
+    ) -> Result<RoomMessagesPageResponse, ChatStoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let room = Self::load_room_from_conn(&conn, room_id)?
+            .ok_or_else(|| ChatStoreError::NotFound(format!("room {room_id}")))?;
+        let lim = limit.clamp(1, 200) as usize;
+        let fetch_lim = (lim + 1) as i64;
+        let mut rows_vec = Vec::new();
+        if let Some(before) = before_seq {
+            let mut stmt = conn.prepare(
+                "SELECT room_id, msg_seq, message_id, sender_kind, sender_id, sender_name,
+                        content, mentions_json, visible_to_json, reply_to_seq, is_realtime, source_session_id, source_activation_id, created_at
+                 FROM room_messages
+                 WHERE room_id = ?1 AND msg_seq < ?2
+                 ORDER BY msg_seq DESC
+                 LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(
+                params![room_id, before as i64, fetch_lim],
+                row_to_room_message,
+            )?;
+            for r in rows {
+                rows_vec.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT room_id, msg_seq, message_id, sender_kind, sender_id, sender_name,
+                        content, mentions_json, visible_to_json, reply_to_seq, is_realtime, source_session_id, source_activation_id, created_at
+                 FROM room_messages
+                 WHERE room_id = ?1
+                 ORDER BY msg_seq DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![room_id, fetch_lim], row_to_room_message)?;
+            for r in rows {
+                rows_vec.push(r?);
+            }
+        }
+        let has_earlier = rows_vec.len() > lim;
+        if has_earlier {
+            rows_vec.truncate(lim);
+        }
+        rows_vec.reverse();
+        let earliest_seq = rows_vec.first().map(|m| m.msg_seq);
+        let latest_seq = rows_vec.last().map(|m| m.msg_seq);
+        let total_messages = conn.query_row(
+            "SELECT COUNT(1) FROM room_messages WHERE room_id = ?1",
+            params![room_id],
+            |r| r.get::<_, i64>(0),
+        )? as u64;
+        let has_later = match (before_seq, latest_seq) {
+            (Some(_), Some(last)) => conn
+                .query_row(
+                    "SELECT 1 FROM room_messages WHERE room_id = ?1 AND msg_seq > ?2 LIMIT 1",
+                    params![room_id, last as i64],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+                .is_some(),
+            (Some(before), None) => conn
+                .query_row(
+                    "SELECT 1 FROM room_messages WHERE room_id = ?1 AND msg_seq >= ?2 LIMIT 1",
+                    params![room_id, before as i64],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+                .is_some(),
+            (None, _) => false,
+        };
+        Ok(RoomMessagesPageResponse {
+            room_id: room.room_id,
+            messages: rows_vec,
+            has_earlier,
+            has_later,
+            earliest_seq,
+            latest_seq,
+            total_messages,
+        })
+    }
+
     pub fn is_message_deliverable_to_agent(
         msg: &RoomMessage,
         agent_id: &str,
         agent_name: &str,
+    ) -> bool {
+        Self::is_message_deliverable_to_member(msg, agent_id, agent_name, false)
+    }
+
+    pub fn is_message_deliverable_to_member(
+        msg: &RoomMessage,
+        agent_id: &str,
+        agent_name: &str,
+        is_manager: bool,
     ) -> bool {
         if msg.sender_kind == SenderKind::System {
             return false;
         }
         if msg.sender_id == agent_id
             || (matches!(msg.sender_kind, SenderKind::Agent | SenderKind::Manager)
-                && msg.sender_name.eq_ignore_ascii_case(agent_name))
+                && (msg.sender_name.eq_ignore_ascii_case(agent_name)
+                    || (is_manager && msg.sender_name.eq_ignore_ascii_case("Manager"))))
         {
             return false;
         }
         msg.visible_to.is_empty()
-            || msg
-                .visible_to
-                .iter()
-                .any(|v| v.eq_ignore_ascii_case(agent_name))
+            || msg.visible_to.iter().any(|v| {
+                v.eq_ignore_ascii_case(agent_name)
+                    || (is_manager && v.eq_ignore_ascii_case("Manager"))
+            })
     }
 
-    /// Returns unread room messages after `after_seq` deliverable to `(agent_id, agent_name)`.
+    pub fn is_message_visible_to_agent(
+        msg: &RoomMessage,
+        agent_id: &str,
+        agent_name: &str,
+        is_manager: bool,
+    ) -> bool {
+        if msg.sender_kind == SenderKind::System {
+            return false;
+        }
+        if msg.sender_id == agent_id {
+            return true;
+        }
+        msg.visible_to.is_empty()
+            || msg.visible_to.iter().any(|v| {
+                v.eq_ignore_ascii_case(agent_name)
+                    || (is_manager && v.eq_ignore_ascii_case("Manager"))
+            })
+    }
+
     pub fn list_room_messages_for_agent(
         &self,
         room_id: &str,
@@ -1314,19 +2318,291 @@ You hold full visibility over the room's configuration, workspace/node bindings,
             .collect())
     }
 
+    pub fn list_room_messages_for_member(
+        &self,
+        room_id: &str,
+        after_seq: u64,
+        agent: &RoomAgent,
+    ) -> Result<Vec<RoomMessage>, ChatStoreError> {
+        let is_mgr = agent.is_manager();
+        let all = self.list_room_messages(room_id, after_seq)?;
+        Ok(all
+            .into_iter()
+            .filter(|m| {
+                Self::is_message_deliverable_to_member(m, &agent.agent_id, &agent.name, is_mgr)
+            })
+            .collect())
+    }
+
+    /// Collects the message batch when `agent` enters `room_id`:
+    /// - Always delivers from the earliest unread `@` mention (if any) through the latest message.
+    /// - When no unread `@` mention exists (or `@` is within the last N messages), truncates to
+    ///   the latest `initial_context_limit` (default 10) visible/unread messages.
+    pub fn collect_room_entry_messages(
+        &self,
+        room_id: &str,
+        agent: &RoomAgent,
+        fallback_limit: u32,
+    ) -> Result<Vec<RoomMessage>, ChatStoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let membership = Self::get_membership_conn(&conn, room_id, &agent.agent_id)?
+            .ok_or_else(|| ChatStoreError::NotFound(format!("membership {room_id}/{}", agent.agent_id)))?;
+        let is_mgr = agent.is_manager();
+        let limit = if membership.initial_context_limit > 0 {
+            membership.initial_context_limit as usize
+        } else {
+            fallback_limit.max(1) as usize
+        };
+
+        let mut stmt = conn.prepare(
+            "SELECT room_id, msg_seq, message_id, sender_kind, sender_id, sender_name,
+                    content, mentions_json, visible_to_json, reply_to_seq, is_realtime, source_session_id, source_activation_id, created_at
+             FROM room_messages WHERE room_id = ?1 ORDER BY msg_seq ASC",
+        )?;
+        let rows = stmt.query_map(params![room_id], row_to_room_message)?;
+        let mut all = Vec::new();
+        for r in rows {
+            let msg = r?;
+            if Self::is_message_deliverable_to_member(&msg, &agent.agent_id, &agent.name, is_mgr) {
+                all.push(msg);
+            }
+        }
+        if all.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let unread: Vec<RoomMessage> = all
+            .iter()
+            .filter(|m| m.msg_seq > membership.last_delivered_seq)
+            .cloned()
+            .collect();
+
+        let first_mention_seq = unread
+            .iter()
+            .find(|m| {
+                m.mentions.iter().any(|target| {
+                    target.eq_ignore_ascii_case(&agent.name)
+                        || (is_mgr && target.eq_ignore_ascii_case("Manager"))
+                })
+            })
+            .map(|m| m.msg_seq);
+
+        if !membership.initial_context_synced {
+            // First time this agent enters `room_id`: show up to latest `limit` messages,
+            // or from the earliest post-join unread @mention if earlier than that tail window.
+            let tail_start_idx = all.len().saturating_sub(limit);
+            let tail_start_seq = all[tail_start_idx].msg_seq;
+            let effective_start_seq = match first_mention_seq {
+                Some(m_seq) => m_seq.min(tail_start_seq),
+                None => tail_start_seq,
+            };
+            return Ok(all
+                .into_iter()
+                .filter(|m| m.msg_seq >= effective_start_seq)
+                .collect());
+        }
+
+        // Re-entering a previously visited room: look strictly at unread messages (> last_delivered_seq).
+        if unread.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tail_start_idx = unread.len().saturating_sub(limit);
+        let start_idx = match first_mention_seq {
+            Some(m_seq) => unread
+                .iter()
+                .position(|m| m.msg_seq == m_seq)
+                .unwrap_or(tail_start_idx)
+                .min(tail_start_idx),
+            None => tail_start_idx,
+        };
+        Ok(unread[start_idx..].to_vec())
+    }
+
     pub fn set_agent_last_delivered_seq(
         &self,
+        room_id: &str,
         agent_id: &str,
         delivered_seq: u64,
     ) -> Result<RoomAgent, ChatStoreError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute(
-            "UPDATE room_agents SET last_delivered_seq = ?1 WHERE agent_id = ?2",
-            params![delivered_seq as i64, agent_id],
+            "UPDATE room_memberships SET last_delivered_seq = ?1 WHERE room_id = ?2 AND agent_id = ?3",
+            params![delivered_seq as i64, room_id, agent_id],
         )?;
-        drop(conn);
-        self.get_agent(agent_id)?
+        Self::get_agent_conn(&conn, agent_id, Some(room_id))?
             .ok_or_else(|| ChatStoreError::NotFound(format!("agent {agent_id}")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_room_messages_for_agent(
+        &self,
+        room_id: &str,
+        agent: &RoomAgent,
+        query: Option<&str>,
+        sender: Option<&str>,
+        since_ts: Option<DateTime<Utc>>,
+        until_ts: Option<DateTime<Utc>>,
+        page: u32,
+        page_size: u32,
+        sort: Option<&str>,
+    ) -> Result<RoomSearchResult, ChatStoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let is_mgr = agent.is_manager();
+        let q_lower = query
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let sender_lower = sender
+            .map(|s| s.trim().trim_start_matches('@').to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let asc = sort
+            .map(|s| s.trim().eq_ignore_ascii_case("asc"))
+            .unwrap_or(false);
+        let order_sql = if asc { "ASC" } else { "DESC" };
+
+        let sql = format!(
+            "SELECT room_id, msg_seq, message_id, sender_kind, sender_id, sender_name,
+                    content, mentions_json, visible_to_json, reply_to_seq, is_realtime, source_session_id, source_activation_id, created_at
+             FROM room_messages
+             WHERE room_id = ?1
+             ORDER BY msg_seq {order_sql}"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![room_id], row_to_room_message)?;
+        let mut matched = Vec::new();
+        for r in rows {
+            let msg = r?;
+            if !Self::is_message_visible_to_agent(&msg, &agent.agent_id, &agent.name, is_mgr) {
+                continue;
+            }
+            if let Some(since) = since_ts {
+                if msg.created_at < since {
+                    continue;
+                }
+            }
+            if let Some(until) = until_ts {
+                if msg.created_at > until {
+                    continue;
+                }
+            }
+            if let Some(ref s_filter) = sender_lower {
+                let s_name_lower = msg.sender_name.to_ascii_lowercase();
+                let matches_sender = s_name_lower == *s_filter
+                    || (msg.sender_kind == SenderKind::Manager && s_filter == "manager");
+                if !matches_sender {
+                    continue;
+                }
+            }
+            if let Some(ref q) = q_lower {
+                let content_match = msg.content.to_ascii_lowercase().contains(q);
+                let sender_match = msg.sender_name.to_ascii_lowercase().contains(q);
+                if !content_match && !sender_match {
+                    continue;
+                }
+            }
+            matched.push(msg);
+        }
+
+        let total = matched.len();
+        let eff_page = page.max(1);
+        let eff_size = page_size.clamp(1, 100);
+        let start = ((eff_page - 1) as usize).saturating_mul(eff_size as usize);
+        let end = start.saturating_add(eff_size as usize).min(total);
+        let slice = if start < total {
+            matched[start..end].to_vec()
+        } else {
+            Vec::new()
+        };
+        let has_more = end < total;
+        Ok(RoomSearchResult {
+            total,
+            page: eff_page,
+            page_size: eff_size,
+            has_more,
+            results: slice,
+        })
+    }
+
+    pub fn get_room_context_slice_for_agent(
+        &self,
+        room_id: &str,
+        agent: &RoomAgent,
+        start_seq: Option<u64>,
+        end_seq: Option<u64>,
+        before_seq: Option<u64>,
+        limit: u32,
+    ) -> Result<RoomContextSliceResult, ChatStoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let room = Self::load_room_from_conn(&conn, room_id)?
+            .ok_or_else(|| ChatStoreError::NotFound(format!("room {room_id}")))?;
+        let is_mgr = agent.is_manager();
+        let lim = limit.clamp(1, 100) as usize;
+
+        let mut stmt = conn.prepare(
+            "SELECT room_id, msg_seq, message_id, sender_kind, sender_id, sender_name,
+                    content, mentions_json, visible_to_json, reply_to_seq, is_realtime, source_session_id, source_activation_id, created_at
+             FROM room_messages
+             WHERE room_id = ?1
+             ORDER BY msg_seq ASC",
+        )?;
+        let rows = stmt.query_map(params![room_id], row_to_room_message)?;
+        let mut visible = Vec::new();
+        for r in rows {
+            let msg = r?;
+            if Self::is_message_visible_to_agent(&msg, &agent.agent_id, &agent.name, is_mgr) {
+                visible.push(msg);
+            }
+        }
+
+        let filtered: Vec<RoomMessage> = if start_seq.is_some() || end_seq.is_some() {
+            let s = start_seq.unwrap_or(1);
+            let e = end_seq.unwrap_or(u64::MAX);
+            if s > e {
+                return Err(ChatStoreError::InvalidInput(format!(
+                    "start_seq ({s}) 不能大于 end_seq ({e})"
+                )));
+            }
+            let in_range: Vec<RoomMessage> = visible
+                .iter()
+                .filter(|m| m.msg_seq >= s && m.msg_seq <= e)
+                .cloned()
+                .collect();
+            if in_range.len() > lim {
+                in_range[..lim].to_vec()
+            } else {
+                in_range
+            }
+        } else if let Some(b) = before_seq {
+            let candidates: Vec<RoomMessage> = visible
+                .iter()
+                .filter(|m| m.msg_seq < b)
+                .cloned()
+                .collect();
+            let start = candidates.len().saturating_sub(lim);
+            candidates[start..].to_vec()
+        } else {
+            let start = visible.len().saturating_sub(lim);
+            visible[start..].to_vec()
+        };
+
+        let returned_first_seq = filtered.first().map(|m| m.msg_seq);
+        let returned_last_seq = filtered.last().map(|m| m.msg_seq);
+        let has_earlier = returned_first_seq
+            .map(|first| visible.iter().any(|m| m.msg_seq < first))
+            .unwrap_or(false);
+        let has_later = returned_last_seq
+            .map(|last| visible.iter().any(|m| m.msg_seq > last))
+            .unwrap_or(false);
+
+        Ok(RoomContextSliceResult {
+            room_id: room.room_id,
+            room_name: room.name,
+            room_last_seq: room.last_msg_seq,
+            messages: filtered,
+            returned_first_seq,
+            returned_last_seq,
+            has_earlier,
+            has_later,
+        })
     }
 
     pub fn get_room_message(
@@ -1340,26 +2616,7 @@ You hold full visibility over the room's configuration, workspace/node bindings,
                     content, mentions_json, visible_to_json, reply_to_seq, is_realtime, source_session_id, source_activation_id, created_at
              FROM room_messages WHERE room_id = ?1 AND msg_seq = ?2",
             params![room_id, msg_seq as i64],
-            |r| {
-                let mentions_str: String = r.get(7)?;
-                let visible_str: String = r.get(8)?;
-                Ok(RoomMessage {
-                    room_id: r.get(0)?,
-                    msg_seq: r.get::<_, i64>(1)? as u64,
-                    message_id: r.get(2)?,
-                    sender_kind: SenderKind::from_str(&r.get::<_, String>(3)?),
-                    sender_id: r.get(4)?,
-                    sender_name: r.get(5)?,
-                    content: r.get(6)?,
-                    mentions: serde_json::from_str(&mentions_str).unwrap_or_default(),
-                    visible_to: serde_json::from_str(&visible_str).unwrap_or_default(),
-                    reply_to_seq: r.get::<_, Option<i64>>(9)?.map(|s| s as u64),
-                    is_realtime: r.get::<_, i64>(10).unwrap_or(0) != 0,
-                    source_session_id: r.get::<_, Option<String>>(11)?.map(SessionId::new),
-                    source_activation_id: r.get::<_, Option<String>>(12)?.map(ActivationId::new),
-                    created_at: parse_dt(&r.get::<_, String>(13)?),
-                })
-            },
+            row_to_room_message,
         )
         .optional()
         .map_err(Into::into)
@@ -1542,6 +2799,27 @@ You hold full visibility over the room's configuration, workspace/node bindings,
     }
 }
 
+fn row_to_room_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<RoomMessage> {
+    let mentions_str: String = r.get(7)?;
+    let visible_str: String = r.get(8)?;
+    Ok(RoomMessage {
+        room_id: r.get(0)?,
+        msg_seq: r.get::<_, i64>(1)? as u64,
+        message_id: r.get(2)?,
+        sender_kind: SenderKind::from_str(&r.get::<_, String>(3)?),
+        sender_id: r.get(4)?,
+        sender_name: r.get(5)?,
+        content: r.get(6)?,
+        mentions: serde_json::from_str(&mentions_str).unwrap_or_default(),
+        visible_to: serde_json::from_str(&visible_str).unwrap_or_default(),
+        reply_to_seq: r.get::<_, Option<i64>>(9)?.map(|s| s as u64),
+        is_realtime: r.get::<_, i64>(10).unwrap_or(0) != 0,
+        source_session_id: r.get::<_, Option<String>>(11)?.map(SessionId::new),
+        source_activation_id: r.get::<_, Option<String>>(12)?.map(ActivationId::new),
+        created_at: parse_dt(&r.get::<_, String>(13)?),
+    })
+}
+
 fn map_schedule_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentSchedule> {
     let spec_str: String = r.get(5)?;
     let spec: AgentScheduleSpec = serde_json::from_str(&spec_str).unwrap_or(
@@ -1585,56 +2863,20 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    #[test]
-    fn test_manager_and_default_agent_model_persist_across_restarts() {
-        let tmp = tempfile::tempdir().unwrap();
-        let db_path = tmp.path().join("chatroom.sqlite");
-
-        // 1. First startup seeds fallback model.
-        let store1 = ChatroomStore::open(&db_path, "gemini-3.8-flash", vec![]).unwrap();
-        store1
-            .sync_startup_defaults("gemini-3.8-flash", vec![])
-            .unwrap();
-        let s1 = store1.get_manager_settings().unwrap();
-        assert_eq!(s1.manager_model, "gemini-3.8-flash");
-        assert_eq!(s1.default_agent_model, "gemini-3.8-flash");
-
-        // 2. User updates models in the Web UI.
-        store1
-            .update_manager_settings(UpdateManagerSettingsRequest {
-                manager_model: Some("gemini-4-hydrogen".to_string()),
-                manager_system_prompt: None,
-                default_agent_model: Some("gemini-4-argon".to_string()),
-                default_reasoning_effort: None,
-                default_reasoning_summary: None,
-                default_web_search: None,
-                default_prompt_hint: None,
-                default_extensions: None,
-                default_node_id: None,
-                default_workspace_root: None,
-                idle_peek_debounce_ms: None,
-                max_agent_relay_depth: None,
-            })
-            .unwrap();
-        drop(store1);
-
-        // 3. Reopening with env/CLI fallback must NOT overwrite user-selected models.
-        let store2 = ChatroomStore::open(&db_path, "gemini-3.8-flash", vec![]).unwrap();
-        let s2 = store2
-            .sync_startup_defaults("gemini-3.8-flash", vec![])
-            .unwrap();
-        assert_eq!(s2.manager_model, "gemini-4-hydrogen");
-        assert_eq!(s2.default_agent_model, "gemini-4-argon");
-    }
-
-    #[test]
-    fn test_self_messages_excluded_from_agent_unread_and_cursor_advances_across_non_deliverable_gaps() {
-        let store = ChatroomStore::open_in_memory("gpt-4.1-mini", vec![]).unwrap();
-        let room = store.create_room("amd-manager", "test").unwrap();
-
-        let make_agent = |id: &str, name: &str| RoomAgent {
+    fn make_test_agent(id: &str, name: &str, kind: AgentKind, active_room_id: Option<&str>) -> RoomAgent {
+        RoomAgent {
             agent_id: id.to_string(),
-            room_id: room.room_id.clone(),
+            room_id: active_room_id.unwrap_or_default().to_string(),
+            agent_kind: kind,
+            scope_room_id: if kind == AgentKind::RoomManager {
+                active_room_id.map(ToString::to_string)
+            } else {
+                None
+            },
+            active_room_id: active_room_id.map(ToString::to_string),
+            room_lock_secs: None,
+            room_locked_until: None,
+            pending_handoff_room_id: None,
             name: name.to_string(),
             role_title: "Lead".to_string(),
             avatar: "🤖".to_string(),
@@ -1656,16 +2898,85 @@ mod tests {
             agent_secret_token: "tok".to_string(),
             created_by: "human".to_string(),
             created_at: Utc::now(),
-        };
+        }
+    }
+
+    #[test]
+    fn test_manager_and_default_agent_model_persist_across_restarts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("chatroom.sqlite");
+
+        // 1. First startup seeds fallback model.
+        let store1 = ChatroomStore::open(&db_path, "gemini-3.8-flash", vec![]).unwrap();
+        store1
+            .sync_startup_defaults("gemini-3.8-flash", vec![])
+            .unwrap();
+        let s1 = store1.get_manager_settings().unwrap();
+        assert_eq!(s1.manager_model, "gemini-3.8-flash");
+        assert_eq!(s1.default_agent_model, "gemini-3.8-flash");
+        assert_eq!(s1.default_agent_room_lock_secs, 3600);
+        assert_eq!(s1.default_agent_join_context_limit, 10);
+        assert_eq!(s1.default_room_page_size, 50);
+
+        // 2. User updates models in the Web UI.
+        store1
+            .update_manager_settings(UpdateManagerSettingsRequest {
+                manager_model: Some("gemini-4-hydrogen".to_string()),
+                manager_system_prompt: None,
+                default_agent_model: Some("gemini-4-argon".to_string()),
+                default_reasoning_effort: None,
+                default_reasoning_summary: None,
+                default_web_search: None,
+                default_prompt_hint: None,
+                default_extensions: None,
+                default_node_id: None,
+                default_workspace_root: None,
+                idle_peek_debounce_ms: None,
+                max_agent_relay_depth: None,
+                default_agent_room_lock_secs: Some(1800),
+                default_agent_join_context_limit: Some(15),
+                default_room_page_size: Some(80),
+            })
+            .unwrap();
+        drop(store1);
+
+        // 3. Reopening with env/CLI fallback must NOT overwrite user-selected models.
+        let store2 = ChatroomStore::open(&db_path, "gemini-3.8-flash", vec![]).unwrap();
+        let s2 = store2
+            .sync_startup_defaults("gemini-3.8-flash", vec![])
+            .unwrap();
+        assert_eq!(s2.manager_model, "gemini-4-hydrogen");
+        assert_eq!(s2.default_agent_model, "gemini-4-argon");
+        assert_eq!(s2.default_agent_room_lock_secs, 1800);
+        assert_eq!(s2.default_agent_join_context_limit, 15);
+        assert_eq!(s2.default_room_page_size, 80);
+    }
+
+    #[test]
+    fn test_self_messages_excluded_from_agent_unread_and_cursor_advances_across_non_deliverable_gaps() {
+        let store = ChatroomStore::open_in_memory("gpt-4.1-mini", vec![]).unwrap();
+        let room = store.create_room("amd-manager", "test").unwrap();
 
         let (moss, _) = store
-            .insert_agent(make_agent("agt_moss", "MossLead"))
+            .insert_agent_in_room(
+                make_test_agent("agt_moss", "MossLead", AgentKind::Standard, Some(&room.room_id)),
+                &room.room_id,
+                10,
+                Some(3600),
+                true,
+            )
             .unwrap();
         let (_gufo, _) = store
-            .insert_agent(make_agent("agt_gufo", "GufoCore"))
+            .insert_agent_in_room(
+                make_test_agent("agt_gufo", "GufoCore", AgentKind::Standard, Some(&room.room_id)),
+                &room.room_id,
+                10,
+                Some(3600),
+                true,
+            )
             .unwrap();
 
-        // Scenario 1 (mirrors amd-manager #154 -> deleted #155 system -> #156 MossLead -> #157 Admin -> @MossLead):
+        // Scenario 1:
         let (m1, _) = store
             .append_message(
                 &room.room_id,
@@ -1682,7 +2993,7 @@ mod tests {
             )
             .unwrap();
         store
-            .advance_agent_delivery_cursor(&moss.agent_id, m1.msg_seq)
+            .advance_agent_delivery_cursor(&room.room_id, &moss.agent_id, m1.msg_seq)
             .unwrap();
 
         let (sys_msg, _) = store
@@ -1720,7 +3031,6 @@ mod tests {
             )
             .unwrap();
 
-        // Even with deleted #2 System gap, MossLead's last_delivered_seq must advance to #3.
         let moss_after_reply = store.get_agent("agt_moss").unwrap().unwrap();
         assert_eq!(moss_after_reply.last_delivered_seq, moss_reply.msg_seq);
 
@@ -1752,13 +3062,10 @@ mod tests {
             vec![admin_q.msg_seq]
         );
         store
-            .advance_agent_delivery_cursor(&moss.agent_id, admin_q.msg_seq)
+            .advance_agent_delivery_cursor(&room.room_id, &moss.agent_id, admin_q.msg_seq)
             .unwrap();
 
-        // Scenario 2: Another agent posts an unread message (#5), THEN MossLead posts its own (#6),
-        // THEN System posts (#7), THEN Admin asks MossLead (#8).
-        // MossLead's cursor must NOT skip #5, AND list_room_messages_for_agent must return [#5, #8]
-        // while excluding MossLead's own #6 and System #7.
+        // Scenario 2: unread message (#5), MossLead self (#6), System (#7), Admin (#8).
         let (gufo_note, _) = store
             .append_message(
                 &room.room_id,
@@ -1834,6 +3141,277 @@ mod tests {
         assert_eq!(
             unread2.iter().map(|m| m.msg_seq).collect::<Vec<_>>(),
             vec![gufo_note.msg_seq, admin_q2.msg_seq]
+        );
+    }
+
+    #[test]
+    fn test_decoupled_agent_naming_permissions_and_cleanup() {
+        let store = ChatroomStore::open_in_memory("gpt-4.1-mini", vec![]).unwrap();
+        let r1 = store.create_room("alpha", "").unwrap();
+        store.set_room_binding(&r1.room_id, Some("node-1"), Some("/tmp/ws-shared")).unwrap();
+        let r2 = store.create_room("beta", "").unwrap();
+        store.set_room_binding(&r2.room_id, Some("node-1"), Some("/tmp/ws-shared")).unwrap();
+        let r3 = store.create_room("gamma", "").unwrap();
+
+        // Standard agent cannot use reserved manager names.
+        assert!(store
+            .insert_agent_in_room(
+                make_test_agent("agt_bad1", "Manager", AgentKind::Standard, Some(&r1.room_id)),
+                &r1.room_id,
+                10,
+                None,
+                true,
+            )
+            .is_err());
+        assert!(store
+            .insert_agent_in_room(
+                make_test_agent("agt_bad2", "foo-manager", AgentKind::Standard, Some(&r1.room_id)),
+                &r1.room_id,
+                10,
+                None,
+                true,
+            )
+            .is_err());
+
+        // Room manager gets unique {room_name}-Manager and renames with room rename.
+        let (mgr1, _) = store
+            .insert_agent_in_room(
+                make_test_agent("agt_mgr1", "Manager", AgentKind::RoomManager, Some(&r1.room_id)),
+                &r1.room_id,
+                10,
+                None,
+                true,
+            )
+            .unwrap();
+        assert_eq!(mgr1.name, "alpha-Manager");
+
+        store
+            .patch_room(
+                &r1.room_id,
+                PatchRoomRequest {
+                    name: Some("alpha v2".to_string()),
+                    description: None,
+                    node_id: None,
+                    peek_enabled: None,
+                    peek_idle_mode: None,
+                    peek_idle_secs: None,
+                    peek_msg_interval: None,
+                    interject_enabled: None,
+                    mute_probability: None,
+                    max_agent_relay_depth: None,
+                },
+            )
+            .unwrap();
+        let mgr1_renamed = store.get_agent(&mgr1.agent_id).unwrap().unwrap();
+        assert_eq!(mgr1_renamed.name, "alpha_v2-Manager");
+
+        // Global unique name collision rejected across rooms.
+        let (worker, _) = store
+            .insert_agent_in_room(
+                make_test_agent("agt_w1", "alpha_Coder", AgentKind::Standard, Some(&r1.room_id)),
+                &r1.room_id,
+                10,
+                Some(3600),
+                true,
+            )
+            .unwrap();
+        assert!(store
+            .insert_agent_in_room(
+                make_test_agent("agt_w2", "alpha_coder", AgentKind::Standard, Some(&r2.room_id)),
+                &r2.room_id,
+                10,
+                Some(3600),
+                true,
+            )
+            .is_err());
+
+        // Attach worker to r2 (shares /tmp/ws-shared) and r3 (floating).
+        store.attach_existing_agent_to_room(&r2.room_id, &worker.agent_id, 10).unwrap();
+        store.attach_existing_agent_to_room(&r3.room_id, &worker.agent_id, 10).unwrap();
+
+        let shared_key = permission_key_for_room(&store.get_room(&r1.room_id).unwrap().unwrap());
+        let float_key = permission_key_for_room(&store.get_room(&r3.room_id).unwrap().unwrap());
+        store
+            .save_agent_workspace_permissions(
+                &worker.agent_id,
+                &shared_key.0,
+                &shared_key.1,
+                &PermissionPolicyLayer::default(),
+            )
+            .unwrap();
+        store
+            .save_agent_workspace_permissions(
+                &worker.agent_id,
+                &float_key.0,
+                &float_key.1,
+                &PermissionPolicyLayer::default(),
+            )
+            .unwrap();
+
+        // Removing from r1 leaves r2 sharing `shared_key`, so `shared_key` stays!
+        let rem1 = store.remove_agent_from_room(&r1.room_id, &worker.agent_id).unwrap();
+        assert!(!rem1.deleted_agent);
+        assert!(rem1.cleaned_permission_key.is_none());
+        assert!(store
+            .load_agent_workspace_permissions(&worker.agent_id, &shared_key.0, &shared_key.1)
+            .unwrap()
+            .is_some());
+
+        // Removing from r3 (only floating room) cleans `float_key`.
+        let rem3 = store.remove_agent_from_room(&r3.room_id, &worker.agent_id).unwrap();
+        assert!(!rem3.deleted_agent);
+        assert_eq!(rem3.cleaned_permission_key, Some(float_key.clone()));
+        assert!(store
+            .load_agent_workspace_permissions(&worker.agent_id, &float_key.0, &float_key.1)
+            .unwrap()
+            .is_none());
+
+        // Removing from final room r2 destroys the agent completely.
+        let rem2 = store.remove_agent_from_room(&r2.room_id, &worker.agent_id).unwrap();
+        assert!(rem2.deleted_agent);
+        assert!(store.get_agent(&worker.agent_id).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_room_entry_context_truncation_and_earliest_unread_mention() {
+        let store = ChatroomStore::open_in_memory("gpt-4.1-mini", vec![]).unwrap();
+        let r1 = store.create_room("room1", "").unwrap();
+        let r2 = store.create_room("room2", "").unwrap();
+        let (agt, _) = store
+            .insert_agent_in_room(
+                make_test_agent("agt_1", "room1_Coder", AgentKind::Standard, Some(&r1.room_id)),
+                &r1.room_id,
+                10,
+                Some(3600),
+                true,
+            )
+            .unwrap();
+        store.attach_existing_agent_to_room(&r2.room_id, &agt.agent_id, 10).unwrap();
+
+        // Post 25 messages in r2 without mentioning room1_Coder -> entry should deliver latest 10.
+        for i in 1..=25 {
+            store
+                .append_message(
+                    &r2.room_id,
+                    SenderKind::Human,
+                    "human",
+                    "Admin",
+                    format!("msg {i}"),
+                    vec![],
+                    vec![],
+                    None,
+                    false,
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+        let slice_no_at = store.collect_room_entry_messages(&r2.room_id, &agt, 10).unwrap();
+        assert_eq!(slice_no_at.len(), 10);
+        assert_eq!(slice_no_at.first().unwrap().msg_seq, 16);
+        assert_eq!(slice_no_at.last().unwrap().msg_seq, 25);
+
+        // Now mark synced at #25, leave r2, then post #26..#50 where #28 mentions room1_Coder.
+        store.mark_membership_synced(&r2.room_id, &agt.agent_id, 25).unwrap();
+        for i in 26..=50 {
+            let mentions = if i == 28 || i == 45 {
+                vec!["room1_Coder".to_string()]
+            } else {
+                vec![]
+            };
+            store
+                .append_message(
+                    &r2.room_id,
+                    SenderKind::Human,
+                    "human",
+                    "Admin",
+                    format!("msg {i}"),
+                    mentions,
+                    vec![],
+                    None,
+                    false,
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+        let slice_with_at = store.collect_room_entry_messages(&r2.room_id, &agt, 10).unwrap();
+        assert_eq!(slice_with_at.first().unwrap().msg_seq, 28);
+        assert_eq!(slice_with_at.last().unwrap().msg_seq, 50);
+        assert_eq!(slice_with_at.len(), 23);
+    }
+
+    #[test]
+    fn test_paginated_messages_search_and_context_slice() {
+        let store = ChatroomStore::open_in_memory("gpt-4.1-mini", vec![]).unwrap();
+        let r = store.create_room("hist", "").unwrap();
+        let (agt, _) = store
+            .insert_agent_in_room(
+                make_test_agent("agt_h", "hist_Dev", AgentKind::Standard, Some(&r.room_id)),
+                &r.room_id,
+                10,
+                Some(3600),
+                true,
+            )
+            .unwrap();
+
+        for i in 1..=65 {
+            let visible = if i == 10 {
+                vec!["OtherOnly".to_string()]
+            } else {
+                vec![]
+            };
+            store
+                .append_message(
+                    &r.room_id,
+                    SenderKind::Human,
+                    "human",
+                    "Admin",
+                    if i == 10 || i == 20 {
+                        format!("secret keyword item {i}")
+                    } else {
+                        format!("normal item {i}")
+                    },
+                    vec![],
+                    visible,
+                    None,
+                    false,
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+
+        // Pagination: 50 latest + 15 older.
+        let p1 = store.list_room_messages_page(&r.room_id, None, 50).unwrap();
+        assert_eq!(p1.messages.len(), 50);
+        assert!(p1.has_earlier);
+        assert!(!p1.has_later);
+        assert_eq!(p1.earliest_seq, Some(16));
+        assert_eq!(p1.latest_seq, Some(65));
+        assert_eq!(p1.total_messages, 65);
+
+        let p2 = store.list_room_messages_page(&r.room_id, p1.earliest_seq, 50).unwrap();
+        assert_eq!(p2.messages.len(), 15);
+        assert!(!p2.has_earlier);
+        assert!(p2.has_later);
+        assert_eq!(p2.earliest_seq, Some(1));
+        assert_eq!(p2.latest_seq, Some(15));
+
+        // Search excludes #10 (visible_to OtherOnly) and includes #20.
+        let search = store
+            .search_room_messages_for_agent(&r.room_id, &agt, Some("keyword"), None, None, None, 1, 20, None)
+            .unwrap();
+        assert_eq!(search.total, 1);
+        assert_eq!(search.results[0].msg_seq, 20);
+
+        // Context slice excludes #10 as well.
+        let ctx = store
+            .get_room_context_slice_for_agent(&r.room_id, &agt, Some(9), Some(11), None, 20)
+            .unwrap();
+        assert_eq!(
+            ctx.messages.iter().map(|m| m.msg_seq).collect::<Vec<_>>(),
+            vec![9, 11]
         );
     }
 }

@@ -36,6 +36,7 @@ import {
   RoomPendingPoolResponse,
 } from '../types';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import { getAgentDisplayName } from '../utils/agentDisplay';
 
 type GovernanceTab = 'info' | 'peek' | 'prompts' | 'pool';
 
@@ -386,7 +387,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
                 className="h-7 px-2 sm:px-2.5 rounded-[9px] text-xs font-medium flex items-center gap-1 transition-all cursor-pointer whitespace-nowrap text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                 title={
                   inspectedAgent
-                    ? `打开 @${inspectedAgent.name} Session 实时透视`
+                    ? `打开 @${getAgentDisplayName(inspectedAgent)} Session 实时透视`
                     : '打开 Agent Session 实时透视'
                 }
               >
@@ -400,7 +401,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
                   <Microscope className="w-3.5 h-3.5 shrink-0" />
                 )}
                 <span className="hidden md:inline">
-                  {inspectedAgent ? `透视 @${inspectedAgent.name}` : '透视'}
+                  {inspectedAgent ? `透视 @${getAgentDisplayName(inspectedAgent)}` : '透视'}
                 </span>
               </button>
 
@@ -1252,6 +1253,14 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
                         <span className="font-mono-code text-[10px] text-[var(--text-muted)]">
                           #{ag.last_delivered_seq}/#{pendingPool.room_last_seq}
                         </span>
+                        {ag.is_locked_elsewhere && (
+                          <span
+                            className="px-1.5 py-0 rounded-full bg-violet-500/15 text-violet-600 dark:text-violet-300 text-[10px] font-medium"
+                            title={`当前锁定在其他房间: ${ag.active_room_name || ''}`}
+                          >
+                            🔒 位于「{ag.active_room_name || '他房'}」
+                          </span>
+                        )}
                         {ag.unread_count > 0 ? (
                           <span className="px-1.5 py-0 rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-300 font-mono-code text-[10px] font-semibold">
                             未读 {ag.unread_count}
@@ -1286,7 +1295,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
                               #{m.msg_seq}
                             </span>
                             <span className="font-semibold text-[var(--text-primary)]">
-                              {m.sender_name}
+                              {m.sender_kind === 'manager' ? 'Manager' : m.sender_name}
                             </span>
                             {m.is_realtime && (
                               <span className="px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-600 dark:text-amber-400 text-[10px] font-medium">

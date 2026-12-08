@@ -44,7 +44,27 @@ export interface SessionChainEntry {
   generation: number;
   working_session_id: string;
   compaction_session_id?: string | null;
+  tokens_before?: number | null;
+  room_id?: string | null;
+  room_name?: string | null;
+  transition_reason?: string | null;
   created_at?: string;
+}
+
+export interface AgentRoomMembershipBadge {
+  room_id: string;
+  room_name: string;
+  node_id?: string | null;
+  workspace_path?: string | null;
+  member_order: number;
+  last_delivered_seq: number;
+  room_last_seq: number;
+  unread_count: number;
+  waiting_mention_count: number;
+  is_active_room: boolean;
+  initial_context_limit: number;
+  initial_context_synced: boolean;
+  joined_at: string;
 }
 
 export type RuntimeState = 'idle' | 'thinking' | 'waiting_permission';
@@ -114,6 +134,9 @@ export interface RoomPendingPoolAgentStatus {
   last_delivered_seq: number;
   unread_count: number;
   countable_unread_count: number;
+  is_locked_elsewhere?: boolean;
+  active_room_name?: string | null;
+  room_locked_until?: string | null;
 }
 
 export interface RoomPendingPoolResponse {
@@ -127,7 +150,18 @@ export interface RoomPendingPoolResponse {
 export interface RoomAgent {
   agent_id: string;
   room_id: string;
+  agent_kind?: 'standard' | 'room_manager';
+  scope_room_id?: string | null;
+  active_room_id?: string | null;
+  active_room_name?: string | null;
+  room_lock_secs?: number | null;
+  effective_room_lock_secs?: number;
+  room_locked_until?: string | null;
+  is_locked?: boolean;
+  is_locked_here?: boolean;
+  is_free?: boolean;
   name: string;
+  display_name?: string;
   role_title: string;
   avatar: string;
   model: string;
@@ -144,6 +178,8 @@ export interface RoomAgent {
   session_chain: SessionChainEntry[];
   token_usage?: AgentTokenUsage;
   active_schedule_count?: number;
+  waiting_here_count?: number;
+  joined_rooms?: AgentRoomMembershipBadge[];
   realtime_queue_count?: number;
   pending_queue_count?: number;
 }
@@ -180,8 +216,21 @@ export interface RoomDetailResponse {
   manager_agent?: RoomAgent | null;
   agents: RoomAgent[];
   messages: ChatMessage[];
+  has_earlier_messages?: boolean;
+  earliest_loaded_seq?: number | null;
+  total_messages?: number;
   flow_logs: FlowLogEntry[];
   pending_pool?: RoomPendingPoolResponse;
+}
+
+export interface RoomMessagesPageResponse {
+  room_id: string;
+  messages: ChatMessage[];
+  has_earlier: boolean;
+  has_later: boolean;
+  earliest_seq?: number | null;
+  latest_seq?: number | null;
+  total_messages: number;
 }
 
 export interface PendingPermission {
@@ -406,5 +455,8 @@ export interface ManagerSettings {
   default_node_id?: string | null;
   default_workspace_root?: string | null;
   max_agent_relay_depth: number;
+  default_agent_room_lock_secs?: number;
+  default_agent_join_context_limit?: number;
+  default_room_page_size?: number;
   manager_system_prompt: string;
 }

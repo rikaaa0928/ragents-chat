@@ -1,8 +1,10 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   Room,
+  RoomAgent,
   RoomListItem,
   RoomDetailResponse,
+  RoomMessagesPageResponse,
   RoomPromptMutationPayload,
   RoomPendingPoolResponse,
   AgentMessageQueueSnapshot,
@@ -24,7 +26,22 @@ import { RightInspectorPane } from './components/RightInspectorPane';
 import { Modals, ActiveModalType } from './components/Modals';
 import { ExtensionSlotHost } from './components/ExtensionSlotHost';
 import { LiveStreamBufferStore } from './utils/liveStreamStore';
+import { isManagerAgent } from './utils/agentDisplay';
 import { X } from 'lucide-react';
+
+function mergeGlobalAgentIntoRoom(
+  roomId: string,
+  globalAg: RoomAgent
+): RoomAgent {
+  const badge = (globalAg.joined_rooms || []).find((jr) => jr.room_id === roomId);
+  return {
+    ...globalAg,
+    room_id: roomId,
+    last_delivered_seq: badge ? badge.last_delivered_seq : globalAg.last_delivered_seq,
+    waiting_here_count: badge ? badge.waiting_mention_count : globalAg.waiting_here_count,
+    is_locked_here: Boolean(globalAg.is_locked && globalAg.active_room_id === roomId),
+  };
+}
 
 function reuseUnchangedArrayElements<T>(prev: T[], next: T[]): T[] {
   if (prev.length === next.length && JSON.stringify(prev) === JSON.stringify(next)) {
@@ -108,6 +125,9 @@ const DEFAULT_MANAGER_SETTINGS: ManagerSettings = {
   default_node_id: null,
   default_workspace_root: null,
   max_agent_relay_depth: 0,
+  default_agent_room_lock_secs: 3600,
+  default_agent_join_context_limit: 10,
+  default_room_page_size: 50,
   manager_system_prompt: '',
 };
 
@@ -178,10 +198,13 @@ export const App: React.FC = () => {
   const [principal, setPrincipal] = useState<ChatPrincipal | null>(null);
   const [extManifest, setExtManifest] = useState<ExtensionManifest | null>(null);
   const [roomsList, setRoomsList] = useState<RoomListItem[]>([]);
+  const [globalAgents, setGlobalAgents] = useState<RoomAgent[]>([]);
   const [currentRoomId, setCurrentRoomId] = useState<string | null>(
     () => localStorage.getItem('ragents_chat_room_id') || null
   );
   const [currentDetail, setCurrentDetail] = useState<RoomDetailResponse | null>(null);
+  const [loadingEarlierMessages, setLoadingEarlierMessages] = useState(false);
+  const loadingEarlierRef = useRef(false);
   const [selectedMentions, setSelectedMentions] = useState<Set<string>>(new Set());
   const [leadAutoPreselected, setLeadAutoPreselected] = useState(false);
 
@@ -239,6 +262,7 @@ export const App: React.FC = () => {
     []
   );
 
+  const globalEsRef = useRef<EventSource | null>(null);
   const roomEsRef = useRef<EventSource | null>(null);
   const inspectorEsRef = useRef<EventSource | null>(null);
   const inspectorAbortRef = useRef<AbortController | null>(null);
@@ -455,11 +479,11 @@ export const App: React.FC = () => {
           inspectorAbortRef.current = null;
         }
       }
-      // Guard against stale out-of-order responses from another room after room switch
+      // Guard against stale out-of-order responses from another agent selection
       if (
-        currentRoomIdRef.current &&
-        snap?.agent?.room_id &&
-        snap.agent.room_id !== currentRoomIdRef.current
+        inspectedAgentIdRef.current &&
+        snap?.agent?.agent_id &&
+        snap.agent.agent_id !== inspectedAgentIdRef.current
       ) {
         return;
       }
@@ -754,6 +778,7 @@ export const App: React.FC = () => {
               return {
                 ...prev,
                 messages: [...prev.messages, ev.message],
+                total_messages: (prev.total_messages ?? prev.messages.length) + 1,
               };
             });
             setRoomsList((prev) =>
@@ -777,6 +802,10 @@ export const App: React.FC = () => {
               return {
                 ...prev,
                 messages: prev.messages.filter((m) => m.msg_seq !== ev.msg_seq),
+                total_messages: Math.max(
+                  0,
+                  (prev.total_messages ?? prev.messages.length) - 1
+                ),
               };
             });
             if (inspectorColumnOpenRef.current && inspectedAgentIdRef.current) {
@@ -813,7 +842,7 @@ export const App: React.FC = () => {
               void refreshInspectorQueues(ev.agent_id);
             }
           } else if (ev.type === 'agent_updated') {
-            if (ev.agent && String(ev.agent.name).toLowerCase() === 'manager') {
+            if (ev.agent && isManagerAgent(ev.agent)) {
               setCurrentDetail((prev) =>
                 prev ? { ...prev, manager_agent: ev.agent } : prev
               );
@@ -954,10 +983,145 @@ export const App: React.FC = () => {
     ]
   );
 
+  const refreshGlobalAgents = useCallback(async () => {
+    try {
+      const list: RoomAgent[] = await apiFetch('/api/v1/agents');
+      setGlobalAgents(list);
+    } catch {
+      // ignore transient errors
+    }
+  }, [apiFetch]);
+
+  const subscribeGlobalStream = useCallback(() => {
+    if (globalEsRef.current) {
+      globalEsRef.current.close();
+    }
+    const es = new EventSource('/api/v1/events/stream');
+    globalEsRef.current = es;
+
+    es.onmessage = (e) => {
+      try {
+        const ev = JSON.parse(e.data);
+        if (ev.type === 'global_agent_updated' && ev.agent) {
+          const ga: RoomAgent = ev.agent;
+          setGlobalAgents((prev) => {
+            const idx = prev.findIndex((x) => x.agent_id === ga.agent_id);
+            if (idx >= 0) {
+              const next = [...prev];
+              next[idx] = ga;
+              return next;
+            }
+            return [...prev, ga];
+          });
+
+          const joinedIds = new Set(
+            (ga.joined_rooms || []).map((jr) => jr.room_id)
+          );
+          setRoomsList((list) =>
+            list.map((r) => {
+              const hasMembership = joinedIds.has(r.room.room_id);
+              const idx = r.agents.findIndex((a) => a.agent_id === ga.agent_id);
+              if (!hasMembership) {
+                if (idx >= 0) {
+                  return {
+                    ...r,
+                    agents: r.agents.filter((a) => a.agent_id !== ga.agent_id),
+                  };
+                }
+                return r;
+              }
+              const scoped = mergeGlobalAgentIntoRoom(r.room.room_id, ga);
+              const nextAgents = [...r.agents];
+              if (idx >= 0) nextAgents[idx] = scoped;
+              else nextAgents.push(scoped);
+              return { ...r, agents: nextAgents };
+            })
+          );
+
+          setCurrentDetail((prev) => {
+            if (!prev) return prev;
+            const rid = prev.room.room_id;
+            const hasMembership = joinedIds.has(rid);
+            const idx = prev.agents.findIndex((a) => a.agent_id === ga.agent_id);
+            if (!hasMembership) {
+              if (idx >= 0) {
+                return {
+                  ...prev,
+                  agents: prev.agents.filter((a) => a.agent_id !== ga.agent_id),
+                };
+              }
+              return prev;
+            }
+            const scoped = mergeGlobalAgentIntoRoom(rid, ga);
+            const nextAgents = [...prev.agents];
+            if (idx >= 0) nextAgents[idx] = scoped;
+            else nextAgents.push(scoped);
+            return { ...prev, agents: nextAgents };
+          });
+
+          // Cross-room Inspector follow-on-switch when agent switches active session/room
+          if (inspectedAgentIdRef.current === ga.agent_id) {
+            const prevSnapSession = inspectorSnapRef.current?.selected_session_id;
+            const sessionSwitched =
+              Boolean(prevSnapSession) &&
+              prevSnapSession !== ga.active_session_id &&
+              inspectedSessionIdRef.current === null;
+            setInspectorSnap((prev) =>
+              prev && prev.agent.agent_id === ga.agent_id
+                ? { ...prev, agent: ga }
+                : prev
+            );
+            if (sessionSwitched && inspectorColumnOpenRef.current) {
+              void refreshInspectorSnapshot(ga.agent_id, null, false);
+            }
+          }
+        } else if (ev.type === 'global_agent_removed' && ev.agent_id) {
+          setGlobalAgents((prev) =>
+            prev.filter((a) => a.agent_id !== ev.agent_id)
+          );
+          setRoomsList((list) =>
+            list.map((r) => ({
+              ...r,
+              agents: r.agents.filter((a) => a.agent_id !== ev.agent_id),
+            }))
+          );
+          setCurrentDetail((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  agents: prev.agents.filter((a) => a.agent_id !== ev.agent_id),
+                }
+              : prev
+          );
+        } else if (ev.type === 'room_updated' && ev.room) {
+          setRoomsList((list) =>
+            list.map((r) =>
+              r.room.room_id === ev.room.room_id ? { ...r, room: ev.room } : r
+            )
+          );
+        } else if (ev.type === 'message_posted' && ev.message) {
+          if (ev.room_id !== currentRoomIdRef.current) {
+            setRoomsList((list) =>
+              list.map((r) =>
+                r.room.room_id === ev.room_id
+                  ? { ...r, last_message: ev.message }
+                  : r
+              )
+            );
+          }
+        }
+      } catch {
+        // ignore parse errors
+      }
+    };
+  }, [refreshInspectorSnapshot]);
+
   const handleSelectRoom = useCallback(
     async (roomId: string) => {
       currentRoomIdRef.current = roomId;
       setCurrentRoomId(roomId);
+      loadingEarlierRef.current = false;
+      setLoadingEarlierMessages(false);
       if (inspectorEsRef.current) {
         inspectorEsRef.current.close();
         inspectorEsRef.current = null;
@@ -965,7 +1129,10 @@ export const App: React.FC = () => {
       inspectedAgentIdRef.current = null;
       setInspectedAgentId(null);
       setInspectorSnap(null);
-      const detail: RoomDetailResponse = await apiFetch(`/api/v1/rooms/${roomId}`);
+      const limit = managerSettingsRef.current.default_room_page_size ?? 50;
+      const detail: RoomDetailResponse = await apiFetch(
+        `/api/v1/rooms/${roomId}?limit=${limit}`
+      );
       if (currentRoomIdRef.current !== roomId) return;
       setCurrentDetail(detail);
       if (detail.agents.length > 0) {
@@ -987,9 +1154,48 @@ export const App: React.FC = () => {
     [apiFetch, subscribeRoomStream]
   );
 
+  const handleLoadEarlierMessages = useCallback(async () => {
+    const detail = currentDetailRef.current;
+    const roomId = currentRoomIdRef.current;
+    if (!detail || !roomId || !detail.has_earlier_messages || loadingEarlierRef.current) {
+      return;
+    }
+    const beforeSeq = detail.earliest_loaded_seq ?? detail.messages[0]?.msg_seq;
+    if (!beforeSeq || beforeSeq <= 1) return;
+    loadingEarlierRef.current = true;
+    setLoadingEarlierMessages(true);
+    try {
+      const limit = managerSettingsRef.current.default_room_page_size ?? 50;
+      const page: RoomMessagesPageResponse = await apiFetch(
+        `/api/v1/rooms/${encodeURIComponent(roomId)}/messages?before_seq=${beforeSeq}&limit=${limit}`
+      );
+      if (currentRoomIdRef.current !== roomId) return;
+      setCurrentDetail((prev) => {
+        if (!prev || prev.room.room_id !== roomId) return prev;
+        const seen = new Set(prev.messages.map((m) => m.msg_seq));
+        const older = (page.messages || []).filter((m) => !seen.has(m.msg_seq));
+        const merged = [...older, ...prev.messages].sort(
+          (a, b) => a.msg_seq - b.msg_seq
+        );
+        return {
+          ...prev,
+          messages: merged,
+          has_earlier_messages: page.has_earlier,
+          earliest_loaded_seq:
+            page.earliest_seq ?? merged[0]?.msg_seq ?? prev.earliest_loaded_seq,
+          total_messages: page.total_messages ?? prev.total_messages,
+        };
+      });
+    } finally {
+      loadingEarlierRef.current = false;
+      setLoadingEarlierMessages(false);
+    }
+  }, [apiFetch]);
+
   const refreshRooms = useCallback(async () => {
     const list: RoomListItem[] = await apiFetch('/api/v1/rooms');
     setRoomsList(list);
+    await refreshGlobalAgents();
     if (list.length > 0) {
       const targetId =
         currentRoomId && list.some((r) => r.room.room_id === currentRoomId)
@@ -1000,7 +1206,7 @@ export const App: React.FC = () => {
       setCurrentRoomId(null);
       setCurrentDetail(null);
     }
-  }, [apiFetch, currentRoomId, handleSelectRoom]);
+  }, [apiFetch, currentRoomId, handleSelectRoom, refreshGlobalAgents]);
 
   const handleDeleteNode = useCallback(
     async (nodeId: string) => {
@@ -1049,10 +1255,16 @@ export const App: React.FC = () => {
         }
         await refreshAvailableModels();
         await refreshRooms();
+        subscribeGlobalStream();
       } catch (e: unknown) {
         console.error(e);
       }
     })();
+    return () => {
+      globalEsRef.current?.close();
+      roomEsRef.current?.close();
+      inspectorEsRef.current?.close();
+    };
   }, []);
 
   // Periodically refresh cluster node status (Ready / NotReady, active runners, heartbeats)
@@ -1263,9 +1475,41 @@ export const App: React.FC = () => {
   }, []);
 
   const handleOpenAddAgentModal = useCallback(async () => {
-    await refreshAvailableModels();
+    await Promise.all([refreshAvailableModels(), refreshGlobalAgents()]);
     setActiveModal('addAgent');
-  }, [refreshAvailableModels]);
+  }, [refreshAvailableModels, refreshGlobalAgents]);
+
+  const handleSelectGlobalAgent = useCallback(
+    (agentId: string) => {
+      if (isMobileViewport()) {
+        setSidebarCollapsed(true);
+      }
+      void handleInspectAgent(agentId, undefined, true);
+    },
+    [handleInspectAgent]
+  );
+
+  const handleReleaseAgentLock = useCallback(
+    async (agentId: string) => {
+      const updated: RoomAgent = await apiFetch(
+        `/api/v1/agents/${encodeURIComponent(agentId)}/release-lock`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ cancel_active: false }),
+        }
+      );
+      setGlobalAgents((prev) =>
+        prev.map((a) => (a.agent_id === agentId ? updated : a))
+      );
+      if (inspectedAgentIdRef.current === agentId) {
+        setInspectorSnap((prev) =>
+          prev && prev.agent.agent_id === agentId ? { ...prev, agent: updated } : prev
+        );
+      }
+      await refreshGlobalAgents();
+    },
+    [apiFetch, refreshGlobalAgents]
+  );
 
   const handleOpenManagerSettings = useCallback(async () => {
     await refreshAvailableModels();
@@ -1288,17 +1532,15 @@ export const App: React.FC = () => {
 
   const handleUpdateAgentConfig = useCallback(
     async (agentId: string, patch: any) => {
-      const snap = inspectorSnapRef.current;
-      const targetRoomId =
-        (snap?.agent.agent_id === agentId ? snap.agent.room_id : null) ||
-        currentRoomIdRef.current;
-      if (!targetRoomId) return;
       const updated = await apiFetch(
-        `/api/v1/rooms/${targetRoomId}/agents/${agentId}`,
+        `/api/v1/agents/${encodeURIComponent(agentId)}`,
         {
           method: 'PATCH',
           body: JSON.stringify(patch),
         }
+      );
+      setGlobalAgents((prev) =>
+        prev.map((a) => (a.agent_id === agentId ? updated : a))
       );
       setInspectorSnap((prev) =>
         prev && prev.agent.agent_id === agentId ? { ...prev, agent: updated } : prev
@@ -1310,7 +1552,9 @@ export const App: React.FC = () => {
         }
         return {
           ...prev,
-          agents: prev.agents.map((a) => (a.agent_id === agentId ? updated : a)),
+          agents: prev.agents.map((a) =>
+            a.agent_id === agentId ? mergeGlobalAgentIntoRoom(prev.room.room_id, updated) : a
+          ),
         };
       });
       if (inspectedAgentIdRef.current === agentId) {
@@ -1634,14 +1878,18 @@ export const App: React.FC = () => {
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed(!sidebarCollapsed)}
         rooms={roomsList}
+        globalAgents={globalAgents}
         clusterNodes={clusterNodes}
         currentRoomId={currentRoomId}
+        inspectedAgentId={inspectedAgentId}
         onSelectRoom={(id) => {
           if (isMobileViewport()) {
             setSidebarCollapsed(true);
           }
           handleSelectRoom(id);
         }}
+        onSelectGlobalAgent={handleSelectGlobalAgent}
+        onReleaseAgentLock={handleReleaseAgentLock}
         onOpenCreateRoom={async (preset) => {
           if (isMobileViewport()) {
             setSidebarCollapsed(true);
@@ -1786,8 +2034,13 @@ export const App: React.FC = () => {
 
         <ChatArea
           room={currentDetail?.room || null}
+          managerAgent={currentDetail?.manager_agent || null}
           agents={currentDetail?.agents || []}
           messages={currentDetail?.messages || []}
+          hasEarlierMessages={Boolean(currentDetail?.has_earlier_messages)}
+          loadingEarlierMessages={loadingEarlierMessages}
+          totalMessages={currentDetail?.total_messages || 0}
+          onLoadEarlierMessages={handleLoadEarlierMessages}
           selectedMentions={selectedMentions}
           sendShortcutMode={sendShortcutMode}
           onChangeSendShortcutMode={setSendShortcutMode}
@@ -1825,6 +2078,7 @@ export const App: React.FC = () => {
         room={currentDetail?.room || null}
         managerAgent={currentDetail?.manager_agent || null}
         agents={currentDetail?.agents || []}
+        managerSettings={managerSettings}
         agentActivities={agentActivities}
         inspector={inspectorSnap}
         availableModels={availableModels}
@@ -1832,6 +2086,10 @@ export const App: React.FC = () => {
         refreshingModels={refreshingModels}
         liveStreamStore={liveStreamStore}
         onSelectAgent={handleSelectInspectorAgent}
+        onSelectRoom={(id) => {
+          void handleSelectRoom(id);
+        }}
+        onReleaseAgentLock={handleReleaseAgentLock}
         onOpenRecruitModal={handleOpenRecruitModal}
         onOpenAddAgentModal={handleOpenAddAgentModal}
         onOpenManagerSettings={handleOpenManagerSettings}
@@ -1864,6 +2122,9 @@ export const App: React.FC = () => {
         clusterNodes={clusterNodes}
         defaultAgentModel={managerSettings.default_agent_model}
         managerSettings={managerSettings}
+        currentRoomName={currentDetail?.room.name || ''}
+        roomAgents={currentDetail?.agents || []}
+        globalAgents={globalAgents}
         sendShortcutMode={sendShortcutMode}
         onChangeSendShortcutMode={setSendShortcutMode}
         createRoomPreset={createRoomPreset}
@@ -1887,6 +2148,7 @@ export const App: React.FC = () => {
             setActiveModal(null);
             await refreshAvailableModels();
             await refreshRooms();
+            subscribeGlobalStream();
           } catch (e: unknown) {
             alert(e instanceof Error ? e.message : String(e));
           }
@@ -1915,6 +2177,19 @@ export const App: React.FC = () => {
             method: 'POST',
             body: JSON.stringify(payload),
           });
+          await refreshGlobalAgents();
+        }}
+        onSubmitAttachAgent={async (agentId, initialContextLimit) => {
+          setActiveModal(null);
+          if (!currentRoomId) return;
+          await apiFetch(`/api/v1/rooms/${currentRoomId}/agents/attach`, {
+            method: 'POST',
+            body: JSON.stringify({
+              agent_id: agentId,
+              initial_context_limit: initialContextLimit,
+            }),
+          });
+          await refreshGlobalAgents();
         }}
         onSaveManagerSettings={async (updated) => {
           setActiveModal(null);
