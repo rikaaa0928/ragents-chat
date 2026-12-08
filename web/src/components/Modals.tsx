@@ -859,7 +859,7 @@ export const Modals: React.FC<ModalsProps> = ({
             <div className="flex items-center justify-between">
               <h3 className="text-base font-semibold flex items-center gap-2">
                 <Settings className="w-4 h-4 text-violet-500" />
-                <span>聊天室管家 (@Manager) 与全局默认设置</span>
+                <span>全局与 @Manager 默认设置</span>
               </h3>
               <div className="flex items-center gap-2">
                 {onRefreshModels && (

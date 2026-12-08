@@ -1,49 +1,49 @@
 @import "tailwindcss";
 
 :root {
-  --bg-sidebar: #f9f9f9;
+  --bg-sidebar: #f7f7f8;
   --bg-main: #ffffff;
-  --bg-surface: #f4f4f4;
-  --bg-surface-2: #ececec;
+  --bg-surface: #f3f4f6;
+  --bg-surface-2: #e7e8eb;
   --bg-elevated: #ffffff;
-  --bg-code: #f7f7f8;
-  --bg-hover: rgba(0, 0, 0, 0.045);
-  --bg-active: rgba(0, 0, 0, 0.075);
-  --bg-human: #f4f4f4;
+  --bg-code: #f6f7f9;
+  --bg-hover: rgba(15, 23, 42, 0.045);
+  --bg-active: rgba(15, 23, 42, 0.075);
+  --bg-human: #f3f4f6;
 
-  --text-primary: #0d0d0d;
-  --text-secondary: #5d5d5d;
-  --text-muted: #8f8f8f;
+  --text-primary: #0f172a;
+  --text-secondary: #525866;
+  --text-muted: #868e9c;
 
-  --border-subtle: rgba(0, 0, 0, 0.075);
-  --border-default: rgba(0, 0, 0, 0.12);
+  --border-subtle: rgba(15, 23, 42, 0.075);
+  --border-default: rgba(15, 23, 42, 0.13);
 
-  --btn-primary-bg: #0d0d0d;
+  --btn-primary-bg: #111827;
   --btn-primary-text: #ffffff;
-  --btn-primary-hover: #262626;
+  --btn-primary-hover: #1f2937;
 }
 
 [data-theme="dark"] {
-  --bg-sidebar: #171717;
-  --bg-main: #212121;
-  --bg-surface: #2f2f2f;
-  --bg-surface-2: #383838;
-  --bg-elevated: #262626;
-  --bg-code: #141414;
+  --bg-sidebar: #111113;
+  --bg-main: #18181b;
+  --bg-surface: #232326;
+  --bg-surface-2: #2d2d32;
+  --bg-elevated: #202023;
+  --bg-code: #121214;
   --bg-hover: rgba(255, 255, 255, 0.06);
   --bg-active: rgba(255, 255, 255, 0.11);
-  --bg-human: #2f2f2f;
+  --bg-human: #27272a;
 
-  --text-primary: #ececec;
-  --text-secondary: #b4b4b4;
-  --text-muted: #7a7a7a;
+  --text-primary: #f4f4f5;
+  --text-secondary: #a1a1aa;
+  --text-muted: #71717a;
 
   --border-subtle: rgba(255, 255, 255, 0.08);
-  --border-default: rgba(255, 255, 255, 0.14);
+  --border-default: rgba(255, 255, 255, 0.15);
 
-  --btn-primary-bg: #ffffff;
-  --btn-primary-text: #0d0d0d;
-  --btn-primary-hover: #e5e5e5;
+  --btn-primary-bg: #f4f4f5;
+  --btn-primary-text: #09090b;
+  --btn-primary-hover: #e4e4e7;
 }
 
 html,

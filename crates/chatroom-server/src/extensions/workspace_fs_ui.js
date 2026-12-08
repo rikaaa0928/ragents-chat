@@ -30,8 +30,11 @@ export async function mount(container, ctx) {
 
   container.innerHTML = `
     <div class="flex flex-col h-full text-xs text-[var(--text-primary)] select-text">
-      <!-- Header (52px) -->
-      <div class="h-[52px] px-3.5 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2 shrink-0 bg-[var(--bg-main)]">
+      <!-- Header (52px unless embedded inside unified workbench) -->
+      ${
+        ctx.embedded
+          ? ''
+          : `<div class="h-[52px] px-3.5 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2 shrink-0 bg-[var(--bg-main)]">
         <div class="flex items-center gap-1.5 min-w-0">
           <span>📁</span>
           <span class="font-semibold text-[13px] truncate">文件穿透 (${escapeHtml(room.name)})</span>
@@ -39,7 +42,8 @@ export async function mount(container, ctx) {
         <button id="fs-close-col" class="w-6 h-6 rounded-md flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer" title="隐藏文件竖列">
           ✕
         </button>
-      </div>
+      </div>`
+      }
 
       <!-- Zone Tabs (Pinned: Workspace vs Room Temp; Floating: Single Unified Directory) -->
       <div class="p-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] space-y-2 shrink-0">
@@ -81,7 +85,7 @@ export async function mount(container, ctx) {
     </div>
   `;
 
-  container.querySelector('#fs-close-col').addEventListener('click', () => ctx.close());
+  container.querySelector('#fs-close-col')?.addEventListener('click', () => ctx.close());
   const tabWs = container.querySelector('#fs-tab-ws');
   const tabTmp = container.querySelector('#fs-tab-tmp');
   const upBtn = container.querySelector('#fs-up-btn');

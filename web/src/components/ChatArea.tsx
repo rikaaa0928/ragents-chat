@@ -521,15 +521,22 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
             <MessageAttachmentsGrid attachments={attachments} />
           </div>
 
-          {/* Action & Collapsible Envelope Details Bar */}
-          <div className="pt-1 flex flex-wrap items-center gap-2">
+          {/* Quiet Action & Collapsible Envelope Details Bar (revealed cleanly on hover/focus or when active) */}
+          <div
+            className={`pt-0.5 flex flex-wrap items-center gap-1 transition-opacity ${
+              isMetaExpanded || isRawMode || isCopied
+                ? 'opacity-100'
+                : 'opacity-75 md:opacity-0 md:group-hover:opacity-100 focus-within:opacity-100'
+            }`}
+          >
             {m.sender_id && (
               <button
                 onClick={() => onInspectAgent(m.sender_id)}
-                className="px-2 py-0.5 rounded-md text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] bg-[var(--bg-surface)] hover:bg-[var(--bg-surface-2)] border border-[var(--border-subtle)] inline-flex items-center gap-1 cursor-pointer transition-colors"
+                className="px-2 py-0.5 rounded-md text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] inline-flex items-center gap-1 cursor-pointer transition-colors"
+                title="在右侧工作台透视该 Agent 的内部 Session"
               >
                 <Microscope className="w-3 h-3 text-emerald-500" />
-                <span>透视内部 Session</span>
+                <span>透视</span>
               </button>
             )}
 
@@ -576,13 +583,14 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
             <button
               onClick={() => onToggleMeta(m.msg_seq)}
               className="px-2 py-0.5 rounded-md text-[11px] text-[var(--text-muted)] hover:text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] inline-flex items-center gap-1 cursor-pointer transition-colors"
+              title="查看投递元数据"
             >
               {isWhisper ? (
                 <Lock className="w-3 h-3 text-violet-500" />
               ) : (
                 <Globe className="w-3 h-3" />
               )}
-              <span>投递元数据</span>
+              <span>元数据</span>
               {isMetaExpanded ? (
                 <ChevronUp className="w-3 h-3" />
               ) : (
@@ -1181,17 +1189,17 @@ const ChatComposer: React.FC<ChatComposerProps> = React.memo(
                   type="button"
                   disabled={!room || uploadingAttachments}
                   onClick={() => fileInputRef.current?.click()}
-                  className="px-2.5 py-1 rounded-full text-xs font-medium flex items-center gap-1 bg-[var(--bg-main)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-[var(--border-subtle)] transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
+                  className="px-2 py-1 rounded-full text-[11.5px] font-medium flex items-center gap-1 bg-[var(--bg-main)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-[var(--border-subtle)] transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
                   title="选择图片或文件（也可在输入框直接 Ctrl+V / Cmd+V 粘贴图片）。消息发出时自动上传到节点临时目录，并在消息中仅附带文件路径供 Agent 调用 view_image 查看"
                 >
                   <ImagePlus className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-                  <span>图片/文件</span>
+                  <span className="hidden sm:inline">文件</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => setMentionBarOpen(!mentionBarOpen)}
-                  className={`px-2.5 py-1 rounded-full text-xs font-medium flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  className={`px-2 py-1 rounded-full text-[11.5px] font-medium flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                     mentionBarOpen || selectedMentions.size > 0
                       ? 'bg-[var(--bg-main)] text-[var(--text-primary)] border border-[var(--border-subtle)]'
                       : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
@@ -1199,9 +1207,9 @@ const ChatComposer: React.FC<ChatComposerProps> = React.memo(
                   title="展开/收起 @点名唤醒栏（默认点名主导 Agent，也可取消或改选其他成员）"
                 >
                   <AtSign className="w-3.5 h-3.5 shrink-0" />
-                  <span className="max-w-[120px] truncate">
+                  <span className="max-w-[100px] truncate">
                     {selectedMentions.size === 1
-                      ? `点名 @${Array.from(selectedMentions)[0]}`
+                      ? Array.from(selectedMentions)[0]
                       : selectedMentions.size > 1
                       ? `点名 (${selectedMentions.size})`
                       : '点名'}
@@ -1216,7 +1224,7 @@ const ChatComposer: React.FC<ChatComposerProps> = React.memo(
                 <button
                   type="button"
                   onClick={() => setIsRealtimeMsg(!isRealtimeMsg)}
-                  className={`px-2.5 py-1 rounded-full text-xs font-medium flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0 border ${
+                  className={`px-2 py-1 rounded-full text-[11.5px] font-medium flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0 border ${
                     isRealtimeMsg
                       ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/35'
                       : 'bg-[var(--bg-main)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] border-[var(--border-subtle)]'
@@ -1230,19 +1238,19 @@ const ChatComposer: React.FC<ChatComposerProps> = React.memo(
                   {isRealtimeMsg ? (
                     <>
                       <Zap className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                      <span>实时消息</span>
+                      <span>实时</span>
                     </>
                   ) : (
                     <>
                       <Clock className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
-                      <span>非实时消息</span>
+                      <span>非实时</span>
                     </>
                   )}
                 </button>
 
                 <div
-                  className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--bg-main)] border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)] shrink-0"
-                  title="设置发送与换行快捷键模式"
+                  className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--bg-main)] border border-[var(--border-subtle)] text-[11.5px] text-[var(--text-secondary)] shrink-0"
+                  title="设置发送与换行快捷键模式（Enter 发送 / Shift+Enter 换行 或 Shift+Enter 发送 / Enter 换行）"
                 >
                   <Keyboard className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
                   <select
@@ -1250,24 +1258,21 @@ const ChatComposer: React.FC<ChatComposerProps> = React.memo(
                     onChange={(e) =>
                       onChangeSendShortcutMode(e.target.value as SendShortcutMode)
                     }
-                    className="bg-transparent border-0 outline-none text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer pr-1"
+                    className="bg-transparent border-0 outline-none text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer pr-0.5"
                   >
-                    <option value="enter_send">
-                      Enter 发送 / Shift+Enter 换行
-                    </option>
-                    <option value="shift_enter_send">
-                      Shift+Enter 发送 / Enter 换行
-                    </option>
+                    <option value="enter_send">Enter 发送</option>
+                    <option value="shift_enter_send">Shift+Enter 发送</option>
                   </select>
                 </div>
 
                 <button
                   type="button"
                   onClick={onOpenRecruitModal}
-                  className="px-2.5 py-1 rounded-full text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-main)] flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap shrink-0"
+                  className="px-2 py-1 rounded-full text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-main)] flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap shrink-0"
+                  title="让 @Manager 招募新专家加入聊天室"
                 >
                   <Sparkles className="w-3.5 h-3.5 text-violet-500 shrink-0" />
-                  <span className="hidden sm:inline">@Manager 招募专家</span>
+                  <span className="hidden sm:inline">招募</span>
                 </button>
               </div>
 

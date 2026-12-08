@@ -10,6 +10,7 @@ import {
 interface ExtensionSlotHostProps {
   contribution: UiContribution;
   slot: string;
+  embedded?: boolean;
   theme: 'light' | 'dark';
   principal: ChatPrincipal | null;
   room: Room | null;
@@ -25,6 +26,7 @@ interface ExtensionSlotHostProps {
 export const ExtensionSlotHost: React.FC<ExtensionSlotHostProps> = ({
   contribution,
   slot,
+  embedded = false,
   theme,
   principal,
   room,
@@ -50,6 +52,7 @@ export const ExtensionSlotHost: React.FC<ExtensionSlotHostProps> = ({
 
     const hostCtx = {
       slot,
+      embedded,
       theme,
       principal,
       room,
@@ -84,6 +87,7 @@ export const ExtensionSlotHost: React.FC<ExtensionSlotHostProps> = ({
     contribution.entry_url,
     contribution.plugin_id,
     slot,
+    embedded,
     room?.room_id,
     principal?.user_id,
   ]);

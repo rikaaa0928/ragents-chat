@@ -141,13 +141,13 @@ export const App: React.FC = () => {
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth < 768 : false
   );
-  const [activeExtRightColumnId, setActiveExtRightColumnId] = useState<string | null>(null);
   const [activeExtModal, setActiveExtModal] = useState<UiContribution | null>(null);
-  const [flowColumnOpen, setFlowColumnOpen] = useState(false);
-  const [rosterColumnOpen, setRosterColumnOpen] = useState(false);
-  const [inspectorColumnOpen, setInspectorColumnOpen] = useState(false);
+  const [workbenchOpen, setWorkbenchOpen] = useState(false);
+  const [workbenchTab, setWorkbenchTab] = useState<string>('inspector');
   const [activeModal, setActiveModal] = useState<ActiveModalType>(null);
   const [createRoomPreset, setCreateRoomPreset] = useState<CreateRoomPreset | null>(null);
+
+  const inspectorColumnOpen = workbenchOpen && workbenchTab === 'inspector';
 
   // Track dynamic visualViewport height on mobile browsers so bottom navigation bars / keyboards never obscure the bottom composer
   useEffect(() => {
@@ -254,6 +254,8 @@ export const App: React.FC = () => {
   const inspectedAgentIdRef = useRef<string | null>(null);
   const inspectedSessionIdRef = useRef<string | null>(null);
   const inspectorColumnOpenRef = useRef<boolean>(inspectorColumnOpen);
+  const workbenchOpenRef = useRef<boolean>(workbenchOpen);
+  const workbenchTabRef = useRef<string>(workbenchTab);
 
   useEffect(() => {
     currentRoomIdRef.current = currentRoomId;
@@ -301,6 +303,14 @@ export const App: React.FC = () => {
   useEffect(() => {
     inspectorColumnOpenRef.current = inspectorColumnOpen;
   }, [inspectorColumnOpen]);
+
+  useEffect(() => {
+    workbenchOpenRef.current = workbenchOpen;
+  }, [workbenchOpen]);
+
+  useEffect(() => {
+    workbenchTabRef.current = workbenchTab;
+  }, [workbenchTab]);
 
   const apiFetch = useCallback(
     async (path: string, options: RequestInit = {}) => {
@@ -910,7 +920,8 @@ export const App: React.FC = () => {
             inspectedSessionIdRef.current = null;
             setInspectedAgentId(ev.agent_id);
             setInspectedSessionId(null);
-            setInspectorColumnOpen(true);
+            setWorkbenchTab('inspector');
+            setWorkbenchOpen(true);
             refreshInspectorSnapshot(ev.agent_id, null, false);
           } else if (ev.type === 'agent_activity') {
             setAgentActivities((prev) => {
@@ -1074,11 +1085,9 @@ export const App: React.FC = () => {
       if (autoOpenPane) {
         if (isMobileViewport()) {
           setSidebarCollapsed(true);
-          setActiveExtRightColumnId(null);
-          setFlowColumnOpen(false);
-          setRosterColumnOpen(false);
         }
-        setInspectorColumnOpen(true);
+        setWorkbenchTab('inspector');
+        setWorkbenchOpen(true);
       }
       if (sameSelection && inspectorColumnOpenRef.current) {
         await refreshInspectorSnapshot(agentId, nextSessionId);
@@ -1233,12 +1242,25 @@ export const App: React.FC = () => {
 
   const handleOpenRecruitModal = useCallback(() => setActiveModal('recruit'), []);
 
-  const handleCloseFlowColumn = useCallback(() => setFlowColumnOpen(false), []);
-  const handleCloseRosterColumn = useCallback(() => setRosterColumnOpen(false), []);
-  const handleCloseInspectorColumn = useCallback(
-    () => setInspectorColumnOpen(false),
-    []
-  );
+  const handleCloseWorkbench = useCallback(() => setWorkbenchOpen(false), []);
+  const handleSelectWorkbenchTab = useCallback((tabId: string) => {
+    if (isMobileViewport()) {
+      setSidebarCollapsed(true);
+    }
+    setWorkbenchTab(tabId);
+    setWorkbenchOpen(true);
+  }, []);
+  const handleToggleWorkbenchTab = useCallback((tabId: string) => {
+    if (workbenchOpenRef.current && workbenchTabRef.current === tabId) {
+      setWorkbenchOpen(false);
+      return;
+    }
+    if (isMobileViewport()) {
+      setSidebarCollapsed(true);
+    }
+    setWorkbenchTab(tabId);
+    setWorkbenchOpen(true);
+  }, []);
 
   const handleOpenAddAgentModal = useCallback(async () => {
     await refreshAvailableModels();
@@ -1589,27 +1611,19 @@ export const App: React.FC = () => {
     setCurrentDetail((prev) => (prev ? { ...prev, room: updated } : null));
   };
 
-  const anyMobileDrawerOpen =
-    !sidebarCollapsed ||
-    Boolean(activeExtRightColumnId) ||
-    flowColumnOpen ||
-    rosterColumnOpen ||
-    inspectorColumnOpen;
+  const anyMobileDrawerOpen = !sidebarCollapsed || workbenchOpen;
 
   return (
     <div
       style={{ height: 'var(--app-height, 100dvh)' }}
       className="relative flex w-full overflow-hidden bg-[var(--bg-main)] text-[var(--text-primary)]"
     >
-      {/* Mobile Backdrop Overlay when Sidebar or Right Sheet is open */}
+      {/* Mobile Backdrop Overlay when Sidebar or Right Workbench Sheet is open */}
       {anyMobileDrawerOpen && (
         <div
           onClick={() => {
             setSidebarCollapsed(true);
-            setActiveExtRightColumnId(null);
-            setFlowColumnOpen(false);
-            setRosterColumnOpen(false);
-            setInspectorColumnOpen(false);
+            setWorkbenchOpen(false);
           }}
           className="fixed inset-0 z-30 bg-black/45 backdrop-blur-[1px] md:hidden"
         />
@@ -1673,10 +1687,7 @@ export const App: React.FC = () => {
           sidebarCollapsed={sidebarCollapsed}
           onToggleSidebar={() => {
             if (isMobileViewport()) {
-              setActiveExtRightColumnId(null);
-              setFlowColumnOpen(false);
-              setRosterColumnOpen(false);
-              setInspectorColumnOpen(false);
+              setWorkbenchOpen(false);
             }
             setSidebarCollapsed(false);
           }}
@@ -1699,46 +1710,9 @@ export const App: React.FC = () => {
           rightColumnContributions={(extManifest?.contributions || []).filter(
             (c) => c.slot === 'room.right_column'
           )}
-          activeExtRightColumnId={activeExtRightColumnId}
-          onToggleExtRightColumn={(id) => {
-            if (isMobileViewport() && activeExtRightColumnId !== id) {
-              setSidebarCollapsed(true);
-              setFlowColumnOpen(false);
-              setRosterColumnOpen(false);
-              setInspectorColumnOpen(false);
-            }
-            setActiveExtRightColumnId((prev) => (prev === id ? null : id));
-          }}
-          flowColumnOpen={flowColumnOpen}
-          onToggleFlowColumn={() => {
-            if (isMobileViewport() && !flowColumnOpen) {
-              setSidebarCollapsed(true);
-              setActiveExtRightColumnId(null);
-              setRosterColumnOpen(false);
-              setInspectorColumnOpen(false);
-            }
-            setFlowColumnOpen(!flowColumnOpen);
-          }}
-          rosterColumnOpen={rosterColumnOpen}
-          onToggleRosterColumn={() => {
-            if (isMobileViewport() && !rosterColumnOpen) {
-              setSidebarCollapsed(true);
-              setActiveExtRightColumnId(null);
-              setFlowColumnOpen(false);
-              setInspectorColumnOpen(false);
-            }
-            setRosterColumnOpen(!rosterColumnOpen);
-          }}
-          inspectorColumnOpen={inspectorColumnOpen}
-          onToggleInspectorColumn={() => {
-            if (isMobileViewport() && !inspectorColumnOpen) {
-              setSidebarCollapsed(true);
-              setActiveExtRightColumnId(null);
-              setFlowColumnOpen(false);
-              setRosterColumnOpen(false);
-            }
-            setInspectorColumnOpen(!inspectorColumnOpen);
-          }}
+          workbenchOpen={workbenchOpen}
+          workbenchTab={workbenchTab}
+          onToggleWorkbenchTab={handleToggleWorkbenchTab}
           onUpdateRoomControls={handleUpdateRoomControls}
           onMutateRoomPrompts={handleMutateRoomPrompts}
           pendingPool={currentDetail?.pending_pool || null}
@@ -1827,49 +1801,27 @@ export const App: React.FC = () => {
         />
       </main>
 
-      {/* 2b. Pluggable Extension Right-Side Vertical Column (e.g. 📁 文件穿透) */}
-      {activeExtRightColumnId &&
-        (() => {
-          const contrib = (extManifest?.contributions || []).find(
-            (c) => c.id === activeExtRightColumnId
-          );
-          if (!contrib) return null;
-          return (
-            <aside className="fixed inset-y-0 right-0 z-40 w-full sm:w-[360px] md:relative md:inset-auto md:z-auto md:w-[360px] shrink-0 h-full border-l border-[var(--border-subtle)] bg-[var(--bg-sidebar)] flex flex-col overflow-hidden pb-[calc(2rem+env(safe-area-inset-bottom,0px))] md:pb-0 shadow-2xl md:shadow-none">
-              <ExtensionSlotHost
-                contribution={contrib}
-                slot="room.right_column"
-                theme={theme}
-                principal={principal}
-                room={currentDetail?.room || null}
-                agents={currentDetail?.agents || []}
-                clusterNodes={clusterNodes}
-                apiFetch={apiFetch}
-                onInsertComposerText={(text) => {
-                  setRestoredDraft({ text, seq: Date.now() });
-                  if (isMobileViewport()) {
-                    setActiveExtRightColumnId(null);
-                  }
-                }}
-                onAuthSuccess={async () => {}}
-                onShowError={(msg) =>
-                  pushApiError('EXT', contrib.plugin_id, 'EXT_ERR', msg)
-                }
-                onClose={() => setActiveExtRightColumnId(null)}
-              />
-            </aside>
-          );
-        })()}
-
-      {/* 3. Right Three Independent Vertical Columns (流程轨迹竖列 + 群成员竖列 + 具体 Agent 透视竖列) */}
+      {/* 3. Unified Right Workbench (透视 / 成员 / 轨迹 / 扩展文件) */}
       <RightInspectorPane
-        flowColumnOpen={flowColumnOpen}
-        onCloseFlowColumn={handleCloseFlowColumn}
+        workbenchOpen={workbenchOpen}
+        workbenchTab={workbenchTab}
+        onSelectWorkbenchTab={handleSelectWorkbenchTab}
+        onCloseWorkbench={handleCloseWorkbench}
+        rightColumnContributions={(extManifest?.contributions || []).filter(
+          (c) => c.slot === 'room.right_column'
+        )}
+        theme={theme}
+        principal={principal}
+        clusterNodes={clusterNodes}
+        apiFetch={apiFetch}
+        onInsertComposerText={(text) => {
+          setRestoredDraft({ text, seq: Date.now() });
+          if (isMobileViewport()) {
+            setWorkbenchOpen(false);
+          }
+        }}
+        onShowError={(msg) => pushApiError('EXT', 'right_workbench', 'EXT_ERR', msg)}
         flowLogs={currentDetail?.flow_logs || []}
-        rosterColumnOpen={rosterColumnOpen}
-        onCloseRosterColumn={handleCloseRosterColumn}
-        inspectorColumnOpen={inspectorColumnOpen}
-        onCloseInspectorColumn={handleCloseInspectorColumn}
         room={currentDetail?.room || null}
         managerAgent={currentDetail?.manager_agent || null}
         agents={currentDetail?.agents || []}

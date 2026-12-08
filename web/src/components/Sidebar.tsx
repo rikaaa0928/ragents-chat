@@ -50,11 +50,33 @@ interface RoomGroup {
   isFloating: boolean;
   nodeId: string | null;
   workspacePath: string | null;
+  folderName: string;
+  parentPath: string | null;
   displayTitle: string;
   displaySubPath: string | null;
   isOnline: boolean;
   latestTimestamp: number;
   rooms: RoomListItem[];
+}
+
+function splitWorkspaceFolder(normPath: string): {
+  folderName: string;
+  parentPath: string | null;
+} {
+  if (!normPath || normPath === '/') {
+    return { folderName: '/', parentPath: null };
+  }
+  const idx = normPath.lastIndexOf('/');
+  if (idx <= 0) {
+    return {
+      folderName: idx === 0 ? normPath.slice(1) || '/' : normPath,
+      parentPath: idx === 0 ? '/' : null,
+    };
+  }
+  return {
+    folderName: normPath.slice(idx + 1) || normPath,
+    parentPath: normPath.slice(0, idx) || '/',
+  };
 }
 
 const MAX_VISIBLE_ROOMS_PER_GROUP = 5;
@@ -124,6 +146,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
             isFloating: true,
             nodeId: null,
             workspacePath: null,
+            folderName: '浮动聊天室',
+            parentPath: null,
             displayTitle: '浮动聊天室',
             displaySubPath: 'Floating',
             isOnline: true,
@@ -140,11 +164,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
         if (!grp) {
           const nodeObj = clusterNodes.find((n) => n.metadata.id === rawNodeId);
           const isOnline = Boolean(nodeObj && nodeObj.status.phase === 'ready');
+          const { folderName, parentPath } = splitWorkspaceFolder(normPath);
           grp = {
             key,
             isFloating: false,
             nodeId: rawNodeId,
             workspacePath: normPath,
+            folderName,
+            parentPath,
             displayTitle: `${rawNodeId}:${normPath}`,
             displaySubPath: normPath,
             isOnline,
@@ -272,7 +299,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         !group.isOnline ? 'opacity-65' : ''
                       }`}
                     >
-                      {/* Level 1 Header: node:path or Floating */}
+                      {/* Level 1 Header: prominent folder basename + subtle node · parentPath */}
                       <div
                         onClick={() => toggleGroupCollapse(group.key)}
                         title={
@@ -280,18 +307,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
                             ? '浮动聊天室 (不固定绑定节点与目录)'
                             : `${group.displayTitle}${group.isOnline ? ' (节点在线)' : ' (节点离线)'}`
                         }
-                        className="group/hdr flex items-center justify-between gap-1 px-2 py-1.5 rounded-lg hover:bg-[var(--bg-hover)] cursor-pointer text-[var(--text-secondary)] transition-colors"
+                        className="group/hdr flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-lg hover:bg-[var(--bg-hover)] cursor-pointer text-[var(--text-secondary)] transition-colors"
                       >
-                        <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                        <div className="flex items-start gap-1.5 min-w-0 flex-1">
                           {isGroupCollapsed ? (
-                            <ChevronRight className="w-3.5 h-3.5 shrink-0 text-[var(--text-muted)]" />
+                            <ChevronRight className="w-3.5 h-3.5 mt-0.5 shrink-0 text-[var(--text-muted)]" />
                           ) : (
-                            <ChevronDown className="w-3.5 h-3.5 shrink-0 text-[var(--text-muted)]" />
+                            <ChevronDown className="w-3.5 h-3.5 mt-0.5 shrink-0 text-[var(--text-muted)]" />
                           )}
                           {group.isFloating ? (
-                            <Globe className="w-3.5 h-3.5 shrink-0 text-amber-500" />
+                            <Globe className="w-3.5 h-3.5 mt-0.5 shrink-0 text-amber-500" />
                           ) : (
-                            <span className="relative shrink-0 flex items-center">
+                            <span className="relative mt-0.5 shrink-0 flex items-center">
                               <FolderGit2
                                 className={`w-3.5 h-3.5 ${
                                   group.isOnline
@@ -306,14 +333,25 @@ export const Sidebar: React.FC<SidebarProps> = ({
                               />
                             </span>
                           )}
-                          <span className="font-mono-code text-[11.5px] font-semibold text-[var(--text-primary)] truncate">
-                            {group.displayTitle}
-                          </span>
-                          {!group.isOnline && (
-                            <span className="shrink-0 text-[9.5px] px-1 py-0.2 rounded bg-rose-500/15 text-rose-500 font-medium">
-                              离线
-                            </span>
-                          )}
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="text-[12px] font-semibold text-[var(--text-primary)] truncate">
+                                {group.folderName}
+                              </span>
+                              {!group.isOnline && (
+                                <span className="shrink-0 text-[9.5px] px-1 py-0.2 rounded bg-rose-500/15 text-rose-500 font-medium">
+                                  离线
+                                </span>
+                              )}
+                            </div>
+                            <div className="font-mono-code text-[10px] text-[var(--text-muted)] truncate">
+                              {group.isFloating
+                                ? 'Floating · 浮动空间'
+                                : `${group.nodeId || ''}${
+                                    group.parentPath ? ` · ${group.parentPath}` : ''
+                                  }`}
+                            </div>
+                          </div>
                         </div>
 
                         <div className="flex items-center gap-1 shrink-0">
@@ -583,10 +621,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
           {(!principal || principal.is_admin) && (
             <button
               onClick={onOpenManagerSettings}
+              title="全局默认模型、集群节点、快捷键与 @Manager 管家设置"
               className="flex-1 px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
             >
               <Settings className="w-3.5 h-3.5" />
-              <span>@Manager 设置</span>
+              <span>全局设置</span>
             </button>
           )}
 
