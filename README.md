@@ -69,4 +69,4 @@ docker compose up -d
 
 - **[领域设计与策略调优记录 (docs/DESIGN.zh-CN.md)](./docs/DESIGN.zh-CN.md)**：房间与窥屏状态机、`@Manager` 单点交接规则及多智能体协作调优日志。
 - **[模块与接口文档 (docs/interfaces/README.md)](./docs/interfaces/README.md)**：`chatroom-server` 扩展网关、前端动态槽位、HTTP/SSE 接口、WASM 回调及与 `ragents` 基座交互契约。
-- **开发守则与联调流程**：见工作区根目录 `../AGENTS.md`。
+- **[开发守则与联调流程 (docs/AGENTS.md)](./docs/AGENTS.md)**：三方贡献者可复制为本仓根目录 `AGENTS.md` 供自己的 Coding Agent 参考（根目录 `/AGENTS.md` 已加入 `.gitignore`，不会误提交）。
