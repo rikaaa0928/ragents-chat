@@ -3872,7 +3872,7 @@ impl RoomCoordinator {
             .list_agent_schedules(&agent.agent_id)
             .unwrap_or_default();
 
-        // Priority tier: 0 = @Manager message (highest), 1 = realtime, 2 = blocking/pending
+        // Priority tier: 0 = realtime (@mention with is_realtime or Realtime schedule), 1 = pending
         #[derive(Debug, Clone)]
         struct RoomCandidate {
             room_id: String,
@@ -3912,19 +3912,11 @@ impl RoomCoordinator {
                 continue;
             }
 
-            let mut tier = 2u8;
-            if mention_msgs
-                .iter()
-                .any(|msg| msg.sender_kind == SenderKind::Manager)
-            {
-                tier = 0;
-            } else if mention_msgs.iter().any(|msg| msg.is_realtime)
+            let is_realtime_cand = mention_msgs.iter().any(|msg| msg.is_realtime)
                 || due_sched
                     .map(|s| s.delivery_mode == ScheduleDeliveryMode::Realtime)
-                    .unwrap_or(false)
-            {
-                tier = 1;
-            }
+                    .unwrap_or(false);
+            let tier = if is_realtime_cand { 0u8 } else { 1u8 };
 
             let earliest_msg_ts = mention_msgs
                 .iter()

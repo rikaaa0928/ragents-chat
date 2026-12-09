@@ -4950,28 +4950,11 @@ async fn test_free_agent_cross_room_priority_order_e2e() {
         )
         .unwrap();
 
-    // Release lock -> Tier 1 (@Manager) must win over Tier 2 (realtime) & Tier 3 (pending)!
+    // Release lock -> Tier 1 (realtime) must beat both @Manager non-realtime & PendingRoom!
     let released = coordinator.release_agent_lock(&rover_id, false).await.unwrap();
-    let mut picked_manager_room = false;
-    for _ in 0..40 {
-        if let Some(ag) = chat_store.get_agent(&released.agent_id).unwrap() {
-            if ag.active_room_id.as_deref() == Some(r_manager.room.room_id.as_str()) {
-                picked_manager_room = true;
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(picked_manager_room, "Free dispatch must pick Tier 1 (@Manager) first");
-
-    // Simulate active turn completion & release lock -> Tier 2 (realtime) must beat Tier 3 (pending even with 2 unread)!
-    chat_store
-        .update_agent_runtime_state(&rover_id, AgentRuntimeState::Idle, None)
-        .unwrap();
-    coordinator.release_agent_lock(&rover_id, false).await.unwrap();
     let mut picked_realtime_room = false;
     for _ in 0..40 {
-        if let Some(ag) = chat_store.get_agent(&rover_id).unwrap() {
+        if let Some(ag) = chat_store.get_agent(&released.agent_id).unwrap() {
             if ag.active_room_id.as_deref() == Some(r_realtime.room.room_id.as_str()) {
                 picked_realtime_room = true;
                 break;
@@ -4979,9 +4962,12 @@ async fn test_free_agent_cross_room_priority_order_e2e() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(picked_realtime_room, "Free dispatch must pick Tier 2 (realtime) over Tier 3 (pending)");
+    assert!(
+        picked_realtime_room,
+        "Free dispatch must pick realtime ahead of non-realtime @Manager and pending"
+    );
 
-    // Simulate active turn completion & release lock -> Tier 3 (pending) picks PendingRoom!
+    // Simulate active turn completion & release lock -> PendingRoom (2 unread) must beat ManagerRoom (1 unread, no @Manager boost)!
     chat_store
         .update_agent_runtime_state(&rover_id, AgentRuntimeState::Idle, None)
         .unwrap();
@@ -4996,7 +4982,30 @@ async fn test_free_agent_cross_room_priority_order_e2e() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(picked_pending_room, "Free dispatch must pick remaining Tier 3 (pending) room");
+    assert!(
+        picked_pending_room,
+        "Free dispatch must pick PendingRoom (2 unread) ahead of ManagerRoom (1 unread, no @Manager priority)"
+    );
+
+    // Simulate active turn completion & release lock -> remaining ManagerRoom is picked last!
+    chat_store
+        .update_agent_runtime_state(&rover_id, AgentRuntimeState::Idle, None)
+        .unwrap();
+    coordinator.release_agent_lock(&rover_id, false).await.unwrap();
+    let mut picked_manager_room = false;
+    for _ in 0..40 {
+        if let Some(ag) = chat_store.get_agent(&rover_id).unwrap() {
+            if ag.active_room_id.as_deref() == Some(r_manager.room.room_id.as_str()) {
+                picked_manager_room = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        picked_manager_room,
+        "Free dispatch must pick remaining ManagerRoom"
+    );
 
     cancel.cancel();
 }
