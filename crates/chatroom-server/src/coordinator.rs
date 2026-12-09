@@ -1000,6 +1000,21 @@ impl RoomCoordinator {
                 scope_label: "内置默认 · Session临时目录".to_string(),
                 can_delete: false,
             });
+            if let Some(s) = session {
+                for anc_sid in s.status.ancestor_session_ids.iter().take(3) {
+                    if anc_sid.as_str() == sess_id_str {
+                        continue;
+                    }
+                    rules.push(PermissionRuleEntry {
+                        category: cat.to_string(),
+                        list_kind: "allow".to_string(),
+                        rule: format!("$TMPDIR (sessions/{anc_sid})"),
+                        scope: "builtin".to_string(),
+                        scope_label: "内置默认 · 历史Session临时目录 (最近3代)".to_string(),
+                        can_delete: false,
+                    });
+                }
+            }
         }
 
         if let Some(ref n) = node {

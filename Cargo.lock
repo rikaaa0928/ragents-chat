@@ -1871,7 +1871,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 [[package]]
 name = "ragents-apiserver"
 version = "0.1.0"
-source = "git+https://github.com/rikaaa0928/ragents.git?branch=main#2fb7fed846880110cbd0d80ecd7a7287426f5c6f"
+source = "git+https://github.com/rikaaa0928/ragents.git?branch=main#b50210840cf506da2f9339d6ea22de54c6a91a23"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1894,7 +1894,7 @@ dependencies = [
 [[package]]
 name = "ragents-client"
 version = "0.1.0"
-source = "git+https://github.com/rikaaa0928/ragents.git?branch=main#2fb7fed846880110cbd0d80ecd7a7287426f5c6f"
+source = "git+https://github.com/rikaaa0928/ragents.git?branch=main#b50210840cf506da2f9339d6ea22de54c6a91a23"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1919,7 +1919,7 @@ dependencies = [
 [[package]]
 name = "ragents-core"
 version = "0.1.0"
-source = "git+https://github.com/rikaaa0928/ragents.git?branch=main#2fb7fed846880110cbd0d80ecd7a7287426f5c6f"
+source = "git+https://github.com/rikaaa0928/ragents.git?branch=main#b50210840cf506da2f9339d6ea22de54c6a91a23"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1948,7 +1948,7 @@ dependencies = [
 [[package]]
 name = "ragents-daemon"
 version = "0.1.0"
-source = "git+https://github.com/rikaaa0928/ragents.git?branch=main#2fb7fed846880110cbd0d80ecd7a7287426f5c6f"
+source = "git+https://github.com/rikaaa0928/ragents.git?branch=main#b50210840cf506da2f9339d6ea22de54c6a91a23"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1973,7 +1973,7 @@ dependencies = [
 [[package]]
 name = "ragents-protocol"
 version = "0.1.0"
-source = "git+https://github.com/rikaaa0928/ragents.git?branch=main#2fb7fed846880110cbd0d80ecd7a7287426f5c6f"
+source = "git+https://github.com/rikaaa0928/ragents.git?branch=main#b50210840cf506da2f9339d6ea22de54c6a91a23"
 dependencies = [
  "chrono",
  "openresponses-rust",
