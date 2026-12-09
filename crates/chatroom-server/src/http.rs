@@ -1334,13 +1334,15 @@ async fn handle_get_inspector(
         SchedulingMode::Pinned { node_id, .. } => Some(node_id.clone()),
         SchedulingMode::Floating { .. } => None,
     };
-    let background_processes = bg_procs_res.unwrap_or_else(|e| ListSessionProcessesResponse {
-        session_id: selected_session_id.clone(),
-        node_id: pinned_node_id,
-        node_online: false,
-        processes: Vec::new(),
-        error: Some(e.to_string()),
-    });
+    let background_processes = filter_running_processes(bg_procs_res.unwrap_or_else(|e| {
+        ListSessionProcessesResponse {
+            session_id: selected_session_id.clone(),
+            node_id: pinned_node_id,
+            node_online: false,
+            processes: Vec::new(),
+            error: Some(e.to_string()),
+        }
+    }));
 
     let mut pending_permissions = Vec::new();
     if let Some(ref act_id) = agent.active_activation_id {
@@ -1595,6 +1597,14 @@ async fn handle_get_agent_queues(
     ))
 }
 
+fn filter_running_processes(
+    mut resp: ListSessionProcessesResponse,
+) -> ListSessionProcessesResponse {
+    resp.processes
+        .retain(|p| p.phase == ManagedProcessPhase::Running);
+    resp
+}
+
 async fn handle_get_agent_processes(
     State(state): State<ChatServerState>,
     headers: HeaderMap,
@@ -1614,7 +1624,7 @@ async fn handle_get_agent_processes(
         .list_session_processes(&target_session_id)
         .await
         .map_err(|e| ChatApiError::Http(StatusCode::BAD_GATEWAY, e.to_string()))?;
-    Ok(Json(resp))
+    Ok(Json(filter_running_processes(resp)))
 }
 
 async fn handle_stop_agent_process(
@@ -1673,18 +1683,20 @@ async fn handle_stop_agent_process(
         SchedulingMode::Pinned { node_id, .. } => Some(node_id.clone()),
         SchedulingMode::Floating { .. } => None,
     };
-    let background_processes = state
-        .coordinator
-        .ragents_client
-        .list_session_processes(&target_session_id)
-        .await
-        .unwrap_or_else(|e| ListSessionProcessesResponse {
-            session_id: target_session_id,
-            node_id: pinned_node_id,
-            node_online: false,
-            processes: Vec::new(),
-            error: Some(e.to_string()),
-        });
+    let background_processes = filter_running_processes(
+        state
+            .coordinator
+            .ragents_client
+            .list_session_processes(&target_session_id)
+            .await
+            .unwrap_or_else(|e| ListSessionProcessesResponse {
+                session_id: target_session_id,
+                node_id: pinned_node_id,
+                node_online: false,
+                processes: Vec::new(),
+                error: Some(e.to_string()),
+            }),
+    );
 
     Ok(Json(StopAgentProcessResponse {
         stop_result,

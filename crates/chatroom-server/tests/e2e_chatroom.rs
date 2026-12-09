@@ -3172,11 +3172,22 @@ async fn test_agent_inspector_background_processes_list_and_manual_stop() {
         stop_resp.stop_result.process.as_ref().map(|p| p.phase),
         Some(ManagedProcessPhase::Killed)
     );
-    assert_eq!(stop_resp.background_processes.processes.len(), 1);
-    assert_eq!(
-        stop_resp.background_processes.processes[0].phase,
-        ManagedProcessPhase::Killed
+    assert!(
+        stop_resp.background_processes.processes.is_empty(),
+        "completed/killed processes must be omitted from running-only list: {:?}",
+        stop_resp.background_processes.processes
     );
+
+    let inspector_after: InspectorResponse = http
+        .get(format!("{chat_base}/api/v1/agents/{agent_id}/inspector"))
+        .bearer_auth(chat_auth_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(inspector_after.background_processes.processes.is_empty());
 
     // 4. Flow log records manual stop
     let detail_after: RoomDetailResponse = http

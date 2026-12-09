@@ -487,6 +487,26 @@ const ChatMessageRow: React.FC<ChatMessageRowProps> = React.memo(
               </span>
             ))}
 
+            {/* Agent-to-Agent Delivery Mode Badge (Realtime vs Blocking/Pending) */}
+            {mentions.some((tag) => String(tag).toLowerCase() !== 'human') &&
+              (m.is_realtime ? (
+                <span
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-400 font-medium text-[10.5px]"
+                  title="实时投递 (Realtime)：在目标 Agent 运行间隙即时插入"
+                >
+                  <Zap className="w-2.5 h-2.5" />
+                  <span>实时</span>
+                </span>
+              ) : (
+                <span
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded-full bg-[var(--bg-surface)] text-[var(--text-muted)] font-medium text-[10.5px]"
+                  title="阻塞排队 (Pending)：等待目标 Agent 当前回合结束后作为独立回合执行"
+                >
+                  <Clock className="w-2.5 h-2.5" />
+                  <span>阻塞</span>
+                </span>
+              ))}
+
             {/* Whisper Badge */}
             {isWhisper && (
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-violet-500/15 text-violet-600 dark:text-violet-300 text-[11px] font-medium">

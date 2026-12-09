@@ -823,20 +823,15 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
   const pdQueuedCount = pendingQueue.length;
 
   const bgProcessInfo = inspector?.background_processes || null;
-  const sortedBgProcesses: ManagedProcessInfo[] = useMemo(() => {
+  const runningBgProcesses: ManagedProcessInfo[] = useMemo(() => {
     const list = bgProcessInfo?.processes || [];
-    return [...list].sort((a, b) => {
-      const aRunning = a.phase === 'running' ? 1 : 0;
-      const bRunning = b.phase === 'running' ? 1 : 0;
-      if (aRunning !== bRunning) return bRunning - aRunning;
-      return String(b.started_at || '').localeCompare(String(a.started_at || ''));
-    });
+    return list
+      .filter((p) => p.phase === 'running')
+      .sort((a, b) =>
+        String(b.started_at || '').localeCompare(String(a.started_at || ''))
+      );
   }, [bgProcessInfo]);
-  const runningBgCount = useMemo(
-    () => sortedBgProcesses.filter((p) => p.phase === 'running').length,
-    [sortedBgProcesses]
-  );
-  const finishedBgCount = sortedBgProcesses.length - runningBgCount;
+  const runningBgCount = runningBgProcesses.length;
 
   useEffect(() => {
     const now = Date.now();
@@ -2765,9 +2760,7 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
                           }`}
                         />
                         <span>
-                          {runningBgCount > 0
-                            ? `进程 ${runningBgCount} 运行`
-                            : `进程 ${sortedBgProcesses.length}`}
+                          {runningBgCount > 0 ? `进程 ${runningBgCount} 运行` : '进程 0'}
                         </span>
                       </button>
                     </div>
@@ -3014,7 +3007,7 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
                           <div className="px-2.5 py-1.5 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2">
                             <div className="flex items-center gap-1.5 min-w-0">
                               <span className="font-semibold text-[var(--text-primary)] text-[11px]">
-                                后台进程 ({runningBgCount} 运行 / {finishedBgCount} 已结束)
+                                运行中后台进程 ({runningBgCount})
                               </span>
                               {bgProcessInfo && !bgProcessInfo.node_online && (
                                 <span className="px-1.5 py-0 rounded-full text-[9.5px] font-medium bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/35">
@@ -3055,25 +3048,22 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
                                 {bgProcessInfo.error}
                               </div>
                             )}
-                            {sortedBgProcesses.length === 0 ? (
+                            {runningBgProcesses.length === 0 ? (
                               <div className="py-2 text-center text-[10.5px] text-[var(--text-muted)]">
                                 {bgProcessInfo && !bgProcessInfo.node_online
                                   ? '节点离线，无法获取实时后台进程列表'
-                                  : '当前会话暂无后台进程记录'}
+                                  : '当前会话暂无运行中的后台进程'}
                               </div>
                             ) : (
-                              sortedBgProcesses.map((proc) => {
-                                const isRunning = proc.phase === 'running';
+                              runningBgProcesses.map((proc) => {
                                 const isStopping = Boolean(
                                   stoppingProcessIds[proc.process_id]
                                 );
-                                const displayDurationMs = isRunning
-                                  ? Math.max(
-                                      0,
-                                      (proc.duration_ms || 0) +
-                                        Math.max(0, bgTickNowMs - bgSnapshotAtMs)
-                                    )
-                                  : proc.duration_ms || 0;
+                                const displayDurationMs = Math.max(
+                                  0,
+                                  (proc.duration_ms || 0) +
+                                    Math.max(0, bgTickNowMs - bgSnapshotAtMs)
+                                );
                                 const startedShort = proc.started_at
                                   ? new Date(proc.started_at).toLocaleTimeString([], {
                                       hour12: false,
@@ -3082,46 +3072,18 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
                                       second: '2-digit',
                                     })
                                   : '';
-                                const phaseBadge =
-                                  proc.phase === 'running'
-                                    ? {
-                                        text: '运行中',
-                                        cls: 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/35',
-                                      }
-                                    : proc.phase === 'killed'
-                                    ? {
-                                        text: '已停止',
-                                        cls: 'bg-red-500/12 text-red-600 dark:text-red-400 border-red-500/30',
-                                      }
-                                    : proc.phase === 'timed_out'
-                                    ? {
-                                        text: '超时',
-                                        cls: 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/35',
-                                      }
-                                    : {
-                                        text: `已退出 (${proc.exit_code ?? 0})`,
-                                        cls: 'bg-[var(--bg-surface)] text-[var(--text-secondary)] border-[var(--border-subtle)]',
-                                      };
                                 const copyKey = `bgproc:${proc.process_id}`;
 
                                 return (
                                   <div
                                     key={proc.process_id}
-                                    className={`p-2 rounded-lg border text-[10.5px] space-y-1 ${
-                                      isRunning
-                                        ? 'bg-emerald-500/8 border-emerald-500/35'
-                                        : 'bg-[var(--bg-surface)] border-[var(--border-subtle)]'
-                                    }`}
+                                    className="p-2 rounded-lg border text-[10.5px] space-y-1 bg-emerald-500/8 border-emerald-500/35"
                                   >
                                     <div className="flex items-center justify-between gap-1.5">
                                       <div className="flex items-center gap-1 flex-wrap min-w-0">
-                                        <span
-                                          className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full text-[9.5px] font-semibold border ${phaseBadge.cls}`}
-                                        >
-                                          {isRunning && (
-                                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-ping" />
-                                          )}
-                                          <span>{phaseBadge.text}</span>
+                                        <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full text-[9.5px] font-semibold border bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/35">
+                                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-ping" />
+                                          <span>运行中</span>
                                         </span>
                                         <span
                                           className={`px-1.5 py-0.2 rounded text-[9.5px] font-medium ${
@@ -3158,7 +3120,7 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
                                         >
                                           ⏱ {formatProcessDuration(displayDurationMs)}
                                         </span>
-                                        {isRunning && onStopBackgroundProcess && (
+                                        {onStopBackgroundProcess && (
                                           <button
                                             type="button"
                                             disabled={isStopping}

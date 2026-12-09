@@ -67,7 +67,7 @@
 | `POST /api/v1/agents/{agent_id}/permissions/revoke` | 按 `{ scope: session_grant\|workspace_grant\|node_grant, category, list_kind, rule, session_id? }` 撤销持久化权限规则 |
 | `POST /api/v1/agents/{agent_id}/cancel` | 取消当前运行中的 `Activation` |
 | `POST /api/v1/agents/{agent_id}/retry` | 断点纯续跑：重新发送未读队列或调用 `resume_session` 闭合悬挂工具调用，**绝不伪造提示文本** |
-| `GET /api/v1/agents/{agent_id}/processes?session_id=...` | 实时查询当前/指定会话活跃及最近退出的后台进程列表 |
+| `GET /api/v1/agents/{agent_id}/processes?session_id=...` | 实时查询当前/指定会话运行中的后台进程列表（已结束进程自动移除） |
 | `POST /api/v1/agents/{agent_id}/processes/{process_id}/stop?session_id=...` | 强制停止指定后台进程并刷新进程列表与流程轨迹 |
 | `GET /api/v1/agents/{agent_id}/schedules` | 列出 Agent 的定时任务 |
 | `PATCH /api/v1/agents/{agent_id}/schedules/{schedule_id}` | 启停/修改定时任务（含 `delivery_mode: pending\|realtime`） |
