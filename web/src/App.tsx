@@ -229,6 +229,7 @@ export const App: React.FC = () => {
     useState<ClusterModelsResponse | null>(null);
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [deletingNodeId, setDeletingNodeId] = useState<string | null>(null);
+  const [creatingPrivateRoomAgentId, setCreatingPrivateRoomAgentId] = useState<string | null>(null);
   const [clusterNodes, setClusterNodes] = useState<ClusterNode[]>([]);
   const [managerSettings, setManagerSettings] = useState<ManagerSettings>(
     DEFAULT_MANAGER_SETTINGS
@@ -1094,11 +1095,22 @@ export const App: React.FC = () => {
               : prev
           );
         } else if (ev.type === 'room_updated' && ev.room) {
-          setRoomsList((list) =>
-            list.map((r) =>
+          setRoomsList((list) => {
+            const exists = list.some((r) => r.room.room_id === ev.room.room_id);
+            if (!exists) {
+              return [
+                {
+                  room: ev.room,
+                  agents: [],
+                  last_message: null,
+                },
+                ...list,
+              ];
+            }
+            return list.map((r) =>
               r.room.room_id === ev.room.room_id ? { ...r, room: ev.room } : r
-            )
-          );
+            );
+          });
         } else if (ev.type === 'message_posted' && ev.message) {
           if (ev.room_id !== currentRoomIdRef.current) {
             setRoomsList((list) =>
@@ -1511,6 +1523,58 @@ export const App: React.FC = () => {
     [apiFetch, refreshGlobalAgents]
   );
 
+  const handleCreatePrivateRoom = useCallback(
+    async (agentId: string) => {
+      setCreatingPrivateRoomAgentId(agentId);
+      try {
+        const detail: RoomDetailResponse = await apiFetch(
+          `/api/v1/agents/${encodeURIComponent(agentId)}/private-room`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              source_room_id: currentRoomIdRef.current || null,
+            }),
+          }
+        );
+        const newRoomId = detail.room.room_id;
+        currentRoomIdRef.current = newRoomId;
+        setCurrentRoomId(newRoomId);
+        loadingEarlierRef.current = false;
+        setLoadingEarlierMessages(false);
+        if (inspectorEsRef.current) {
+          inspectorEsRef.current.close();
+          inspectorEsRef.current = null;
+        }
+        setCurrentDetail(detail);
+        if (detail.agents.length > 0) {
+          setSelectedMentions(new Set([detail.agents[0].name]));
+          setLeadAutoPreselected(true);
+          const defaultAgentId = detail.agents[0].agent_id;
+          inspectedAgentIdRef.current = defaultAgentId;
+          inspectedSessionIdRef.current = null;
+          setInspectedAgentId(defaultAgentId);
+          setInspectedSessionId(null);
+        } else {
+          setSelectedMentions(new Set());
+          setLeadAutoPreselected(false);
+          inspectedAgentIdRef.current = null;
+          setInspectedAgentId(null);
+        }
+        setInspectorSnap(null);
+        subscribeRoomStream(newRoomId);
+        if (isMobileViewport()) {
+          setSidebarCollapsed(true);
+        }
+        const list: RoomListItem[] = await apiFetch('/api/v1/rooms');
+        setRoomsList(list);
+        await refreshGlobalAgents();
+      } finally {
+        setCreatingPrivateRoomAgentId(null);
+      }
+    },
+    [apiFetch, refreshGlobalAgents, subscribeRoomStream]
+  );
+
   const handleOpenManagerSettings = useCallback(async () => {
     await refreshAvailableModels();
     setActiveModal('managerSettings');
@@ -1890,6 +1954,8 @@ export const App: React.FC = () => {
         }}
         onSelectGlobalAgent={handleSelectGlobalAgent}
         onReleaseAgentLock={handleReleaseAgentLock}
+        onCreatePrivateRoom={handleCreatePrivateRoom}
+        creatingPrivateRoomAgentId={creatingPrivateRoomAgentId}
         onOpenCreateRoom={async (preset) => {
           if (isMobileViewport()) {
             setSidebarCollapsed(true);
@@ -2090,6 +2156,8 @@ export const App: React.FC = () => {
           void handleSelectRoom(id);
         }}
         onReleaseAgentLock={handleReleaseAgentLock}
+        onCreatePrivateRoom={handleCreatePrivateRoom}
+        creatingPrivateRoomAgentId={creatingPrivateRoomAgentId}
         onOpenRecruitModal={handleOpenRecruitModal}
         onOpenAddAgentModal={handleOpenAddAgentModal}
         onOpenManagerSettings={handleOpenManagerSettings}

@@ -31,6 +31,7 @@ import {
   Compass,
   Eye,
   MessageSquareMore,
+  MessageSquarePlus,
   Repeat,
   Zap,
   Clock,
@@ -636,6 +637,8 @@ interface RightInspectorPaneProps {
   onSelectAgent: (agentId: string, sessionId?: string) => void;
   onSelectRoom?: (roomId: string) => void;
   onReleaseAgentLock?: (agentId: string) => void;
+  onCreatePrivateRoom?: (agentId: string) => void;
+  creatingPrivateRoomAgentId?: string | null;
   onOpenRecruitModal: () => void;
   onOpenAddAgentModal: () => void;
   onOpenManagerSettings: () => void;
@@ -714,6 +717,8 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
   onSelectAgent,
   onSelectRoom,
   onReleaseAgentLock,
+  onCreatePrivateRoom,
+  creatingPrivateRoomAgentId = null,
   onOpenRecruitModal,
   onOpenAddAgentModal,
   onOpenManagerSettings,
@@ -1544,7 +1549,7 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
                       )}
                   </div>
 
-                  {inspectedAgent.is_locked && onReleaseAgentLock && (
+                  {inspectedAgent.is_locked && onReleaseAgentLock ? (
                     <button
                       type="button"
                       onClick={() => onReleaseAgentLock(inspectedAgent.agent_id)}
@@ -1554,6 +1559,31 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
                       <Unlock className="w-3 h-3" />
                       <span>释放锁定</span>
                     </button>
+                  ) : (
+                    !inspectedAgent.is_locked &&
+                    onCreatePrivateRoom && (
+                      <button
+                        type="button"
+                        disabled={
+                          inspectedAgent.runtime_state !== 'idle' ||
+                          creatingPrivateRoomAgentId === inspectedAgent.agent_id
+                        }
+                        onClick={() => onCreatePrivateRoom(inspectedAgent.agent_id)}
+                        className="px-2 py-0.5 rounded-md bg-violet-500/12 hover:bg-violet-500/22 border border-violet-500/30 text-violet-700 dark:text-violet-300 font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed shrink-0 transition-colors"
+                        title={
+                          inspectedAgent.runtime_state !== 'idle'
+                            ? '该智能体当前回合尚未结束，请等待空闲后再建私聊房'
+                            : '一键创建只有你和该 Free 智能体的 1v1 私聊房间'
+                        }
+                      >
+                        <MessageSquarePlus className="w-3 h-3" />
+                        <span>
+                          {creatingPrivateRoomAgentId === inspectedAgent.agent_id
+                            ? '创建私聊中...'
+                            : '私聊建房'}
+                        </span>
+                      </button>
+                    )
                   )}
                 </div>
               )}
@@ -3355,7 +3385,8 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
         <div className="flex-1 flex flex-col min-h-0 overflow-hidden bg-[var(--bg-sidebar)]">
           <div className="px-3.5 py-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-main)] flex items-center justify-between gap-2 shrink-0">
             <span className="font-semibold text-[12.5px] text-[var(--text-primary)]">
-              房间成员 ({agents.length} + 管家)
+              房间成员 ({agents.length}
+              {managerAgent ? ' + 管家' : ''})
             </span>
             <div className="flex items-center gap-1.5 shrink-0">
               <button
@@ -3528,7 +3559,7 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
                           @{a.waiting_here_count}
                         </span>
                       )}
-                      {a.is_locked && onReleaseAgentLock && (
+                      {a.is_locked && onReleaseAgentLock ? (
                         <button
                           type="button"
                           onClick={(e) => {
@@ -3541,6 +3572,34 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
                           <Unlock className="w-2.5 h-2.5" />
                           <span>释放</span>
                         </button>
+                      ) : (
+                        !a.is_locked &&
+                        onCreatePrivateRoom && (
+                          <button
+                            type="button"
+                            disabled={
+                              a.runtime_state !== 'idle' ||
+                              creatingPrivateRoomAgentId === a.agent_id
+                            }
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onCreatePrivateRoom(a.agent_id);
+                            }}
+                            title={
+                              a.runtime_state !== 'idle'
+                                ? '该智能体当前回合尚未结束，请等待空闲后再建私聊房'
+                                : '一键创建只有你和该 Free 智能体的 1v1 私聊房间'
+                            }
+                            className="px-1.5 py-0.5 rounded bg-violet-500/12 hover:bg-violet-500/22 border border-violet-500/30 text-violet-700 dark:text-violet-300 font-medium inline-flex items-center gap-0.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
+                          >
+                            <MessageSquarePlus className="w-2.5 h-2.5" />
+                            <span>
+                              {creatingPrivateRoomAgentId === a.agent_id
+                                ? '建房中'
+                                : '私聊'}
+                            </span>
+                          </button>
+                        )
                       )}
                     </div>
                   </div>

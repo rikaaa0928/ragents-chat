@@ -120,6 +120,10 @@ pub fn build_chat_router(state: ChatServerState) -> Router {
             post(handle_release_agent_lock),
         )
         .route(
+            "/api/v1/agents/{agent_id}/private-room",
+            post(handle_create_private_room),
+        )
+        .route(
             "/api/v1/agents/{agent_id}/inspector",
             get(handle_get_inspector),
         )
@@ -693,9 +697,9 @@ async fn handle_get_room(
         .limit
         .unwrap_or(mgr_settings.default_room_page_size)
         .clamp(1, 200);
-    let manager_agent = match state.coordinator.ensure_room_manager_agent(&room_id).await {
-        Ok(m) => Some(state.coordinator.to_agent_public_hydrated(m).await),
-        Err(_) => None,
+    let manager_agent = match state.coordinator.store.get_room_manager_agent(&room_id) {
+        Ok(Some(m)) => Some(state.coordinator.to_agent_public_hydrated(m).await),
+        _ => None,
     };
     let raw_agents = state.coordinator.store.list_room_agents(&room_id)?;
     let mut agents = Vec::with_capacity(raw_agents.len());
@@ -1161,6 +1165,53 @@ async fn handle_release_agent_lock(
         .await
         .map_err(|e| ChatApiError::Http(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(state.coordinator.to_agent_public_hydrated(released).await))
+}
+
+async fn handle_create_private_room(
+    State(state): State<ChatServerState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<String>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<RoomDetailResponse>), ChatApiError> {
+    let principal = verify_user_auth(&state, &headers)?;
+    verify_agent_access(&state, &principal, &agent_id)?;
+    let req: CreatePrivateRoomRequest = if body.is_empty() {
+        CreatePrivateRoomRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| ChatApiError::Http(StatusCode::BAD_REQUEST, e.to_string()))?
+    };
+    if let Some(ref src_rid) = req.source_room_id {
+        if !src_rid.trim().is_empty() {
+            verify_room_access(&state, &principal, src_rid.trim())?;
+        }
+    }
+    if req.node_id.as_deref() != Some("__floating__")
+        && (req
+            .node_id
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+            || req
+                .workspace_path
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false))
+        && !principal.can_access_workspace(req.node_id.as_deref(), req.workspace_path.as_deref())
+    {
+        return Err(ChatApiError::Http(
+            StatusCode::FORBIDDEN,
+            "当前 Token 无权在该节点/工作目录创建私聊房间".into(),
+        ));
+    }
+    let detail = state
+        .coordinator
+        .create_private_room_for_agent(&agent_id, req)
+        .await
+        .map_err(|(code, msg)| {
+            ChatApiError::Http(StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST), msg)
+        })?;
+    Ok((StatusCode::CREATED, Json(detail)))
 }
 
 #[derive(Deserialize)]

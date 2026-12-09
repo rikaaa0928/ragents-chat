@@ -47,6 +47,7 @@
 | `GET /api/v1/agents/{agent_id}` | 无 | 获取单个全局智能体最新状态与成员关系徽标 |
 | `PATCH /api/v1/agents/{agent_id}` | `PatchAgentRequest` | 全局更新智能体设定（模型、提示词、推理强度、`room_lock_secs` 等）并同步活跃 `Session` |
 | `POST /api/v1/agents/{agent_id}/release-lock` | `ReleaseAgentLockRequest { cancel_active? }` | 手动解除智能体当前房间的时间锁定使其进入 `Free` 状态，并触发跨房间优先级自动调度（ Tier 1 `@Manager` > Tier 2 `realtime` > Tier 3 `pending` ） |
+| `POST /api/v1/agents/{agent_id}/private-room` | `CreatePrivateRoomRequest { name?, source_room_id?, node_id?, workspace_path?, initial_context_limit? }` | 仅在目标标准智能体处于 `Free` 且 `Idle` 时创建一个仅含用户与该智能体的 1 对 1 私聊房间（不自动创建 `@Manager`），默认继承 `source_room_id` 或当前工作区与权限，并立即以 `ContinuedFrom` 全量继承上下文切入并锁定 |
 | `POST /api/v1/rooms/{room_id}/agents` | `CreateAgentRequest`（`name`, `role_title`, `model`, `persona_prompt`, `reasoning_*`, `web_search`, `prompt_hint`, `node_id`, `workspace_path`, `room_lock_secs`, `initial_context_limit`） | 在房间内新建全局唯一命名的智能体（禁止 `Manager`/`*-Manager`）并绑定独立 `Session` |
 | `POST /api/v1/rooms/{room_id}/agents/attach` | `AttachAgentToRoomRequest { agent_id, initial_context_limit? }` | 邀请已有的全局标准智能体加入本房间（`room_memberships` 多对多关联，保留各自入群上下文窗口配置） |
 | `POST /api/v1/rooms/{room_id}/recruit` | `{ requirement }` | 委派本房间专属 `@Manager` 根据需求在本房间内异步招募并配置新专家智能体（严禁跨房窥探或拉取其他房间智能体） |

@@ -20,6 +20,7 @@ import {
   Lock,
   Unlock,
   MessageSquare,
+  MessageSquarePlus,
 } from 'lucide-react';
 import {
   RoomListItem,
@@ -45,6 +46,8 @@ interface SidebarProps {
   onSelectRoom: (roomId: string) => void;
   onSelectGlobalAgent: (agentId: string) => void;
   onReleaseAgentLock: (agentId: string) => void;
+  onCreatePrivateRoom?: (agentId: string) => void;
+  creatingPrivateRoomAgentId?: string | null;
   onOpenCreateRoom: (preset?: CreateRoomPreset) => void;
   onOpenManagerSettings: () => void;
   onDeleteNode?: (nodeId: string) => void;
@@ -125,6 +128,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onSelectRoom,
   onSelectGlobalAgent,
   onReleaseAgentLock,
+  onCreatePrivateRoom,
+  creatingPrivateRoomAgentId = null,
   onOpenCreateRoom,
   onOpenManagerSettings,
   onDeleteNode,
@@ -394,9 +399,37 @@ export const Sidebar: React.FC<SidebarProps> = ({
                           <span>释放</span>
                         </button>
                       ) : (
-                        <span className="px-1.5 py-0.5 rounded-md bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 text-[10px] font-medium shrink-0">
-                          Free
-                        </span>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <span className="px-1.5 py-0.5 rounded-md bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 text-[10px] font-medium">
+                            Free
+                          </span>
+                          {onCreatePrivateRoom && (
+                            <button
+                              type="button"
+                              disabled={
+                                ag.runtime_state !== 'idle' ||
+                                creatingPrivateRoomAgentId === ag.agent_id
+                              }
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onCreatePrivateRoom(ag.agent_id);
+                              }}
+                              title={
+                                ag.runtime_state !== 'idle'
+                                  ? '该智能体当前回合尚未结束，请等待空闲后再建私聊房'
+                                  : '一键创建只有你和该 Free 智能体的 1v1 私聊房间'
+                              }
+                              className="px-1.5 py-0.5 rounded-md bg-violet-500/12 hover:bg-violet-500/22 border border-violet-500/30 text-violet-600 dark:text-violet-300 text-[10px] font-medium inline-flex items-center gap-0.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
+                            >
+                              <MessageSquarePlus className="w-2.5 h-2.5" />
+                              <span>
+                                {creatingPrivateRoomAgentId === ag.agent_id
+                                  ? '建房中'
+                                  : '私聊'}
+                              </span>
+                            </button>
+                          )}
+                        </div>
                       )}
                     </div>
 

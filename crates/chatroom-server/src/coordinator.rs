@@ -2963,6 +2963,213 @@ impl RoomCoordinator {
         Ok(attached)
     }
 
+    pub async fn create_private_room_for_agent(
+        &self,
+        agent_id: &str,
+        req: CreatePrivateRoomRequest,
+    ) -> Result<RoomDetailResponse, (u16, String)> {
+        let agent = self
+            .store
+            .get_agent(agent_id)
+            .map_err(|e| (500, e.to_string()))?
+            .ok_or_else(|| (404, format!("agent {agent_id} not found")))?;
+
+        if agent.is_manager() {
+            return Err((
+                400,
+                "Room @Manager 绑定在所属房间，不支持创建独立私聊房".to_string(),
+            ));
+        }
+        if agent.is_locked_at(Utc::now()) {
+            let locked_name = agent
+                .active_room_id
+                .as_deref()
+                .and_then(|rid| self.store.get_room(rid).ok().flatten())
+                .map(|r| r.name)
+                .unwrap_or_else(|| "其他房间".to_string());
+            return Err((
+                409,
+                format!(
+                    "Agent @{} 当前仍锁定于「{}」，请先点击「释放」进入 Free 状态后再创建私聊房间",
+                    agent.name, locked_name
+                ),
+            ));
+        }
+        if agent.runtime_state != AgentRuntimeState::Idle || agent.active_activation_id.is_some() {
+            return Err((
+                409,
+                format!(
+                    "Agent @{} 当前仍有回合正在执行，请等待其空闲后再创建私聊房间",
+                    agent.name
+                ),
+            ));
+        }
+
+        // Resolve target node/workspace binding:
+        // explicit request -> source_room -> current active_room -> agent's Pinned scheduling -> Floating
+        let force_floating = req.node_id.as_deref() == Some("__floating__");
+        let (target_node_id, target_ws) = if force_floating {
+            (None, None)
+        } else if req
+            .node_id
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+            || req
+                .workspace_path
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+        {
+            (
+                req.node_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                req.workspace_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            )
+        } else {
+            let candidate_room = req
+                .source_room_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .filter(|rid| {
+                    self.store
+                        .is_agent_member_of_room(rid, agent_id)
+                        .unwrap_or(false)
+                })
+                .and_then(|rid| self.store.get_room(rid).ok().flatten())
+                .or_else(|| {
+                    agent
+                        .active_room_id
+                        .as_deref()
+                        .and_then(|rid| self.store.get_room(rid).ok().flatten())
+                });
+            if let Some(ref cr) = candidate_room {
+                (cr.node_id.clone(), cr.workspace_path.clone())
+            } else {
+                match &agent.scheduling {
+                    SchedulingMode::Pinned {
+                        node_id,
+                        workspace_path,
+                    } => (
+                        Some(node_id.as_str().to_string()),
+                        Some(workspace_path.to_string_lossy().into_owned()),
+                    ),
+                    SchedulingMode::Floating { .. } => (None, None),
+                }
+            }
+        };
+
+        let existing_rooms = self.store.list_rooms().map_err(|e| (500, e.to_string()))?;
+        let room_name = match req
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(explicit) => explicit.to_string(),
+            None => {
+                let base = format!("私聊 · @{}", agent.name);
+                let mut candidate = base.clone();
+                let mut suffix = 2u32;
+                while existing_rooms
+                    .iter()
+                    .any(|r| r.name.trim().eq_ignore_ascii_case(&candidate))
+                {
+                    candidate = format!("{base} #{suffix}");
+                    suffix += 1;
+                }
+                candidate
+            }
+        };
+
+        let desc = format!("1 对 1 私聊房间（仅用户与 @{}）", agent.name);
+        let mgr_settings = self
+            .store
+            .get_manager_settings()
+            .map_err(|e| (500, e.to_string()))?;
+        let limit = req
+            .initial_context_limit
+            .unwrap_or(mgr_settings.default_agent_join_context_limit)
+            .clamp(1, 200);
+
+        let room = self
+            .store
+            .create_room_with_prompts(&room_name, &desc, None)
+            .map_err(|e| (500, e.to_string()))?;
+        if target_node_id.is_some() || target_ws.is_some() {
+            if let Err(err) = self.store.set_room_binding(
+                &room.room_id,
+                target_node_id.as_deref(),
+                target_ws.as_deref(),
+            ) {
+                let _ = self.store.delete_room(&room.room_id);
+                return Err((500, err.to_string()));
+            }
+        }
+
+        if let Err(err) = self
+            .store
+            .attach_existing_agent_to_room(&room.room_id, agent_id, limit)
+        {
+            let _ = self.store.delete_room(&room.room_id);
+            return Err((400, err.to_string()));
+        }
+        let _ = self
+            .store
+            .mark_membership_synced(&room.room_id, agent_id, 0);
+
+        let switched = match self
+            .switch_agent_to_room(agent_id, &room.room_id, "private_room_created", false)
+            .await
+        {
+            Ok(ag) => ag,
+            Err(err) => {
+                let _ = self.store.delete_room(&room.room_id);
+                return Err((500, err.to_string()));
+            }
+        };
+
+        let updated_room = self
+            .store
+            .get_room(&room.room_id)
+            .map_err(|e| (500, e.to_string()))?
+            .unwrap_or(room);
+        self.emit_room_event(ChatroomEvent::RoomUpdated {
+            room_id: updated_room.room_id.clone(),
+            room: updated_room.clone(),
+        });
+        self.emit_flow_status(
+            &updated_room.room_id,
+            format!(
+                "[💬 私聊建房] 已创建 1v1 私聊房间「{}」，@{} 已携带完整上下文切入并锁定",
+                updated_room.name, switched.name
+            ),
+        );
+
+        let hydrated_agent = self.to_agent_public_hydrated(switched).await;
+        let flow_logs = self.get_room_flow_logs(&updated_room.room_id);
+        let pending_pool = self.build_room_pending_pool(&updated_room.room_id);
+        Ok(RoomDetailResponse {
+            room: updated_room,
+            manager_agent: None,
+            agents: vec![hydrated_agent],
+            messages: vec![],
+            has_earlier_messages: false,
+            earliest_loaded_seq: None,
+            total_messages: 0,
+            flow_logs,
+            pending_pool,
+        })
+    }
+
     pub async fn release_agent_lock(
         &self,
         agent_id: &str,
