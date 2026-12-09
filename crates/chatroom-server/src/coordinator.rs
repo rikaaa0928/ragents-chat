@@ -453,21 +453,20 @@ impl RoomCoordinator {
     }
 
     pub fn build_room_pending_pool(&self, room_id: &str) -> RoomPendingPoolResponse {
-        let Ok(Some(room)) = self.store.get_room(room_id) else {
+        let Ok(Some(snap)) = self.store.get_room_pending_pool_snapshot(room_id) else {
             return RoomPendingPoolResponse {
                 room_id: room_id.to_string(),
                 ..Default::default()
             };
         };
-        let agents = self.store.list_room_agents(room_id).unwrap_or_default();
-        let manager = self.store.get_room_manager_agent(room_id).ok().flatten();
-        let messages = self.store.list_room_messages(room_id, 0).unwrap_or_default();
-
-        let min_cursor = agents
-            .iter()
-            .map(|a| a.last_delivered_seq)
-            .min()
-            .unwrap_or(room.last_msg_seq);
+        let crate::store::RoomPendingPoolSnapshot {
+            room,
+            agents,
+            manager,
+            memberships,
+            messages,
+            reads_map,
+        } = snap;
 
         let mut waiting_messages = Vec::new();
         let mut per_agent_unread: HashMap<String, (u64, u64)> = HashMap::new();
@@ -479,50 +478,26 @@ impl RoomCoordinator {
             if m.sender_kind == SenderKind::System {
                 continue;
             }
-            if m.msg_seq <= min_cursor {
-                continue;
-            }
-            let mut waiting_names = Vec::new();
-            let mut delivered_names = Vec::new();
-
-            if let Some(ref mgr) = manager {
-                if m.sender_id != mgr.agent_id
-                    && m.mentions.iter().any(|x| x.eq_ignore_ascii_case("Manager"))
-                    && mgr.last_delivered_seq >= m.msg_seq
-                {
-                    delivered_names.push("Manager".to_string());
-                }
-            }
-
-            for ag in &agents {
-                if !ChatroomStore::is_message_deliverable_to_agent(&m, &ag.agent_id, &ag.name) {
-                    continue;
-                }
-                let mentions_mgr_only = m
-                    .mentions
-                    .iter()
-                    .any(|x| x.eq_ignore_ascii_case("Manager"))
-                    && !m
-                        .mentions
-                        .iter()
-                        .any(|x| x.eq_ignore_ascii_case(&ag.name));
-                if mentions_mgr_only {
-                    continue;
-                }
-                if m.msg_seq > ag.last_delivered_seq {
-                    waiting_names.push(ag.name.clone());
-                    if let Some((total, countable)) = per_agent_unread.get_mut(&ag.agent_id) {
-                        *total += 1;
-                        if is_peek_countable_message(&m) {
-                            *countable += 1;
-                        }
+            let reads_for_msg = reads_map
+                .get(&m.msg_seq)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let status = ChatroomStore::evaluate_message_consumption(
+                &m,
+                &agents,
+                manager.as_ref(),
+                &memberships,
+                reads_for_msg,
+            );
+            for aid in &status.waiting_agent_ids {
+                if let Some((total, countable)) = per_agent_unread.get_mut(aid) {
+                    *total += 1;
+                    if is_peek_countable_message(&m) {
+                        *countable += 1;
                     }
-                } else {
-                    delivered_names.push(ag.name.clone());
                 }
             }
-
-            if !waiting_names.is_empty() {
+            if !status.waiting_agent_names.is_empty() {
                 waiting_messages.push(RoomPendingPoolMessageEntry {
                     msg_seq: m.msg_seq,
                     sender_name: m.sender_name,
@@ -530,9 +505,9 @@ impl RoomCoordinator {
                     content: m.content,
                     mentions: m.mentions,
                     is_realtime: m.is_realtime,
-                    can_withdraw: delivered_names.is_empty(),
-                    waiting_agent_names: waiting_names,
-                    delivered_agent_names: delivered_names,
+                    can_withdraw: status.can_withdraw,
+                    waiting_agent_names: status.waiting_agent_names,
+                    delivered_agent_names: status.delivered_agent_names,
                     created_at: m.created_at,
                 });
             }
@@ -580,42 +555,22 @@ impl RoomCoordinator {
         &self,
         room_id: &str,
         msg_seq: u64,
-    ) -> anyhow::Result<(RoomMessage, RoomPendingPoolResponse)> {
-        let msg = self
+    ) -> Result<(RoomMessage, RoomPendingPoolResponse), crate::store::ChatStoreError> {
+        let (msg, updated_room) = self
             .store
-            .get_room_message(room_id, msg_seq)?
-            .ok_or_else(|| anyhow::anyhow!("消息 #{msg_seq} 不存在或已被撤回"))?;
-        if msg.sender_kind == SenderKind::System {
-            anyhow::bail!("系统通知消息不支持从暂存池撤回");
-        }
-        let mut all = self.store.list_room_agents(room_id)?;
-        if let Ok(Some(mgr)) = self.store.get_room_manager_agent(room_id) {
-            all.push(mgr);
-        }
-        if all
-            .iter()
-            .any(|a| a.agent_id != msg.sender_id && a.last_delivered_seq >= msg_seq)
-        {
-            anyhow::bail!(
-                "消息 #{msg_seq} 已被投递给至少一位 Agent 的底层会话队列，请前往对应 Agent 的透视队列中撤回"
-            );
-        }
-
-        let _ = self.store.delete_room_message(room_id, msg_seq)?;
+            .withdraw_room_pending_message_atomic(room_id, msg_seq)?;
         self.emit_room_event(ChatroomEvent::MessageWithdrawn {
             room_id: room_id.to_string(),
             msg_seq,
             withdrawn_message: msg.clone(),
         });
-        if let Ok(Some(room)) = self.store.get_room(room_id) {
-            self.emit_room_event(ChatroomEvent::RoomUpdated {
-                room_id: room_id.to_string(),
-                room,
-            });
-        }
+        self.emit_room_event(ChatroomEvent::RoomUpdated {
+            room_id: room_id.to_string(),
+            room: updated_room,
+        });
         self.emit_flow_status(
             room_id,
-            format!("[↩️ 暂存撤回] 已从聊天室未投递暂存池撤回消息 #{msg_seq}"),
+            format!("[↩️ 暂存撤回] 已从聊天室未投递暂存池撤回用户消息 #{msg_seq}"),
         );
         let pool = self.build_room_pending_pool(room_id);
         Ok((msg, pool))
@@ -3801,6 +3756,11 @@ impl RoomCoordinator {
         };
 
         let max_seq = room.last_msg_seq;
+        if !entry_msgs.is_empty() {
+            let _ = self
+                .store
+                .record_pending_human_reads(&room.room_id, &entry_msgs, agent);
+        }
         self.store
             .mark_membership_synced(&room.room_id, &agent.agent_id, max_seq)?;
 
@@ -4818,6 +4778,21 @@ impl RoomCoordinator {
             )
             .map_err(|e| (500, e.to_string()))?;
 
+        if let Ok(marked) = self.store.record_pending_human_reads(
+            &active_room_id,
+            &result.results,
+            &agent,
+        ) {
+            if marked > 0 {
+                if let Ok(Some(room)) = self.store.get_room(&active_room_id) {
+                    self.emit_room_event(ChatroomEvent::RoomUpdated {
+                        room_id: active_room_id.clone(),
+                        room,
+                    });
+                }
+            }
+        }
+
         Ok(serde_json::json!({
             "ok": true,
             "room_id": active_room_id,
@@ -4865,6 +4840,21 @@ impl RoomCoordinator {
                 req.limit.unwrap_or(20),
             )
             .map_err(|e| (500, e.to_string()))?;
+
+        if let Ok(marked) = self.store.record_pending_human_reads(
+            &active_room_id,
+            &result.messages,
+            &agent,
+        ) {
+            if marked > 0 {
+                if let Ok(Some(room)) = self.store.get_room(&active_room_id) {
+                    self.emit_room_event(ChatroomEvent::RoomUpdated {
+                        room_id: active_room_id.clone(),
+                        room,
+                    });
+                }
+            }
+        }
 
         Ok(serde_json::json!({
             "ok": true,
@@ -5963,6 +5953,11 @@ Task Instructions:\n\
         }
 
         let max_seq = room.last_msg_seq;
+        if needs_initial_window {
+            let _ = self
+                .store
+                .record_pending_human_reads(&room.room_id, &unread, target_agent);
+        }
         let formatted =
             format_delivery_payload(room, target_agent, &unread, DeliveryMode::DirectMention);
         let metadata = build_chatroom_queue_metadata(&unread, "chatroom_mention", true);

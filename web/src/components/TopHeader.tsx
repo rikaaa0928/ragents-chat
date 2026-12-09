@@ -1207,7 +1207,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
                       {pendingPool?.room_last_seq ?? room.last_msg_seq}
                     </span>
                     <span className="text-[11px] text-[var(--text-muted)]">
-                      尚未推入各 Agent 底层 `ragent-base` 队列的广播/未点名消息；全员均未投递前可直接撤回
+                      存在成员尚未投递的房间消息；仅「用户发出」且「尚未被任何 Agent / Manager 消费」的消息支持直接撤回
                     </span>
                   </div>
 
@@ -1297,6 +1297,19 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
                             <span className="font-semibold text-[var(--text-primary)]">
                               {m.sender_kind === 'manager' ? 'Manager' : m.sender_name}
                             </span>
+                            <span
+                              className={`px-1.5 py-0 rounded text-[9.5px] font-medium ${
+                                m.sender_kind === 'human'
+                                  ? 'bg-sky-500/12 text-sky-600 dark:text-sky-400'
+                                  : 'bg-[var(--bg-surface)] text-[var(--text-muted)]'
+                              }`}
+                            >
+                              {m.sender_kind === 'human'
+                                ? '用户'
+                                : m.sender_kind === 'manager'
+                                ? 'Manager'
+                                : 'Agent'}
+                            </span>
                             {m.is_realtime && (
                               <span className="px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-600 dark:text-amber-400 text-[10px] font-medium">
                                 ⚡ 实时标记
@@ -1334,12 +1347,19 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
                               >
                                 {withdrawingPoolSeq === m.msg_seq ? '撤回中...' : '撤回'}
                               </button>
+                            ) : m.sender_kind !== 'human' ? (
+                              <span
+                                className="px-2 py-0.5 rounded-md bg-[var(--bg-surface)] text-[10px] text-[var(--text-muted)]"
+                                title="仅人类用户发出的消息支持从暂存池撤回"
+                              >
+                                非用户消息
+                              </span>
                             ) : (
                               <span
                                 className="px-2 py-0.5 rounded-md bg-[var(--bg-surface)] text-[10px] text-[var(--text-muted)]"
-                                title="部分 Agent 已收到此消息的底层排队副本，请前往对应 Agent 透视队列撤回"
+                                title="该消息已被至少一位 Agent / Manager 消费或投递，不可从暂存池撤回"
                               >
-                                部分已投递
+                                已被消费
                               </span>
                             )}
                           </div>
@@ -1358,7 +1378,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
                           </span>
                           {m.delivered_agent_names.length > 0 && (
                             <span>
-                              · 已投递:{' '}
+                              · 已消费/投递:{' '}
                               <span className="text-emerald-600 dark:text-emerald-400">
                                 {m.delivered_agent_names.map((n) => `@${n}`).join(', ')}
                               </span>

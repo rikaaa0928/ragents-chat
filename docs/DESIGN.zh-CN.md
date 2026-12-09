@@ -12,7 +12,7 @@
 - **`Floating` 房间**：黏性绑定一台健康在线节点，并以 `/tmp/ragents/rooms/<room_id>` 作为统一工作区与文件穿透根目录；当原绑定节点离线且有新消息或任务触发时自动容灾漂移至健康节点，或支持在顶栏手动切换绑定节点。
 
 ### 1.2 未投递暂存池 vs `ragent-base` 双队列
-- **`RoomPendingPool`（房间级未投递暂存池）**：维护所有尚未推送给各 Agent（`last_delivered_seq < room.last_msg_seq`）的公开消息，人类可在工作区「治理 $\rightarrow$ 暂存」面板随时撤回尚未投递的消息。
+- **`RoomPendingPool`（房间级未投递暂存池）**：维护所有尚未推送给各 Agent（`last_delivered_seq < room.last_msg_seq`）的公开消息，人类可在工作区「治理 $\rightarrow$ 暂存池」面板随时撤回**用户自己发出且尚未被任何 Agent / Manager 投递或查询消费**的消息（非用户消息及已被消费的消息不可撤回）。
 - **按需推入 `ragent-base` 双队列**：
   - **显式 `@mention`（或单聊人类直发消息）** $\rightarrow$ 推入 `Realtime` 队列并带 `enabled_tools: ["chatroom_speak"]`（即使目标正在禁言窥屏也能在 Turn 间隙立即唤醒并恢复发言权）。
   - **空闲窥屏（`Idle Peek`）** $\rightarrow$ 按概率投递至 `Pending` 队列，根据是否允许插嘴显式附带 `enabled_tools: ["chatroom_speak"]` 或 `disabled_tools: ["chatroom_speak"]`（物理禁言）。

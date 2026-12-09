@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use ragents_protocol::*;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
@@ -21,6 +22,22 @@ pub enum ChatStoreError {
     Conflict(String),
     #[error("invalid input: {0}")]
     InvalidInput(String),
+}
+
+pub struct MessageConsumptionStatus {
+    pub waiting_agent_names: Vec<String>,
+    pub waiting_agent_ids: Vec<String>,
+    pub delivered_agent_names: Vec<String>,
+    pub can_withdraw: bool,
+}
+
+pub struct RoomPendingPoolSnapshot {
+    pub room: Room,
+    pub agents: Vec<RoomAgent>,
+    pub manager: Option<RoomAgent>,
+    pub memberships: HashMap<String, RoomMembership>,
+    pub messages: Vec<RoomMessage>,
+    pub reads_map: HashMap<u64, Vec<(String, String)>>,
 }
 
 pub fn permission_key_for_room(room: &Room) -> (String, String) {
@@ -304,6 +321,16 @@ impl ChatroomStore {
                  PRIMARY KEY (room_id, msg_seq)
              );
              CREATE INDEX IF NOT EXISTS idx_room_messages_room_time ON room_messages(room_id, created_at, msg_seq);
+
+             CREATE TABLE IF NOT EXISTS room_message_reads (
+                 room_id    TEXT NOT NULL REFERENCES rooms(room_id) ON DELETE CASCADE,
+                 msg_seq    INTEGER NOT NULL,
+                 agent_id   TEXT NOT NULL,
+                 agent_name TEXT NOT NULL,
+                 read_at    TEXT NOT NULL,
+                 PRIMARY KEY (room_id, msg_seq, agent_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_room_message_reads_room_seq ON room_message_reads(room_id, msg_seq);
 
              CREATE TABLE IF NOT EXISTS chat_users_acl (
                  user_id                 TEXT PRIMARY KEY,
@@ -1465,6 +1492,351 @@ You hold full visibility over the current room's configuration, workspace/node b
         Self::get_membership_conn(&conn, room_id, agent_id)
     }
 
+    fn list_room_memberships_conn(
+        conn: &Connection,
+        room_id: &str,
+    ) -> Result<HashMap<String, RoomMembership>, ChatStoreError> {
+        let mut stmt = conn.prepare(
+            "SELECT room_id, agent_id, member_order, joined_at_seq,
+                    initial_context_limit, initial_context_synced, last_delivered_seq, joined_at
+             FROM room_memberships WHERE room_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![room_id], |r| {
+            Ok(RoomMembership {
+                room_id: r.get(0)?,
+                agent_id: r.get(1)?,
+                member_order: r.get(2)?,
+                joined_at_seq: r.get::<_, i64>(3)?.max(0) as u64,
+                initial_context_limit: r.get::<_, i64>(4)?.clamp(0, 200) as u32,
+                initial_context_synced: r.get::<_, i64>(5)? != 0,
+                last_delivered_seq: r.get::<_, i64>(6)?.max(0) as u64,
+                joined_at: parse_dt(&r.get::<_, String>(7)?),
+            })
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let mem = row?;
+            out.insert(mem.agent_id.clone(), mem);
+        }
+        Ok(out)
+    }
+
+    fn record_message_reads_conn(
+        conn: &Connection,
+        room_id: &str,
+        msg_seqs: &[u64],
+        agent_id: &str,
+        agent_name: &str,
+    ) -> Result<usize, ChatStoreError> {
+        if msg_seqs.is_empty() {
+            return Ok(0);
+        }
+        let now = Utc::now().to_rfc3339();
+        let mut inserted = 0usize;
+        let mut stmt = conn.prepare(
+            "INSERT OR IGNORE INTO room_message_reads (room_id, msg_seq, agent_id, agent_name, read_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for &seq in msg_seqs {
+            inserted += stmt.execute(params![room_id, seq as i64, agent_id, agent_name, &now])?;
+        }
+        Ok(inserted)
+    }
+
+    pub fn record_message_reads(
+        &self,
+        room_id: &str,
+        msg_seqs: &[u64],
+        agent_id: &str,
+        agent_name: &str,
+    ) -> Result<usize, ChatStoreError> {
+        if msg_seqs.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Self::record_message_reads_conn(&conn, room_id, msg_seqs, agent_id, agent_name)
+    }
+
+    pub fn record_pending_human_reads(
+        &self,
+        room_id: &str,
+        msgs: &[RoomMessage],
+        agent: &RoomAgent,
+    ) -> Result<usize, ChatStoreError> {
+        if msgs.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let (min_cursor, has_unsynced): (i64, i64) = conn
+            .query_row(
+                "SELECT COALESCE(MIN(m.last_delivered_seq), 0),
+                        COALESCE(MAX(CASE WHEN m.initial_context_synced = 0 THEN 1 ELSE 0 END), 0)
+                 FROM room_memberships m
+                 JOIN agents a ON a.agent_id = m.agent_id
+                 WHERE m.room_id = ?1 AND a.agent_kind = 'standard'",
+                params![room_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or((0, 0));
+        let min_cursor_u64 = min_cursor.max(0) as u64;
+        let seqs: Vec<u64> = msgs
+            .iter()
+            .filter(|m| {
+                m.sender_kind == SenderKind::Human
+                    && (has_unsynced != 0
+                        || m.msg_seq > min_cursor_u64
+                        || m.msg_seq > agent.last_delivered_seq)
+            })
+            .map(|m| m.msg_seq)
+            .collect();
+        if seqs.is_empty() {
+            return Ok(0);
+        }
+        let display_name = if agent.is_manager() {
+            "Manager"
+        } else {
+            agent.name.as_str()
+        };
+        Self::record_message_reads_conn(&conn, room_id, &seqs, &agent.agent_id, display_name)
+    }
+
+    fn list_room_message_reads_conn(
+        conn: &Connection,
+        room_id: &str,
+        min_seq_exclusive: u64,
+    ) -> Result<HashMap<u64, Vec<(String, String)>>, ChatStoreError> {
+        let mut stmt = conn.prepare(
+            "SELECT msg_seq, agent_id, agent_name
+             FROM room_message_reads
+             WHERE room_id = ?1 AND msg_seq > ?2
+             ORDER BY msg_seq ASC, read_at ASC",
+        )?;
+        let rows = stmt.query_map(params![room_id, min_seq_exclusive as i64], |r| {
+            Ok((
+                r.get::<_, i64>(0)?.max(0) as u64,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out: HashMap<u64, Vec<(String, String)>> = HashMap::new();
+        for row in rows {
+            let (seq, aid, aname) = row?;
+            out.entry(seq).or_default().push((aid, aname));
+        }
+        Ok(out)
+    }
+
+    pub fn evaluate_message_consumption(
+        msg: &RoomMessage,
+        agents: &[RoomAgent],
+        manager: Option<&RoomAgent>,
+        memberships: &HashMap<String, RoomMembership>,
+        reads_for_msg: &[(String, String)],
+    ) -> MessageConsumptionStatus {
+        let mut waiting_agent_names = Vec::new();
+        let mut waiting_agent_ids = Vec::new();
+        let mut delivered_agent_names = Vec::new();
+        let mut seen_delivered_ids = HashSet::new();
+
+        if msg.sender_kind != SenderKind::System {
+            if let Some(mgr) = manager {
+                if Self::is_message_deliverable_to_member(msg, &mgr.agent_id, &mgr.name, true) {
+                    let joined_at_seq = memberships
+                        .get(&mgr.agent_id)
+                        .map(|m| m.joined_at_seq)
+                        .unwrap_or(0);
+                    let explicit_read = reads_for_msg.iter().any(|(id, _)| id == &mgr.agent_id);
+                    let delivered_by_cursor =
+                        msg.msg_seq > joined_at_seq && mgr.last_delivered_seq >= msg.msg_seq;
+                    if delivered_by_cursor || explicit_read {
+                        delivered_agent_names.push("Manager".to_string());
+                        seen_delivered_ids.insert(mgr.agent_id.clone());
+                    } else if msg
+                        .mentions
+                        .iter()
+                        .any(|x| x.eq_ignore_ascii_case("Manager"))
+                        && mgr.last_delivered_seq < msg.msg_seq
+                    {
+                        waiting_agent_names.push("Manager".to_string());
+                    }
+                }
+            }
+
+            for ag in agents {
+                if !Self::is_message_deliverable_to_agent(msg, &ag.agent_id, &ag.name) {
+                    continue;
+                }
+                let mentions_mgr_only = msg
+                    .mentions
+                    .iter()
+                    .any(|x| x.eq_ignore_ascii_case("Manager"))
+                    && !msg
+                        .mentions
+                        .iter()
+                        .any(|x| x.eq_ignore_ascii_case(&ag.name));
+                let joined_at_seq = memberships
+                    .get(&ag.agent_id)
+                    .map(|m| m.joined_at_seq)
+                    .unwrap_or(0);
+                let explicit_read = reads_for_msg.iter().any(|(id, _)| id == &ag.agent_id);
+                let delivered_by_cursor =
+                    msg.msg_seq > joined_at_seq && ag.last_delivered_seq >= msg.msg_seq;
+
+                if delivered_by_cursor {
+                    delivered_agent_names.push(ag.name.clone());
+                    seen_delivered_ids.insert(ag.agent_id.clone());
+                } else if msg.msg_seq <= joined_at_seq {
+                    if explicit_read {
+                        delivered_agent_names.push(ag.name.clone());
+                        seen_delivered_ids.insert(ag.agent_id.clone());
+                    }
+                } else {
+                    if !mentions_mgr_only && msg.msg_seq > ag.last_delivered_seq {
+                        waiting_agent_names.push(ag.name.clone());
+                        waiting_agent_ids.push(ag.agent_id.clone());
+                    }
+                    if explicit_read {
+                        delivered_agent_names.push(format!("{} (已查历史)", ag.name));
+                        seen_delivered_ids.insert(ag.agent_id.clone());
+                    }
+                }
+            }
+
+            for (reader_id, reader_name) in reads_for_msg {
+                if !seen_delivered_ids.contains(reader_id) {
+                    delivered_agent_names.push(format!("{reader_name} (已离房)"));
+                    seen_delivered_ids.insert(reader_id.clone());
+                }
+            }
+        }
+
+        let can_withdraw =
+            msg.sender_kind == SenderKind::Human && delivered_agent_names.is_empty();
+        MessageConsumptionStatus {
+            waiting_agent_names,
+            waiting_agent_ids,
+            delivered_agent_names,
+            can_withdraw,
+        }
+    }
+
+    pub fn get_room_pending_pool_snapshot(
+        &self,
+        room_id: &str,
+    ) -> Result<Option<RoomPendingPoolSnapshot>, ChatStoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let Some(room) = Self::load_room_from_conn(&conn, room_id)? else {
+            return Ok(None);
+        };
+        let agents = Self::list_room_agents_conn(&conn, room_id)?;
+        let manager = Self::get_room_manager_agent_conn(&conn, room_id)?;
+        let memberships = Self::list_room_memberships_conn(&conn, room_id)?;
+
+        let mut min_cursor = agents
+            .iter()
+            .map(|a| a.last_delivered_seq)
+            .min()
+            .unwrap_or(room.last_msg_seq);
+        if let Some(ref mgr) = manager {
+            if mgr.last_delivered_seq < min_cursor {
+                let has_undelivered_mgr_mention: Option<i64> = conn
+                    .query_row(
+                        "SELECT msg_seq FROM room_messages
+                         WHERE room_id = ?1 AND msg_seq > ?2 AND msg_seq <= ?3
+                         ORDER BY msg_seq ASC",
+                        params![room_id, mgr.last_delivered_seq as i64, min_cursor as i64],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if has_undelivered_mgr_mention.is_some() {
+                    // Inspect messages only as low as needed if a @Manager message lagged
+                    let all_after_mgr = Self::list_room_messages_conn(&conn, room_id, mgr.last_delivered_seq)?;
+                    if let Some(first_lagged_mgr) = all_after_mgr.iter().find(|m| {
+                        m.sender_kind != SenderKind::System
+                            && m.sender_id != mgr.agent_id
+                            && m.mentions.iter().any(|x| x.eq_ignore_ascii_case("Manager"))
+                    }) {
+                        min_cursor = min_cursor.min(first_lagged_mgr.msg_seq.saturating_sub(1));
+                    }
+                }
+            }
+        }
+
+        let messages = Self::list_room_messages_conn(&conn, room_id, min_cursor)?;
+        let reads_map = Self::list_room_message_reads_conn(&conn, room_id, min_cursor)?;
+        Ok(Some(RoomPendingPoolSnapshot {
+            room,
+            agents,
+            manager,
+            memberships,
+            messages,
+            reads_map,
+        }))
+    }
+
+    pub fn withdraw_room_pending_message_atomic(
+        &self,
+        room_id: &str,
+        msg_seq: u64,
+    ) -> Result<(RoomMessage, Room), ChatStoreError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+
+        let room = Self::load_room_from_conn(&tx, room_id)?
+            .ok_or_else(|| ChatStoreError::NotFound(format!("room {room_id}")))?;
+        let msg = tx
+            .query_row(
+                "SELECT room_id, msg_seq, message_id, sender_kind, sender_id, sender_name,
+                        content, mentions_json, visible_to_json, reply_to_seq, is_realtime,
+                        source_session_id, source_activation_id, created_at
+                 FROM room_messages WHERE room_id = ?1 AND msg_seq = ?2",
+                params![room_id, msg_seq as i64],
+                row_to_room_message,
+            )
+            .optional()?
+            .ok_or_else(|| {
+                ChatStoreError::NotFound(format!("消息 #{msg_seq} 不存在或已被撤回"))
+            })?;
+
+        if msg.sender_kind != SenderKind::Human {
+            return Err(ChatStoreError::InvalidInput(
+                "仅用户发出的消息支持从暂存池撤回".to_string(),
+            ));
+        }
+
+        let agents = Self::list_room_agents_conn(&tx, room_id)?;
+        let manager = Self::get_room_manager_agent_conn(&tx, room_id)?;
+        let memberships = Self::list_room_memberships_conn(&tx, room_id)?;
+        let reads_map =
+            Self::list_room_message_reads_conn(&tx, room_id, msg_seq.saturating_sub(1))?;
+        let reads_for_msg = reads_map.get(&msg_seq).map(Vec::as_slice).unwrap_or(&[]);
+
+        let status = Self::evaluate_message_consumption(
+            &msg,
+            &agents,
+            manager.as_ref(),
+            &memberships,
+            reads_for_msg,
+        );
+        if !status.delivered_agent_names.is_empty() {
+            return Err(ChatStoreError::Conflict(format!(
+                "消息 #{msg_seq} 已被以下成员消费或投递，无法从暂存池撤回：{}",
+                status.delivered_agent_names.join("、")
+            )));
+        }
+
+        tx.execute(
+            "DELETE FROM room_messages WHERE room_id = ?1 AND msg_seq = ?2",
+            params![room_id, msg_seq as i64],
+        )?;
+        tx.execute(
+            "DELETE FROM room_message_reads WHERE room_id = ?1 AND msg_seq = ?2",
+            params![room_id, msg_seq as i64],
+        )?;
+        tx.commit()?;
+        Ok((msg, room))
+    }
+
     pub fn get_agent_in_room(
         &self,
         room_id: &str,
@@ -1652,6 +2024,36 @@ You hold full visibility over the current room's configuration, workspace/node b
             return Err(ChatStoreError::InvalidInput(
                 "不能移除房间内置 @Manager".to_string(),
             ));
+        }
+
+        if let Some(mem) = Self::get_membership_conn(&tx, room_id, agent_id)? {
+            let min_other_cursor: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MIN(m.last_delivered_seq), 0)
+                     FROM room_memberships m
+                     JOIN agents a ON a.agent_id = m.agent_id
+                     WHERE m.room_id = ?1 AND m.agent_id != ?2 AND a.agent_kind = 'standard'",
+                    params![room_id, agent_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let min_other_u64 = min_other_cursor.max(0) as u64;
+            if mem.last_delivered_seq > mem.joined_at_seq
+                && mem.last_delivered_seq > min_other_u64
+            {
+                let floor_seq = mem.joined_at_seq.max(min_other_u64);
+                let delivered_msgs = Self::list_room_messages_conn(&tx, room_id, floor_seq)?;
+                let seqs: Vec<u64> = delivered_msgs
+                    .into_iter()
+                    .filter(|m| {
+                        m.msg_seq <= mem.last_delivered_seq
+                            && m.sender_kind == SenderKind::Human
+                            && Self::is_message_deliverable_to_agent(m, agent_id, &agent.name)
+                    })
+                    .map(|m| m.msg_seq)
+                    .collect();
+                let _ = Self::record_message_reads_conn(&tx, room_id, &seqs, agent_id, &agent.name);
+            }
         }
 
         let deleted_membership = tx.execute(
@@ -2151,12 +2553,11 @@ You hold full visibility over the current room's configuration, workspace/node b
         Ok((msg, room))
     }
 
-    pub fn list_room_messages(
-        &self,
+    fn list_room_messages_conn(
+        conn: &Connection,
         room_id: &str,
         after_seq: u64,
     ) -> Result<Vec<RoomMessage>, ChatStoreError> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
         let mut stmt = conn.prepare(
             "SELECT room_id, msg_seq, message_id, sender_kind, sender_id, sender_name,
                     content, mentions_json, visible_to_json, reply_to_seq, is_realtime, source_session_id, source_activation_id, created_at
@@ -2168,6 +2569,15 @@ You hold full visibility over the current room's configuration, workspace/node b
             out.push(r?);
         }
         Ok(out)
+    }
+
+    pub fn list_room_messages(
+        &self,
+        room_id: &str,
+        after_seq: u64,
+    ) -> Result<Vec<RoomMessage>, ChatStoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Self::list_room_messages_conn(&conn, room_id, after_seq)
     }
 
     pub fn list_room_messages_page(
@@ -2632,6 +3042,10 @@ You hold full visibility over the current room's configuration, workspace/node b
             let conn = self.conn.lock().expect("store mutex poisoned");
             conn.execute(
                 "DELETE FROM room_messages WHERE room_id = ?1 AND msg_seq = ?2",
+                params![room_id, msg_seq as i64],
+            )?;
+            conn.execute(
+                "DELETE FROM room_message_reads WHERE room_id = ?1 AND msg_seq = ?2",
                 params![room_id, msg_seq as i64],
             )?;
         }
@@ -3413,5 +3827,221 @@ mod tests {
             ctx.messages.iter().map(|m| m.msg_seq).collect::<Vec<_>>(),
             vec![9, 11]
         );
+    }
+
+    #[test]
+    fn test_pending_pool_withdraw_requires_human_sender_and_unconsumed() {
+        let store = ChatroomStore::open_in_memory("gpt-4.1-mini", vec![]).unwrap();
+        let room = store.create_room("pool-rules", "test").unwrap();
+
+        let (alpha, _) = store
+            .insert_agent_in_room(
+                make_test_agent("agt_alpha", "Alpha", AgentKind::Standard, Some(&room.room_id)),
+                &room.room_id,
+                10,
+                Some(3600),
+                true,
+            )
+            .unwrap();
+        let (beta, _) = store
+            .insert_agent_in_room(
+                make_test_agent("agt_beta", "Beta", AgentKind::Standard, Some(&room.room_id)),
+                &room.room_id,
+                10,
+                Some(3600),
+                true,
+            )
+            .unwrap();
+        let (mgr, _) = store
+            .insert_agent_in_room(
+                make_test_agent("agt_mgr", "pool-rules-Manager", AgentKind::RoomManager, Some(&room.room_id)),
+                &room.room_id,
+                10,
+                None,
+                true,
+            )
+            .unwrap();
+
+        // 1. Agent message (#1) cannot be withdrawn even when delivered_names is empty.
+        let (ag_msg, _) = store
+            .append_message(
+                &room.room_id,
+                SenderKind::Agent,
+                &alpha.agent_id,
+                &alpha.name,
+                "agent broadcast".to_string(),
+                vec![],
+                vec![],
+                None,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
+        let err = store
+            .withdraw_room_pending_message_atomic(&room.room_id, ag_msg.msg_seq)
+            .unwrap_err();
+        assert!(matches!(err, ChatStoreError::InvalidInput(_)), "got {err:?}");
+
+        // 2. Manager message (#2) cannot be withdrawn.
+        let (mgr_msg, _) = store
+            .append_message(
+                &room.room_id,
+                SenderKind::Manager,
+                &mgr.agent_id,
+                &mgr.name,
+                "manager notice".to_string(),
+                vec![],
+                vec![],
+                None,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
+        let err = store
+            .withdraw_room_pending_message_atomic(&room.room_id, mgr_msg.msg_seq)
+            .unwrap_err();
+        assert!(matches!(err, ChatStoreError::InvalidInput(_)), "got {err:?}");
+
+        // 3. Unconsumed Human broadcast (#3) CAN be withdrawn, and newly attached unsynced agent Gamma does NOT block it!
+        let (h_unconsumed, _) = store
+            .append_message(
+                &room.room_id,
+                SenderKind::Human,
+                "human",
+                "Admin",
+                "draft to withdraw".to_string(),
+                vec![],
+                vec![],
+                None,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
+        let (gamma, _) = store
+            .insert_agent_in_room(
+                make_test_agent("agt_gamma", "Gamma", AgentKind::Standard, Some(&room.room_id)),
+                &room.room_id,
+                10,
+                Some(3600),
+                false, // newly joined, not yet synced
+            )
+            .unwrap();
+        let snap = store
+            .get_room_pending_pool_snapshot(&room.room_id)
+            .unwrap()
+            .unwrap();
+        let h_entry = snap
+            .messages
+            .iter()
+            .find(|m| m.msg_seq == h_unconsumed.msg_seq)
+            .unwrap();
+        let status = ChatroomStore::evaluate_message_consumption(
+            h_entry,
+            &snap.agents,
+            snap.manager.as_ref(),
+            &snap.memberships,
+            snap.reads_map.get(&h_entry.msg_seq).map(Vec::as_slice).unwrap_or(&[]),
+        );
+        assert!(status.can_withdraw);
+        assert!(status.delivered_agent_names.is_empty());
+        let (withdrawn, _) = store
+            .withdraw_room_pending_message_atomic(&room.room_id, h_unconsumed.msg_seq)
+            .unwrap();
+        assert_eq!(withdrawn.msg_seq, h_unconsumed.msg_seq);
+
+        // 4. Human broadcast (#4) read via chatroom_get_context (`record_pending_human_reads`) CANNOT be withdrawn.
+        let (h_ctx_read, _) = store
+            .append_message(
+                &room.room_id,
+                SenderKind::Human,
+                "human",
+                "Admin",
+                "human msg read via context".to_string(),
+                vec![],
+                vec![],
+                None,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .record_pending_human_reads(&room.room_id, std::slice::from_ref(&h_ctx_read), &alpha)
+                .unwrap(),
+            1
+        );
+        let err = store
+            .withdraw_room_pending_message_atomic(&room.room_id, h_ctx_read.msg_seq)
+            .unwrap_err();
+        assert!(matches!(err, ChatStoreError::Conflict(_)), "got {err:?}");
+
+        // 5. Human broadcast (#5) consumed by @Manager via later @Manager mention (`mgr.last_delivered_seq` advances) CANNOT be withdrawn.
+        let (h_mgr_seen, _) = store
+            .append_message(
+                &room.room_id,
+                SenderKind::Human,
+                "human",
+                "Admin",
+                "human msg later seen by manager".to_string(),
+                vec![],
+                vec![],
+                None,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
+        let (h_call_mgr, _) = store
+            .append_message(
+                &room.room_id,
+                SenderKind::Human,
+                "human",
+                "Admin",
+                "@Manager check".to_string(),
+                vec!["Manager".to_string()],
+                vec![],
+                None,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .advance_agent_delivery_cursor(&room.room_id, &mgr.agent_id, h_call_mgr.msg_seq)
+            .unwrap();
+        let err = store
+            .withdraw_room_pending_message_atomic(&room.room_id, h_mgr_seen.msg_seq)
+            .unwrap_err();
+        assert!(matches!(err, ChatStoreError::Conflict(_)), "got {err:?}");
+
+        // 6. Human broadcast (#7) consumed by Alpha and then Alpha is removed from room CANNOT be withdrawn while Beta remains.
+        let (h_alpha_removed, _) = store
+            .append_message(
+                &room.room_id,
+                SenderKind::Human,
+                "human",
+                "Admin",
+                "human msg seen before alpha removed".to_string(),
+                vec![],
+                vec![],
+                None,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .advance_agent_delivery_cursor(&room.room_id, &alpha.agent_id, h_alpha_removed.msg_seq)
+            .unwrap();
+        store.remove_agent_from_room(&room.room_id, &alpha.agent_id).unwrap();
+        let err = store
+            .withdraw_room_pending_message_atomic(&room.room_id, h_alpha_removed.msg_seq)
+            .unwrap_err();
+        assert!(matches!(err, ChatStoreError::Conflict(_)), "got {err:?}");
+        let _ = (&beta, &gamma);
     }
 }

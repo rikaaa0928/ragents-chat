@@ -34,7 +34,7 @@
 | `POST /api/v1/rooms/{room_id}/prompts` | `MutateRoomPromptsRequest`（`set_all` / `set_member_roster` / `append` / `update_at` / `remove_at` + 可选乐观锁 `expected_version`） | 修改 `room_prompts`（上限 `20` 条、单条 `8000` 字符、总计 `32000` 字符）；版本冲突返回 `409 Conflict` |
 | `POST /api/v1/rooms/{room_id}/messages` | `PostMessageRequest { sender_name, content, mentions?, attachments? }` | 人类发言入库并触发点名投递（单 Agent 房无显式 `@` 时自动补全点名；带非 Human `@mention` 走 `Realtime` 队列）或空闲窥屏调度 |
 | `GET /api/v1/rooms/{room_id}/pending-pool` | 无 | 返回 `RoomPendingPoolResponse`（展示尚未出池送往 `ragent-base` 的房间级未读消息池） |
-| `POST /api/v1/rooms/{room_id}/pending-pool/{msg_seq}/withdraw` | 无 | 撤回尚在未投递暂存池中的指定消息 |
+| `POST /api/v1/rooms/{room_id}/pending-pool/{msg_seq}/withdraw` | 无 | 撤回尚在未投递暂存池中的指定消息（仅允许用户本人/人类发出的消息，且未被任何 Agent / Manager 投递或历史查询消费；否则返回 `400` / `409`） |
 | `POST /api/v1/rooms/{room_id}/resume-relay` | 无 | 复位 `consecutive_agent_msgs` 中继熔断计数并立即触发新一轮空闲窥屏 |
 
 ---

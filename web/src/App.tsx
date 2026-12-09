@@ -922,6 +922,7 @@ export const App: React.FC = () => {
                   : r
               )
             );
+            schedulePendingPoolRefresh(roomId, 120);
           } else if (ev.type === 'room_updated') {
             setCurrentDetail((prev) =>
               prev ? { ...prev, room: ev.room } : prev
@@ -931,6 +932,7 @@ export const App: React.FC = () => {
                 r.room.room_id === roomId ? { ...r, room: ev.room } : r
               )
             );
+            schedulePendingPoolRefresh(roomId, 120);
           } else if (ev.type === 'peek_round_status') {
             const logEntry = {
               timestamp: new Date().toISOString(),

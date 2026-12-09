@@ -765,8 +765,7 @@ async fn handle_withdraw_room_pending_message(
     let (withdrawn_message, pending_pool) = state
         .coordinator
         .withdraw_room_pending_message(&room_id, msg_seq)
-        .await
-        .map_err(|e| ChatApiError::Http(StatusCode::CONFLICT, e.to_string()))?;
+        .await?;
     Ok(Json(json!({
         "withdrawn_message": withdrawn_message,
         "pending_pool": pending_pool,

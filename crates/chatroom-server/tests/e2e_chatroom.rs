@@ -5320,3 +5320,426 @@ async fn test_free_agent_create_private_room_e2e() {
     cancel.cancel();
 }
 
+struct PendingPoolWithdrawBackend;
+
+#[async_trait]
+impl ModelBackend for PendingPoolWithdrawBackend {
+    async fn create_response(
+        &self,
+        _endpoint: &ModelEndpointConfig,
+        request: CreateResponseBody,
+    ) -> Result<ResponseResource, CoreError> {
+        let mut last_item_is_tool_output = false;
+        let mut latest_user = String::new();
+        if let Some(Input::Items(ref items)) = request.input {
+            for item in items {
+                match item {
+                    Item::Message { role, content, .. } if *role == MessageRole::User => {
+                        let mut txt = String::new();
+                        for part in content {
+                            match part {
+                                MessageContent::InputText { text }
+                                | MessageContent::OutputText { text, .. }
+                                | MessageContent::PlainText { text } => txt.push_str(text),
+                                _ => {}
+                            }
+                        }
+                        latest_user = txt;
+                        last_item_is_tool_output = false;
+                    }
+                    Item::FunctionCallOutput { .. } => {
+                        last_item_is_tool_output = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if last_item_is_tool_output {
+            return Ok(make_openresponses_resource(
+                "resp_pool_done",
+                "gpt-4.1-mini",
+                vec![Item::assistant_message("Observed.")],
+                None,
+            ));
+        }
+        if latest_user.contains("go speak") {
+            return Ok(make_openresponses_resource(
+                "resp_pool_speak",
+                "gpt-4.1-mini",
+                vec![Item::FunctionCall {
+                    id: Some("fc_pool_speak".into()),
+                    call_id: "call_pool_speak_1".into(),
+                    name: "chatroom_speak".into(),
+                    arguments: json!({
+                        "content": "ALPHA_BROADCAST_UNCONSUMED",
+                        "mentions": []
+                    })
+                    .to_string(),
+                    status: Some(FunctionCallStatus::Completed),
+                }],
+                None,
+            ));
+        }
+        Ok(make_openresponses_resource(
+            "resp_pool_obs",
+            "gpt-4.1-mini",
+            vec![Item::assistant_message("Observed.")],
+            None,
+        ))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_room_pending_pool_withdraw_human_and_unconsumed_only_e2e() {
+    let chatroom_wasm = chatroom_wasm_path();
+    if !chatroom_wasm.exists() {
+        return;
+    }
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let api_store = SqliteStore::open_in_memory().unwrap();
+    let mut api_exts = ApiServerExtensions::new();
+    api_exts.add_authn(Arc::new(StaticTokenAuthnPlugin::new("api-tok")));
+    let api_state = ApiServerState::new(api_store, DEFAULT_LEASE_TTL_MS).with_extensions(api_exts);
+    let cancel = CancellationToken::new();
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = serve_tcp(api_listener, api_state, cancel.clone())
+        .await
+        .unwrap();
+    let api_base = format!("http://{api_addr}");
+
+    let backend = Arc::new(PendingPoolWithdrawBackend);
+
+    let mut models = BTreeMap::new();
+    models.insert(
+        "gpt-4.1-mini".to_string(),
+        LocalModelConfig {
+            base_url: "http://127.0.0.1:9/v1".to_string(),
+            api_key: Some("sk-test".to_string()),
+            api_key_env: None,
+            extra_headers: BTreeMap::new(),
+            default_temperature: Some(0.0),
+            default_max_output_tokens: Some(1024),
+        },
+    );
+
+    let mut allowed_dirs = default_allowed_workspace_dirs();
+    allowed_dirs.push(tmp_dir.path().to_path_buf());
+
+    let daemon_cfg = DaemonConfig {
+        node_id: NodeId::new("node-pool-withdraw-e2e"),
+        server_url: api_base.clone(),
+        auth_token: Some("api-tok".to_string()),
+        executor_mode: ExecutorMode::InProcess,
+        max_concurrent_runners: 8,
+        max_turns: None,
+        default_system_prompt: "You are a helpful agent.".to_string(),
+        default_model: Some("gpt-4.1-mini".to_string()),
+        temp_root_dir: tmp_dir.path().join("daemon-tmp"),
+        extensions_dir: chatroom_wasm.parent().unwrap().to_path_buf(),
+        allowed_workspace_dirs: allowed_dirs,
+        labels: BTreeMap::new(),
+        auto_discover_models: false,
+        use_cluster_models: true,
+        models,
+        extensions: vec![],
+        interceptors: vec![],
+        default_permissions: PermissionPolicyLayer::default(),
+    };
+
+    let daemon = AgentDaemon::new(daemon_cfg).with_model_backend(backend);
+    daemon.start(cancel.clone()).await.unwrap();
+
+    let chat_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let chat_addr = chat_listener.local_addr().unwrap();
+    let chat_base = format!("http://{chat_addr}");
+    let chat_auth_token = "chat-pool-tok";
+
+    let ragents_client =
+        RagentsClient::new(&api_base).with_auth_token(Some("api-tok".to_string()));
+    let default_extensions = vec![ExtensionSpec {
+        name: "chatroom".to_string(),
+        path: chatroom_wasm.to_string_lossy().to_string(),
+        enabled: true,
+        config: json!({}),
+        allowed_dirs: vec![],
+        filter_env: vec![],
+    }];
+
+    let chat_store = ChatroomStore::open_in_memory("gpt-4.1-mini", default_extensions).unwrap();
+    let coordinator =
+        RoomCoordinator::new(chat_store.clone(), ragents_client.clone(), chat_base.clone());
+    let chat_state = ChatServerState::new(coordinator.clone(), Some(chat_auth_token.to_string()));
+    serve_chat_tcp(chat_listener, chat_state, cancel.clone())
+        .await
+        .unwrap();
+
+    let http = reqwest::Client::new();
+    for _ in 0..40 {
+        if let Ok(Some(node)) = ragents_client
+            .get_node(&NodeId::new("node-pool-withdraw-e2e"))
+            .await
+        {
+            if node.status.phase == NodePhase::Ready {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let ws_dir = tmp_dir.path().join("pool_ws");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let ws_str = ws_dir.to_string_lossy().to_string();
+
+    let created_room: RoomDetailResponse = http
+        .post(format!("{chat_base}/api/v1/rooms"))
+        .bearer_auth(chat_auth_token)
+        .json(&CreateRoomRequest {
+            name: "PoolLab".to_string(),
+            description: "Pool withdraw test".to_string(),
+            default_agent_name: Some("Alpha".to_string()),
+            default_agent_role: None,
+            default_agent_persona: Some("You are Alpha.".to_string()),
+            default_agent_model: Some("gpt-4.1-mini".to_string()),
+            reasoning_effort: None,
+            reasoning_summary: None,
+            web_search: None,
+            prompt_hint: None,
+            node_id: Some("node-pool-withdraw-e2e".to_string()),
+            workspace_path: Some(ws_str.clone()),
+            room_prompts: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let room_id = created_room.room.room_id.clone();
+
+    // Add second agent Beta so broadcasts remain in pending pool
+    let _: RoomAgentPublic = http
+        .post(format!("{chat_base}/api/v1/rooms/{room_id}/agents"))
+        .bearer_auth(chat_auth_token)
+        .json(&CreateAgentRequest {
+            name: "Beta".to_string(),
+            role_title: "Reviewer".to_string(),
+            avatar: "🦊".to_string(),
+            persona_prompt: "You are Beta.".to_string(),
+            model: Some("gpt-4.1-mini".to_string()),
+            reasoning_effort: None,
+            reasoning_summary: None,
+            web_search: None,
+            prompt_hint: None,
+            node_id: Some("node-pool-withdraw-e2e".to_string()),
+            workspace_path: Some(ws_str.clone()),
+            room_lock_secs: Some(3600),
+            initial_context_limit: Some(10),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Ensure peek is disabled so unmentioned messages stay in pending pool
+    let _: Room = http
+        .patch(format!("{chat_base}/api/v1/rooms/{room_id}"))
+        .bearer_auth(chat_auth_token)
+        .json(&PatchRoomRequest {
+            peek_enabled: Some(false),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // 1. Trigger Alpha Turn 1 -> Alpha posts broadcast ALPHA_BROADCAST_UNCONSUMED
+    let _: RoomMessage = http
+        .post(format!("{chat_base}/api/v1/rooms/{room_id}/messages"))
+        .bearer_auth(chat_auth_token)
+        .json(&PostMessageRequest {
+            sender_name: "Human".to_string(),
+            content: "@Alpha go speak".to_string(),
+            mentions: vec!["Alpha".to_string()],
+            visible_to: vec![],
+            reply_to_seq: None,
+            is_realtime: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mut agent_msg_seq = None;
+    for _ in 0..120 {
+        let d: RoomDetailResponse = http
+            .get(format!("{chat_base}/api/v1/rooms/{room_id}"))
+            .bearer_auth(chat_auth_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(m) = d
+            .messages
+            .iter()
+            .find(|m| m.content.contains("ALPHA_BROADCAST_UNCONSUMED"))
+        {
+            if d.agents.iter().all(|a| a.runtime_state == AgentRuntimeState::Idle) {
+                agent_msg_seq = Some(m.msg_seq);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    let agent_msg_seq = agent_msg_seq.expect("Alpha broadcast message missing");
+
+    // Agent message has delivered_agent_names = [] yet MUST have can_withdraw = false, and API rejects withdraw!
+    let pool1: RoomPendingPoolResponse = http
+        .get(format!("{chat_base}/api/v1/rooms/{room_id}/pending-pool"))
+        .bearer_auth(chat_auth_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ag_pool_entry = pool1
+        .waiting_messages
+        .iter()
+        .find(|m| m.msg_seq == agent_msg_seq)
+        .unwrap();
+    assert!(!ag_pool_entry.can_withdraw);
+    assert!(ag_pool_entry.delivered_agent_names.is_empty());
+
+    let reject_agent_resp = http
+        .post(format!(
+            "{chat_base}/api/v1/rooms/{room_id}/pending-pool/{agent_msg_seq}/withdraw"
+        ))
+        .bearer_auth(chat_auth_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reject_agent_resp.status().as_u16(), 400);
+
+    // 2. Post unmentioned Human broadcast H_CTX -> unconsumed -> can_withdraw = true initially
+    let h_ctx_msg: RoomMessage = http
+        .post(format!("{chat_base}/api/v1/rooms/{room_id}/messages"))
+        .bearer_auth(chat_auth_token)
+        .json(&PostMessageRequest {
+            sender_name: "Human".to_string(),
+            content: "HUMAN_BROADCAST_BEFORE_CTX".to_string(),
+            mentions: vec![],
+            visible_to: vec![],
+            reply_to_seq: None,
+            is_realtime: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pool2: RoomPendingPoolResponse = http
+        .get(format!("{chat_base}/api/v1/rooms/{room_id}/pending-pool"))
+        .bearer_auth(chat_auth_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(pool2
+        .waiting_messages
+        .iter()
+        .any(|m| m.msg_seq == h_ctx_msg.msg_seq && m.can_withdraw));
+
+    // Have Alpha consume H_CTX via internal chatroom_get_context
+    let alpha_secret = chat_store
+        .get_agent(&created_room.agents[0].agent_id)
+        .unwrap()
+        .unwrap()
+        .agent_secret_token;
+    let ctx_call_resp = http
+        .post(format!("{chat_base}/api/v1/internal/room-context"))
+        .bearer_auth(&alpha_secret)
+        .json(&json!({
+            "agent_id": created_room.agents[0].agent_id,
+            "limit": 10
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ctx_call_resp.status().as_u16(), 200);
+
+    let pool3: RoomPendingPoolResponse = http
+        .get(format!("{chat_base}/api/v1/rooms/{room_id}/pending-pool"))
+        .bearer_auth(chat_auth_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let h_entry_after_ctx = pool3
+        .waiting_messages
+        .iter()
+        .find(|m| m.msg_seq == h_ctx_msg.msg_seq)
+        .unwrap();
+    assert!(!h_entry_after_ctx.can_withdraw);
+    assert!(h_entry_after_ctx
+        .delivered_agent_names
+        .iter()
+        .any(|n| n.contains("Alpha")));
+
+    let reject_consumed_resp = http
+        .post(format!(
+            "{chat_base}/api/v1/rooms/{room_id}/pending-pool/{}/withdraw",
+            h_ctx_msg.msg_seq
+        ))
+        .bearer_auth(chat_auth_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reject_consumed_resp.status().as_u16(), 409);
+
+    // 3. Post a genuinely unconsumed Human broadcast -> can_withdraw = true -> withdraw succeeds!
+    let h_ok_msg: RoomMessage = http
+        .post(format!("{chat_base}/api/v1/rooms/{room_id}/messages"))
+        .bearer_auth(chat_auth_token)
+        .json(&PostMessageRequest {
+            sender_name: "Human".to_string(),
+            content: "HUMAN_UNCONSUMED_OK".to_string(),
+            mentions: vec![],
+            visible_to: vec![],
+            reply_to_seq: None,
+            is_realtime: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ok_withdraw = http
+        .post(format!(
+            "{chat_base}/api/v1/rooms/{room_id}/pending-pool/{}/withdraw",
+            h_ok_msg.msg_seq
+        ))
+        .bearer_auth(chat_auth_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_withdraw.status().as_u16(), 200);
+
+    cancel.cancel();
+}
+
