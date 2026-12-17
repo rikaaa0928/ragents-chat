@@ -1259,12 +1259,20 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
     );
   };
 
-  const renderStatusDot = (state: RoomAgent['runtime_state']) => {
+  const renderStatusDot = (state: RoomAgent['runtime_state'], bgCount = 0) => {
     if (state === 'thinking') {
       return <span className="w-2 h-2 rounded-full bg-blue-500 animate-ping inline-block shrink-0" />;
     }
     if (state === 'waiting_permission') {
       return <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse inline-block shrink-0" />;
+    }
+    if (bgCount > 0) {
+      return (
+        <span
+          className="w-2 h-2 rounded-full bg-cyan-500 animate-pulse inline-block shrink-0"
+          title={`有 ${bgCount} 个后台进程运行中`}
+        />
+      );
     }
     return <span className="w-2 h-2 rounded-full bg-emerald-500 inline-block shrink-0" />;
   };
@@ -1419,7 +1427,7 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
                         : 'bg-transparent border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                     }`}
                   >
-                    {renderStatusDot(ag.runtime_state)}
+                    {renderStatusDot(ag.runtime_state, ag.running_background_process_count || 0)}
                     <span>{isMgr ? '🎩' : ag.avatar}</span>
                     <span>@{dispName}</span>
                     {ag.runtime_state === 'waiting_permission' && (
@@ -1440,7 +1448,10 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
               {/* Active Agent Sub-Header & Quick Actions */}
               <div className="px-3.5 py-2 border-b border-[var(--border-subtle)] bg-[var(--bg-main)] flex items-center justify-between gap-2 shrink-0">
                 <div className="flex items-center gap-1.5 min-w-0 overflow-hidden">
-                  {renderStatusDot(inspectedAgent.runtime_state)}
+                  {renderStatusDot(
+                    inspectedAgent.runtime_state,
+                    inspectedAgent.running_background_process_count || 0
+                  )}
                   <span className="text-sm shrink-0">
                     {isManagerAgent(inspectedAgent) ? '🎩' : inspectedAgent.avatar}
                   </span>
@@ -1504,7 +1515,16 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
               </div>
 
               {/* Active Room / Lock Status & Multi-Room Strip (Standard Agents) */}
-              {!isManagerAgent(inspectedAgent) && (
+              {!isManagerAgent(inspectedAgent) && (() => {
+                const activeBgCount = inspectedAgent.running_background_process_count || 0;
+                const hasActiveActivation =
+                  inspectedAgent.runtime_state !== 'idle' ||
+                  Boolean(inspectedAgent.active_activation_id);
+                const hasActiveWork = hasActiveActivation || activeBgCount > 0;
+                const lockCountdown = !hasActiveWork
+                  ? formatLockCountdown(inspectedAgent.room_locked_until, nowMs)
+                  : null;
+                return (
                 <div className="px-3.5 py-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/70 flex flex-wrap items-center justify-between gap-1.5 text-[10.5px] shrink-0">
                   <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
                     {inspectedAgent.is_locked ? (
@@ -1513,9 +1533,15 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
                         <span className="truncate max-w-[180px]">
                           锁定「{inspectedAgent.active_room_name || inspectedAgent.active_room_id}」
                         </span>
-                        {formatLockCountdown(inspectedAgent.room_locked_until, nowMs) && (
+                        {hasActiveActivation && (
+                          <span className="font-mono-code">· 执行中</span>
+                        )}
+                        {activeBgCount > 0 && (
+                          <span className="font-mono-code">· 后台({activeBgCount})</span>
+                        )}
+                        {lockCountdown && (
                           <span className="font-mono-code">
-                            · {formatLockCountdown(inspectedAgent.room_locked_until, nowMs)}
+                            · {lockCountdown}
                           </span>
                         )}
                       </span>
@@ -1544,7 +1570,7 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
                       )}
                   </div>
 
-                  {inspectedAgent.is_locked && onReleaseAgentLock ? (
+                  {inspectedAgent.is_locked && !hasActiveWork && onReleaseAgentLock ? (
                     <button
                       type="button"
                       onClick={() => onReleaseAgentLock(inspectedAgent.agent_id)}
@@ -1554,20 +1580,29 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
                       <Unlock className="w-3 h-3" />
                       <span>释放锁定</span>
                     </button>
+                  ) : inspectedAgent.is_locked && hasActiveWork ? (
+                    <span
+                      className="px-2 py-0.5 rounded-md bg-blue-500/12 border border-blue-500/25 text-blue-600 dark:text-blue-300 font-medium shrink-0"
+                      title="当前仍有活跃回合或后台进程，全部完成后才开始计算空闲锁定时间"
+                    >
+                      {activeBgCount > 0 && !hasActiveActivation
+                        ? `⚙️ 后台任务 (${activeBgCount})`
+                        : '⚡ 任务执行中'}
+                    </span>
                   ) : (
                     !inspectedAgent.is_locked &&
                     onCreatePrivateRoom && (
                       <button
                         type="button"
                         disabled={
-                          inspectedAgent.runtime_state !== 'idle' ||
+                          hasActiveWork ||
                           creatingPrivateRoomAgentId === inspectedAgent.agent_id
                         }
                         onClick={() => onCreatePrivateRoom(inspectedAgent.agent_id)}
                         className="px-2 py-0.5 rounded-md bg-violet-500/12 hover:bg-violet-500/22 border border-violet-500/30 text-violet-700 dark:text-violet-300 font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed shrink-0 transition-colors"
                         title={
-                          inspectedAgent.runtime_state !== 'idle'
-                            ? '该智能体当前回合尚未结束，请等待空闲后再建私聊房'
+                          hasActiveWork
+                            ? '该智能体当前仍有运行中任务或后台进程，请等待空闲后再建私聊房'
                             : '一键创建只有你和该 Free 智能体的 1v1 私聊房间'
                         }
                       >
@@ -1581,7 +1616,8 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
                     )
                   )}
                 </div>
-              )}
+                );
+              })()}
 
               {/* Collapsible Config Drawer */}
               {configDrawerOpen && (
@@ -3414,13 +3450,18 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
               const unread = Math.max(0, roomLastSeq - (a.last_delivered_seq || 0));
               const activity = agentActivities[a.agent_id] || '';
               const dispName = getAgentDisplayName(a);
+              const activeBgCount = a.running_background_process_count || 0;
+              const hasActiveActivation =
+                a.runtime_state !== 'idle' || Boolean(a.active_activation_id);
+              const hasActiveWork = hasActiveActivation || activeBgCount > 0;
               const lockedElsewhere =
                 Boolean(a.is_locked) && a.active_room_id !== room?.room_id;
               const lockedHere =
                 Boolean(a.is_locked) && a.active_room_id === room?.room_id;
-              const countdown = a.is_locked
-                ? formatLockCountdown(a.room_locked_until, nowMs)
-                : null;
+              const countdown =
+                a.is_locked && !hasActiveWork
+                  ? formatLockCountdown(a.room_locked_until, nowMs)
+                  : null;
               const joinedCount = a.joined_rooms?.length || 1;
               return (
                 <div
@@ -3439,7 +3480,7 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
                 >
                   <div className="flex items-center justify-between gap-1.5">
                     <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)] min-w-0 flex-wrap">
-                      {renderStatusDot(a.runtime_state)}
+                      {renderStatusDot(a.runtime_state, activeBgCount)}
                       <span className="truncate">
                         {a.avatar} @{dispName}
                       </span>
@@ -3496,12 +3537,20 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
                         <span className="truncate">
                           锁定于「{a.active_room_name || '其他房间'}」
                         </span>
+                        {hasActiveActivation && <span className="font-mono-code">·执行中</span>}
+                        {activeBgCount > 0 && (
+                          <span className="font-mono-code">·后台{activeBgCount}</span>
+                        )}
                         {countdown && <span className="font-mono-code">{countdown}</span>}
                       </span>
                     ) : lockedHere ? (
                       <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-600 dark:text-blue-300">
                         <Lock className="w-2.5 h-2.5 shrink-0" />
                         <span>本房锁定中</span>
+                        {hasActiveActivation && <span className="font-mono-code">·执行中</span>}
+                        {activeBgCount > 0 && (
+                          <span className="font-mono-code">·后台{activeBgCount}</span>
+                        )}
                         {countdown && <span className="font-mono-code">{countdown}</span>}
                       </span>
                     ) : (
@@ -3521,7 +3570,7 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
                           @{a.waiting_here_count}
                         </span>
                       )}
-                      {a.is_locked && onReleaseAgentLock ? (
+                      {a.is_locked && !hasActiveWork && onReleaseAgentLock ? (
                         <button
                           type="button"
                           onClick={(e) => {
@@ -3540,7 +3589,7 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
                           <button
                             type="button"
                             disabled={
-                              a.runtime_state !== 'idle' ||
+                              hasActiveWork ||
                               creatingPrivateRoomAgentId === a.agent_id
                             }
                             onClick={(e) => {
@@ -3548,8 +3597,8 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
                               onCreatePrivateRoom(a.agent_id);
                             }}
                             title={
-                              a.runtime_state !== 'idle'
-                                ? '该智能体当前回合尚未结束，请等待空闲后再建私聊房'
+                              hasActiveWork
+                                ? '该智能体当前仍有运行中任务或后台进程，请等待空闲后再建私聊房'
                                 : '一键创建只有你和该 Free 智能体的 1v1 私聊房间'
                             }
                             className="px-1.5 py-0.5 rounded bg-violet-500/12 hover:bg-violet-500/22 border border-violet-500/30 text-violet-700 dark:text-violet-300 font-medium inline-flex items-center gap-0.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
@@ -3581,6 +3630,8 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
                         ? '🔵思考'
                         : a.runtime_state === 'waiting_permission'
                         ? '🟠待批'
+                        : activeBgCount > 0
+                        ? `⚙️后台(${activeBgCount})`
                         : '🟢空闲'}{' '}
                       · #{a.last_delivered_seq}/#{roomLastSeq}
                       {unread > 0 ? `(+${unread})` : ''}

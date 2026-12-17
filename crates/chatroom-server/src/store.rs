@@ -684,7 +684,10 @@ You hold full visibility over the current room's configuration, workspace/node b
         Self::load_room_from_conn(&conn, room_id)
     }
 
-    fn load_room_from_conn(conn: &Connection, room_id: &str) -> Result<Option<Room>, ChatStoreError> {
+    fn load_room_from_conn(
+        conn: &Connection,
+        room_id: &str,
+    ) -> Result<Option<Room>, ChatStoreError> {
         let sql = format!("SELECT {ROOM_SELECT_COLS} FROM rooms r WHERE r.room_id = ?1");
         conn.query_row(&sql, params![room_id], parse_room_row)
             .optional()
@@ -755,9 +758,7 @@ You hold full visibility over the current room's configuration, workspace/node b
             "add" => {
                 let text = req.content.as_deref().unwrap_or("").trim().to_string();
                 if text.is_empty() {
-                    return Err(ChatStoreError::InvalidInput(
-                        "公告内容不能为空".to_string(),
-                    ));
+                    return Err(ChatStoreError::InvalidInput("公告内容不能为空".to_string()));
                 }
                 next.push(text);
             }
@@ -902,7 +903,11 @@ You hold full visibility over the current room's configuration, workspace/node b
         Self::make_unique_manager_name_conn(&conn, room_name, room_id, exclude_agent_id)
     }
 
-    pub fn patch_room(&self, room_id: &str, patch: PatchRoomRequest) -> Result<Room, ChatStoreError> {
+    pub fn patch_room(
+        &self,
+        room_id: &str,
+        patch: PatchRoomRequest,
+    ) -> Result<Room, ChatStoreError> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         let mut room = Self::load_room_from_conn(&tx, room_id)?
@@ -1478,9 +1483,13 @@ You hold full visibility over the current room's configuration, workspace/node b
              LIMIT 1",
             Self::AGENT_SELECT_COLS
         );
-        conn.query_row(&sql, params![name.trim().trim_start_matches('@')], Self::row_to_agent)
-            .optional()
-            .map_err(Into::into)
+        conn.query_row(
+            &sql,
+            params![name.trim().trim_start_matches('@')],
+            Self::row_to_agent,
+        )
+        .optional()
+        .map_err(Into::into)
     }
 
     pub fn get_membership(
@@ -1710,8 +1719,7 @@ You hold full visibility over the current room's configuration, workspace/node b
             }
         }
 
-        let can_withdraw =
-            msg.sender_kind == SenderKind::Human && delivered_agent_names.is_empty();
+        let can_withdraw = msg.sender_kind == SenderKind::Human && delivered_agent_names.is_empty();
         MessageConsumptionStatus {
             waiting_agent_names,
             waiting_agent_ids,
@@ -1750,7 +1758,8 @@ You hold full visibility over the current room's configuration, workspace/node b
                     .optional()?;
                 if has_undelivered_mgr_mention.is_some() {
                     // Inspect messages only as low as needed if a @Manager message lagged
-                    let all_after_mgr = Self::list_room_messages_conn(&conn, room_id, mgr.last_delivered_seq)?;
+                    let all_after_mgr =
+                        Self::list_room_messages_conn(&conn, room_id, mgr.last_delivered_seq)?;
                     if let Some(first_lagged_mgr) = all_after_mgr.iter().find(|m| {
                         m.sender_kind != SenderKind::System
                             && m.sender_id != mgr.agent_id
@@ -1794,9 +1803,7 @@ You hold full visibility over the current room's configuration, workspace/node b
                 row_to_room_message,
             )
             .optional()?
-            .ok_or_else(|| {
-                ChatStoreError::NotFound(format!("消息 #{msg_seq} 不存在或已被撤回"))
-            })?;
+            .ok_or_else(|| ChatStoreError::NotFound(format!("消息 #{msg_seq} 不存在或已被撤回")))?;
 
         if msg.sender_kind != SenderKind::Human {
             return Err(ChatStoreError::InvalidInput(
@@ -2038,8 +2045,7 @@ You hold full visibility over the current room's configuration, workspace/node b
                 )
                 .unwrap_or(0);
             let min_other_u64 = min_other_cursor.max(0) as u64;
-            if mem.last_delivered_seq > mem.joined_at_seq
-                && mem.last_delivered_seq > min_other_u64
+            if mem.last_delivered_seq > mem.joined_at_seq && mem.last_delivered_seq > min_other_u64
             {
                 let floor_seq = mem.joined_at_seq.max(min_other_u64);
                 let delivered_msgs = Self::list_room_messages_conn(&tx, room_id, floor_seq)?;
@@ -2143,11 +2149,15 @@ You hold full visibility over the current room's configuration, workspace/node b
         lock_secs: u64,
     ) -> Result<RoomAgent, ChatStoreError> {
         let now = Utc::now();
-        let locked_until = now + chrono::Duration::seconds(lock_secs as i64);
+        let locked_until = if lock_secs > 0 {
+            Some((now + chrono::Duration::seconds(lock_secs as i64)).to_rfc3339())
+        } else {
+            None
+        };
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute(
             "UPDATE agents SET active_room_id = ?1, room_locked_until = ?2 WHERE agent_id = ?3",
-            params![room_id, locked_until.to_rfc3339(), agent_id],
+            params![room_id, locked_until, agent_id],
         )?;
         Self::get_agent_conn(&conn, agent_id, Some(room_id))?
             .ok_or_else(|| ChatStoreError::NotFound(format!("agent {agent_id}")))
@@ -2160,11 +2170,33 @@ You hold full visibility over the current room's configuration, workspace/node b
         lock_secs: u64,
     ) -> Result<Option<RoomAgent>, ChatStoreError> {
         let now = Utc::now();
-        let locked_until = now + chrono::Duration::seconds(lock_secs as i64);
+        let locked_until = if lock_secs > 0 {
+            Some((now + chrono::Duration::seconds(lock_secs as i64)).to_rfc3339())
+        } else {
+            None
+        };
         let conn = self.conn.lock().expect("store mutex poisoned");
         let changed = conn.execute(
             "UPDATE agents SET room_locked_until = ?1 WHERE agent_id = ?2 AND active_room_id = ?3",
-            params![locked_until.to_rfc3339(), agent_id, expected_room_id],
+            params![locked_until, agent_id, expected_room_id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        Self::get_agent_conn(&conn, agent_id, Some(expected_room_id))
+    }
+
+    pub fn set_agent_room_locked_until(
+        &self,
+        agent_id: &str,
+        expected_room_id: &str,
+        locked_until: Option<DateTime<Utc>>,
+    ) -> Result<Option<RoomAgent>, ChatStoreError> {
+        let locked_str = locked_until.map(|dt| dt.to_rfc3339());
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let changed = conn.execute(
+            "UPDATE agents SET room_locked_until = ?1 WHERE agent_id = ?2 AND active_room_id = ?3",
+            params![locked_str, agent_id, expected_room_id],
         )?;
         if changed == 0 {
             return Ok(None);
@@ -2755,8 +2787,10 @@ You hold full visibility over the current room's configuration, workspace/node b
         fallback_limit: u32,
     ) -> Result<Vec<RoomMessage>, ChatStoreError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let membership = Self::get_membership_conn(&conn, room_id, &agent.agent_id)?
-            .ok_or_else(|| ChatStoreError::NotFound(format!("membership {room_id}/{}", agent.agent_id)))?;
+        let membership =
+            Self::get_membership_conn(&conn, room_id, &agent.agent_id)?.ok_or_else(|| {
+                ChatStoreError::NotFound(format!("membership {room_id}/{}", agent.agent_id))
+            })?;
         let is_mgr = agent.is_manager();
         let limit = if membership.initial_context_limit > 0 {
             membership.initial_context_limit as usize
@@ -2982,11 +3016,8 @@ You hold full visibility over the current room's configuration, workspace/node b
                 in_range
             }
         } else if let Some(b) = before_seq {
-            let candidates: Vec<RoomMessage> = visible
-                .iter()
-                .filter(|m| m.msg_seq < b)
-                .cloned()
-                .collect();
+            let candidates: Vec<RoomMessage> =
+                visible.iter().filter(|m| m.msg_seq < b).cloned().collect();
             let start = candidates.len().saturating_sub(lim);
             candidates[start..].to_vec()
         } else {
@@ -3236,11 +3267,10 @@ fn row_to_room_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<RoomMessage> {
 
 fn map_schedule_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentSchedule> {
     let spec_str: String = r.get(5)?;
-    let spec: AgentScheduleSpec = serde_json::from_str(&spec_str).unwrap_or(
-        AgentScheduleSpec::Interval {
+    let spec: AgentScheduleSpec =
+        serde_json::from_str(&spec_str).unwrap_or(AgentScheduleSpec::Interval {
             interval_seconds: 3600,
-        },
-    );
+        });
     let summary = format_schedule_summary(&spec);
     let delivery_str: String = r.get(6)?;
     let delivery_mode = ScheduleDeliveryMode::parse(&delivery_str);
@@ -3277,7 +3307,12 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    fn make_test_agent(id: &str, name: &str, kind: AgentKind, active_room_id: Option<&str>) -> RoomAgent {
+    fn make_test_agent(
+        id: &str,
+        name: &str,
+        kind: AgentKind,
+        active_room_id: Option<&str>,
+    ) -> RoomAgent {
         RoomAgent {
             agent_id: id.to_string(),
             room_id: active_room_id.unwrap_or_default().to_string(),
@@ -3367,13 +3402,19 @@ mod tests {
     }
 
     #[test]
-    fn test_self_messages_excluded_from_agent_unread_and_cursor_advances_across_non_deliverable_gaps() {
+    fn test_self_messages_excluded_from_agent_unread_and_cursor_advances_across_non_deliverable_gaps(
+    ) {
         let store = ChatroomStore::open_in_memory("gpt-4.1-mini", vec![]).unwrap();
         let room = store.create_room("amd-manager", "test").unwrap();
 
         let (moss, _) = store
             .insert_agent_in_room(
-                make_test_agent("agt_moss", "MossLead", AgentKind::Standard, Some(&room.room_id)),
+                make_test_agent(
+                    "agt_moss",
+                    "MossLead",
+                    AgentKind::Standard,
+                    Some(&room.room_id),
+                ),
                 &room.room_id,
                 10,
                 Some(3600),
@@ -3382,7 +3423,12 @@ mod tests {
             .unwrap();
         let (_gufo, _) = store
             .insert_agent_in_room(
-                make_test_agent("agt_gufo", "GufoCore", AgentKind::Standard, Some(&room.room_id)),
+                make_test_agent(
+                    "agt_gufo",
+                    "GufoCore",
+                    AgentKind::Standard,
+                    Some(&room.room_id),
+                ),
                 &room.room_id,
                 10,
                 Some(3600),
@@ -3562,15 +3608,24 @@ mod tests {
     fn test_decoupled_agent_naming_permissions_and_cleanup() {
         let store = ChatroomStore::open_in_memory("gpt-4.1-mini", vec![]).unwrap();
         let r1 = store.create_room("alpha", "").unwrap();
-        store.set_room_binding(&r1.room_id, Some("node-1"), Some("/tmp/ws-shared")).unwrap();
+        store
+            .set_room_binding(&r1.room_id, Some("node-1"), Some("/tmp/ws-shared"))
+            .unwrap();
         let r2 = store.create_room("beta", "").unwrap();
-        store.set_room_binding(&r2.room_id, Some("node-1"), Some("/tmp/ws-shared")).unwrap();
+        store
+            .set_room_binding(&r2.room_id, Some("node-1"), Some("/tmp/ws-shared"))
+            .unwrap();
         let r3 = store.create_room("gamma", "").unwrap();
 
         // Standard agent cannot use reserved manager names.
         assert!(store
             .insert_agent_in_room(
-                make_test_agent("agt_bad1", "Manager", AgentKind::Standard, Some(&r1.room_id)),
+                make_test_agent(
+                    "agt_bad1",
+                    "Manager",
+                    AgentKind::Standard,
+                    Some(&r1.room_id)
+                ),
                 &r1.room_id,
                 10,
                 None,
@@ -3579,7 +3634,12 @@ mod tests {
             .is_err());
         assert!(store
             .insert_agent_in_room(
-                make_test_agent("agt_bad2", "foo-manager", AgentKind::Standard, Some(&r1.room_id)),
+                make_test_agent(
+                    "agt_bad2",
+                    "foo-manager",
+                    AgentKind::Standard,
+                    Some(&r1.room_id)
+                ),
                 &r1.room_id,
                 10,
                 None,
@@ -3590,7 +3650,12 @@ mod tests {
         // Room manager gets unique {room_name}-Manager and renames with room rename.
         let (mgr1, _) = store
             .insert_agent_in_room(
-                make_test_agent("agt_mgr1", "Manager", AgentKind::RoomManager, Some(&r1.room_id)),
+                make_test_agent(
+                    "agt_mgr1",
+                    "Manager",
+                    AgentKind::RoomManager,
+                    Some(&r1.room_id),
+                ),
                 &r1.room_id,
                 10,
                 None,
@@ -3622,7 +3687,12 @@ mod tests {
         // Global unique name collision rejected across rooms.
         let (worker, _) = store
             .insert_agent_in_room(
-                make_test_agent("agt_w1", "alpha_Coder", AgentKind::Standard, Some(&r1.room_id)),
+                make_test_agent(
+                    "agt_w1",
+                    "alpha_Coder",
+                    AgentKind::Standard,
+                    Some(&r1.room_id),
+                ),
                 &r1.room_id,
                 10,
                 Some(3600),
@@ -3631,7 +3701,12 @@ mod tests {
             .unwrap();
         assert!(store
             .insert_agent_in_room(
-                make_test_agent("agt_w2", "alpha_coder", AgentKind::Standard, Some(&r2.room_id)),
+                make_test_agent(
+                    "agt_w2",
+                    "alpha_coder",
+                    AgentKind::Standard,
+                    Some(&r2.room_id)
+                ),
                 &r2.room_id,
                 10,
                 Some(3600),
@@ -3640,8 +3715,12 @@ mod tests {
             .is_err());
 
         // Attach worker to r2 (shares /tmp/ws-shared) and r3 (floating).
-        store.attach_existing_agent_to_room(&r2.room_id, &worker.agent_id, 10).unwrap();
-        store.attach_existing_agent_to_room(&r3.room_id, &worker.agent_id, 10).unwrap();
+        store
+            .attach_existing_agent_to_room(&r2.room_id, &worker.agent_id, 10)
+            .unwrap();
+        store
+            .attach_existing_agent_to_room(&r3.room_id, &worker.agent_id, 10)
+            .unwrap();
 
         let shared_key = permission_key_for_room(&store.get_room(&r1.room_id).unwrap().unwrap());
         let float_key = permission_key_for_room(&store.get_room(&r3.room_id).unwrap().unwrap());
@@ -3663,7 +3742,9 @@ mod tests {
             .unwrap();
 
         // Removing from r1 leaves r2 sharing `shared_key`, so `shared_key` stays!
-        let rem1 = store.remove_agent_from_room(&r1.room_id, &worker.agent_id).unwrap();
+        let rem1 = store
+            .remove_agent_from_room(&r1.room_id, &worker.agent_id)
+            .unwrap();
         assert!(!rem1.deleted_agent);
         assert!(rem1.cleaned_permission_key.is_none());
         assert!(store
@@ -3672,7 +3753,9 @@ mod tests {
             .is_some());
 
         // Removing from r3 (only floating room) cleans `float_key`.
-        let rem3 = store.remove_agent_from_room(&r3.room_id, &worker.agent_id).unwrap();
+        let rem3 = store
+            .remove_agent_from_room(&r3.room_id, &worker.agent_id)
+            .unwrap();
         assert!(!rem3.deleted_agent);
         assert_eq!(rem3.cleaned_permission_key, Some(float_key.clone()));
         assert!(store
@@ -3681,7 +3764,9 @@ mod tests {
             .is_none());
 
         // Removing from final room r2 destroys the agent completely.
-        let rem2 = store.remove_agent_from_room(&r2.room_id, &worker.agent_id).unwrap();
+        let rem2 = store
+            .remove_agent_from_room(&r2.room_id, &worker.agent_id)
+            .unwrap();
         assert!(rem2.deleted_agent);
         assert!(store.get_agent(&worker.agent_id).unwrap().is_none());
     }
@@ -3693,14 +3778,21 @@ mod tests {
         let r2 = store.create_room("room2", "").unwrap();
         let (agt, _) = store
             .insert_agent_in_room(
-                make_test_agent("agt_1", "room1_Coder", AgentKind::Standard, Some(&r1.room_id)),
+                make_test_agent(
+                    "agt_1",
+                    "room1_Coder",
+                    AgentKind::Standard,
+                    Some(&r1.room_id),
+                ),
                 &r1.room_id,
                 10,
                 Some(3600),
                 true,
             )
             .unwrap();
-        store.attach_existing_agent_to_room(&r2.room_id, &agt.agent_id, 10).unwrap();
+        store
+            .attach_existing_agent_to_room(&r2.room_id, &agt.agent_id, 10)
+            .unwrap();
 
         // Post 25 messages in r2 without mentioning room1_Coder -> entry should deliver latest 10.
         for i in 1..=25 {
@@ -3720,13 +3812,17 @@ mod tests {
                 )
                 .unwrap();
         }
-        let slice_no_at = store.collect_room_entry_messages(&r2.room_id, &agt, 10).unwrap();
+        let slice_no_at = store
+            .collect_room_entry_messages(&r2.room_id, &agt, 10)
+            .unwrap();
         assert_eq!(slice_no_at.len(), 10);
         assert_eq!(slice_no_at.first().unwrap().msg_seq, 16);
         assert_eq!(slice_no_at.last().unwrap().msg_seq, 25);
 
         // Now mark synced at #25, leave r2, then post #26..#50 where #28 mentions room1_Coder.
-        store.mark_membership_synced(&r2.room_id, &agt.agent_id, 25).unwrap();
+        store
+            .mark_membership_synced(&r2.room_id, &agt.agent_id, 25)
+            .unwrap();
         for i in 26..=50 {
             let mentions = if i == 28 || i == 45 {
                 vec!["room1_Coder".to_string()]
@@ -3749,7 +3845,9 @@ mod tests {
                 )
                 .unwrap();
         }
-        let slice_with_at = store.collect_room_entry_messages(&r2.room_id, &agt, 10).unwrap();
+        let slice_with_at = store
+            .collect_room_entry_messages(&r2.room_id, &agt, 10)
+            .unwrap();
         assert_eq!(slice_with_at.first().unwrap().msg_seq, 28);
         assert_eq!(slice_with_at.last().unwrap().msg_seq, 50);
         assert_eq!(slice_with_at.len(), 23);
@@ -3805,7 +3903,9 @@ mod tests {
         assert_eq!(p1.latest_seq, Some(65));
         assert_eq!(p1.total_messages, 65);
 
-        let p2 = store.list_room_messages_page(&r.room_id, p1.earliest_seq, 50).unwrap();
+        let p2 = store
+            .list_room_messages_page(&r.room_id, p1.earliest_seq, 50)
+            .unwrap();
         assert_eq!(p2.messages.len(), 15);
         assert!(!p2.has_earlier);
         assert!(p2.has_later);
@@ -3814,7 +3914,17 @@ mod tests {
 
         // Search excludes #10 (visible_to OtherOnly) and includes #20.
         let search = store
-            .search_room_messages_for_agent(&r.room_id, &agt, Some("keyword"), None, None, None, 1, 20, None)
+            .search_room_messages_for_agent(
+                &r.room_id,
+                &agt,
+                Some("keyword"),
+                None,
+                None,
+                None,
+                1,
+                20,
+                None,
+            )
             .unwrap();
         assert_eq!(search.total, 1);
         assert_eq!(search.results[0].msg_seq, 20);
@@ -3836,7 +3946,12 @@ mod tests {
 
         let (alpha, _) = store
             .insert_agent_in_room(
-                make_test_agent("agt_alpha", "Alpha", AgentKind::Standard, Some(&room.room_id)),
+                make_test_agent(
+                    "agt_alpha",
+                    "Alpha",
+                    AgentKind::Standard,
+                    Some(&room.room_id),
+                ),
                 &room.room_id,
                 10,
                 Some(3600),
@@ -3854,7 +3969,12 @@ mod tests {
             .unwrap();
         let (mgr, _) = store
             .insert_agent_in_room(
-                make_test_agent("agt_mgr", "pool-rules-Manager", AgentKind::RoomManager, Some(&room.room_id)),
+                make_test_agent(
+                    "agt_mgr",
+                    "pool-rules-Manager",
+                    AgentKind::RoomManager,
+                    Some(&room.room_id),
+                ),
                 &room.room_id,
                 10,
                 None,
@@ -3881,7 +4001,10 @@ mod tests {
         let err = store
             .withdraw_room_pending_message_atomic(&room.room_id, ag_msg.msg_seq)
             .unwrap_err();
-        assert!(matches!(err, ChatStoreError::InvalidInput(_)), "got {err:?}");
+        assert!(
+            matches!(err, ChatStoreError::InvalidInput(_)),
+            "got {err:?}"
+        );
 
         // 2. Manager message (#2) cannot be withdrawn.
         let (mgr_msg, _) = store
@@ -3902,7 +4025,10 @@ mod tests {
         let err = store
             .withdraw_room_pending_message_atomic(&room.room_id, mgr_msg.msg_seq)
             .unwrap_err();
-        assert!(matches!(err, ChatStoreError::InvalidInput(_)), "got {err:?}");
+        assert!(
+            matches!(err, ChatStoreError::InvalidInput(_)),
+            "got {err:?}"
+        );
 
         // 3. Unconsumed Human broadcast (#3) CAN be withdrawn, and newly attached unsynced agent Gamma does NOT block it!
         let (h_unconsumed, _) = store
@@ -3922,7 +4048,12 @@ mod tests {
             .unwrap();
         let (gamma, _) = store
             .insert_agent_in_room(
-                make_test_agent("agt_gamma", "Gamma", AgentKind::Standard, Some(&room.room_id)),
+                make_test_agent(
+                    "agt_gamma",
+                    "Gamma",
+                    AgentKind::Standard,
+                    Some(&room.room_id),
+                ),
                 &room.room_id,
                 10,
                 Some(3600),
@@ -3943,7 +4074,10 @@ mod tests {
             &snap.agents,
             snap.manager.as_ref(),
             &snap.memberships,
-            snap.reads_map.get(&h_entry.msg_seq).map(Vec::as_slice).unwrap_or(&[]),
+            snap.reads_map
+                .get(&h_entry.msg_seq)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
         );
         assert!(status.can_withdraw);
         assert!(status.delivered_agent_names.is_empty());
@@ -3970,7 +4104,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             store
-                .record_pending_human_reads(&room.room_id, std::slice::from_ref(&h_ctx_read), &alpha)
+                .record_pending_human_reads(
+                    &room.room_id,
+                    std::slice::from_ref(&h_ctx_read),
+                    &alpha
+                )
                 .unwrap(),
             1
         );
@@ -4037,7 +4175,9 @@ mod tests {
         store
             .advance_agent_delivery_cursor(&room.room_id, &alpha.agent_id, h_alpha_removed.msg_seq)
             .unwrap();
-        store.remove_agent_from_room(&room.room_id, &alpha.agent_id).unwrap();
+        store
+            .remove_agent_from_room(&room.room_id, &alpha.agent_id)
+            .unwrap();
         let err = store
             .withdraw_room_pending_message_atomic(&room.room_id, h_alpha_removed.msg_seq)
             .unwrap_err();

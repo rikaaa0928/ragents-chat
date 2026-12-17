@@ -342,9 +342,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
             ) : (
               globalAgents.map((ag) => {
                 const isInspected = inspectedAgentId === ag.agent_id;
-                const countdown = ag.is_locked
-                  ? formatLockCountdown(ag.room_locked_until, nowMs)
-                  : null;
+                const activeBgCount = ag.running_background_process_count || 0;
+                const hasActiveActivation =
+                  ag.runtime_state !== 'idle' || Boolean(ag.active_activation_id);
+                const hasActiveWork = hasActiveActivation || activeBgCount > 0;
+                const countdown =
+                  ag.is_locked && !hasActiveWork
+                    ? formatLockCountdown(ag.room_locked_until, nowMs)
+                    : null;
                 const joinedRooms = ag.joined_rooms || [];
                 const totalUnread = joinedRooms.reduce(
                   (sum, jr) => sum + (jr.unread_count || 0),
@@ -369,8 +374,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
                               ? 'bg-blue-500 animate-ping'
                               : ag.runtime_state === 'waiting_permission'
                               ? 'bg-amber-500 animate-pulse'
+                              : activeBgCount > 0
+                              ? 'bg-cyan-500 animate-pulse'
                               : 'bg-emerald-500'
                           }`}
+                          title={
+                            activeBgCount > 0 && ag.runtime_state === 'idle'
+                              ? `有 ${activeBgCount} 个后台进程运行中`
+                              : undefined
+                          }
                         />
                         <span className="text-sm shrink-0">{ag.avatar}</span>
                         <div className="min-w-0">
@@ -385,7 +397,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         </div>
                       </div>
 
-                      {ag.is_locked ? (
+                      {ag.is_locked && !hasActiveWork ? (
                         <button
                           type="button"
                           onClick={(e) => {
@@ -398,6 +410,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
                           <Unlock className="w-2.5 h-2.5" />
                           <span>释放</span>
                         </button>
+                      ) : ag.is_locked && hasActiveWork ? (
+                        <span
+                          className="px-1.5 py-0.5 rounded-md bg-blue-500/12 text-blue-600 dark:text-blue-300 text-[10px] font-medium shrink-0"
+                          title="当前仍有活跃回合或后台进程，全部完成后才开始计算空闲锁定时间"
+                        >
+                          {activeBgCount > 0 && !hasActiveActivation
+                            ? `后台(${activeBgCount})`
+                            : '执行中'}
+                        </span>
                       ) : (
                         <div className="flex items-center gap-1 shrink-0">
                           <span className="px-1.5 py-0.5 rounded-md bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 text-[10px] font-medium">
@@ -407,7 +428,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                             <button
                               type="button"
                               disabled={
-                                ag.runtime_state !== 'idle' ||
+                                hasActiveWork ||
                                 creatingPrivateRoomAgentId === ag.agent_id
                               }
                               onClick={(e) => {
@@ -415,8 +436,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                 onCreatePrivateRoom(ag.agent_id);
                               }}
                               title={
-                                ag.runtime_state !== 'idle'
-                                  ? '该智能体当前回合尚未结束，请等待空闲后再建私聊房'
+                                hasActiveWork
+                                  ? '该智能体当前仍有运行中任务或后台进程，请等待空闲后再建私聊房'
                                   : '一键创建只有你和该 Free 智能体的 1v1 私聊房间'
                               }
                               className="px-1.5 py-0.5 rounded-md bg-violet-500/12 hover:bg-violet-500/22 border border-violet-500/30 text-violet-600 dark:text-violet-300 text-[10px] font-medium inline-flex items-center gap-0.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
@@ -440,6 +461,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
                           <span className="truncate">
                             锁定「{ag.active_room_name || ag.active_room_id || '房间'}」
                           </span>
+                          {hasActiveActivation && (
+                            <span className="font-mono-code shrink-0">·执行中</span>
+                          )}
+                          {activeBgCount > 0 && (
+                            <span className="font-mono-code shrink-0">
+                              ·后台{activeBgCount}
+                            </span>
+                          )}
                           {countdown && (
                             <span className="font-mono-code shrink-0">
                               {countdown}

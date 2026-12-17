@@ -22,6 +22,13 @@ struct DirectMentionState {
     nudged: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ActivationLockSnapshot {
+    started_at: chrono::DateTime<Utc>,
+    is_silent_peek: bool,
+    preserved_locked_until: Option<chrono::DateTime<Utc>>,
+}
+
 #[derive(Debug, Default)]
 struct RoomPeekState {
     /// Sorted queue of `(agent_id, roll)` waiting to peek with interjection permission (`roll >= mute_probability`)
@@ -54,9 +61,10 @@ pub struct RoomCoordinator {
     hydrated_usage_agents: Arc<Mutex<HashSet<String>>>,
     last_agent_activity: Arc<Mutex<HashMap<String, String>>>,
     agent_switch_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
-    was_locked_on_activation: Arc<Mutex<HashSet<String>>>,
+    activation_lock_snapshots: Arc<Mutex<HashMap<String, ActivationLockSnapshot>>>,
     silent_peek_agents: Arc<Mutex<HashSet<String>>>,
     known_locked_agents: Arc<Mutex<HashSet<String>>>,
+    running_background_processes: Arc<Mutex<HashMap<String, HashMap<String, ManagedProcessInfo>>>>,
 }
 
 impl RoomCoordinator {
@@ -82,10 +90,417 @@ impl RoomCoordinator {
             hydrated_usage_agents: Arc::new(Mutex::new(HashSet::new())),
             last_agent_activity: Arc::new(Mutex::new(HashMap::new())),
             agent_switch_locks: Arc::new(Mutex::new(HashMap::new())),
-            was_locked_on_activation: Arc::new(Mutex::new(HashSet::new())),
+            activation_lock_snapshots: Arc::new(Mutex::new(HashMap::new())),
             silent_peek_agents: Arc::new(Mutex::new(HashSet::new())),
             known_locked_agents: Arc::new(Mutex::new(HashSet::new())),
+            running_background_processes: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn agent_running_background_process_count(&self, agent_id: &str) -> usize {
+        self.running_background_processes
+            .lock()
+            .expect("running_background_processes mutex poisoned")
+            .get(agent_id)
+            .map(|m| m.len())
+            .unwrap_or(0)
+    }
+
+    pub fn agent_has_active_work(&self, agent: &RoomAgent) -> bool {
+        if agent.is_manager() {
+            return true;
+        }
+        agent.has_active_activation()
+            || self.agent_running_background_process_count(&agent.agent_id) > 0
+    }
+
+    pub fn is_agent_locked_at(&self, agent: &RoomAgent, now: chrono::DateTime<Utc>) -> bool {
+        if agent.is_manager() {
+            return true;
+        }
+        self.agent_has_active_work(agent) || agent.is_locked_at(now)
+    }
+
+    fn record_activation_started_lock_snapshot(&self, agent: &RoomAgent, force_real_task: bool) {
+        if agent.is_manager() {
+            return;
+        }
+        let now = Utc::now();
+        let had_bg = self.agent_running_background_process_count(&agent.agent_id) > 0;
+        if force_real_task {
+            self.silent_peek_agents
+                .lock()
+                .expect("silent_peek_agents mutex poisoned")
+                .remove(&agent.agent_id);
+        }
+        let is_silent_peek = !force_real_task
+            && !had_bg
+            && self
+                .silent_peek_agents
+                .lock()
+                .expect("silent_peek_agents mutex poisoned")
+                .contains(&agent.agent_id);
+        let preserved_locked_until = if is_silent_peek {
+            agent.room_locked_until
+        } else {
+            None
+        };
+        let mut guard = self
+            .activation_lock_snapshots
+            .lock()
+            .expect("activation_lock_snapshots mutex poisoned");
+        if force_real_task {
+            guard.insert(
+                agent.agent_id.clone(),
+                ActivationLockSnapshot {
+                    started_at: now,
+                    is_silent_peek: false,
+                    preserved_locked_until: None,
+                },
+            );
+        } else {
+            guard
+                .entry(agent.agent_id.clone())
+                .or_insert(ActivationLockSnapshot {
+                    started_at: now,
+                    is_silent_peek,
+                    preserved_locked_until,
+                });
+        }
+        drop(guard);
+        self.known_locked_agents
+            .lock()
+            .expect("known_locked_agents mutex poisoned")
+            .insert(agent.agent_id.clone());
+    }
+
+    fn upgrade_activation_lock_to_real_task(&self, agent_id: &str) {
+        self.silent_peek_agents
+            .lock()
+            .expect("silent_peek_agents mutex poisoned")
+            .remove(agent_id);
+        let mut guard = self
+            .activation_lock_snapshots
+            .lock()
+            .expect("activation_lock_snapshots mutex poisoned");
+        if let Some(snap) = guard.get_mut(agent_id) {
+            snap.is_silent_peek = false;
+            snap.preserved_locked_until = None;
+        }
+    }
+
+    fn upsert_agent_running_background_process(
+        &self,
+        agent_id: &str,
+        proc_info: ManagedProcessInfo,
+    ) {
+        if proc_info.phase != ManagedProcessPhase::Running {
+            return;
+        }
+        let mut guard = self
+            .running_background_processes
+            .lock()
+            .expect("running_background_processes mutex poisoned");
+        guard
+            .entry(agent_id.to_string())
+            .or_default()
+            .insert(proc_info.process_id.to_string(), proc_info);
+    }
+
+    fn remove_agent_running_background_process(&self, agent_id: &str, process_id: &str) {
+        let mut guard = self
+            .running_background_processes
+            .lock()
+            .expect("running_background_processes mutex poisoned");
+        if let Some(map) = guard.get_mut(agent_id) {
+            map.remove(process_id);
+            if map.is_empty() {
+                guard.remove(agent_id);
+            }
+        }
+    }
+
+    fn purge_activation_scoped_processes(
+        &self,
+        agent_id: &str,
+        finished_act_id: Option<&ActivationId>,
+    ) {
+        let mut guard = self
+            .running_background_processes
+            .lock()
+            .expect("running_background_processes mutex poisoned");
+        if let Some(map) = guard.get_mut(agent_id) {
+            map.retain(|_, info| {
+                !(info.lifecycle == ProcessLifecycle::Activation
+                    && finished_act_id
+                        .map(|aid| &info.activation_id == aid)
+                        .unwrap_or(true))
+            });
+            if map.is_empty() {
+                guard.remove(agent_id);
+            }
+        }
+    }
+
+    fn clear_agent_running_background_processes(&self, agent_id: &str) {
+        self.running_background_processes
+            .lock()
+            .expect("running_background_processes mutex poisoned")
+            .remove(agent_id);
+    }
+
+    fn replace_agent_running_background_processes(
+        &self,
+        agent_id: &str,
+        session_id: &SessionId,
+        processes: Vec<ManagedProcessInfo>,
+        started_after_cutoff: Option<chrono::DateTime<Utc>>,
+    ) {
+        let mut guard = self
+            .running_background_processes
+            .lock()
+            .expect("running_background_processes mutex poisoned");
+        let mut next_map: HashMap<String, ManagedProcessInfo> = HashMap::new();
+        for p in processes {
+            if p.phase == ManagedProcessPhase::Running && &p.session_id == session_id {
+                next_map.insert(p.process_id.to_string(), p);
+            }
+        }
+        if let Some(cutoff) = started_after_cutoff {
+            if let Some(prev_map) = guard.get(agent_id) {
+                for (pid, prev_info) in prev_map {
+                    if &prev_info.session_id == session_id
+                        && prev_info.phase == ManagedProcessPhase::Running
+                        && prev_info.started_at >= cutoff
+                    {
+                        next_map
+                            .entry(pid.clone())
+                            .or_insert_with(|| prev_info.clone());
+                    }
+                }
+            }
+        }
+        if next_map.is_empty() {
+            guard.remove(agent_id);
+        } else {
+            guard.insert(agent_id.to_string(), next_map);
+        }
+    }
+
+    pub async fn sync_agent_running_processes_from_snapshot(
+        &self,
+        agent: &RoomAgent,
+        resp: &ListSessionProcessesResponse,
+    ) {
+        if agent.is_manager() || !resp.node_online || resp.error.is_some() {
+            return;
+        }
+        let prev_count = self.agent_running_background_process_count(&agent.agent_id);
+        self.replace_agent_running_background_processes(
+            &agent.agent_id,
+            &resp.session_id,
+            resp.processes.clone(),
+            None,
+        );
+        let now_count = self.agent_running_background_process_count(&agent.agent_id);
+
+        if prev_count > 0 && now_count == 0 {
+            let reconciled = self.reconcile_agent_runtime_and_processes(agent).await;
+            if !self.agent_has_active_work(&reconciled) {
+                let finalized = self.finalize_agent_idle_lock(&reconciled, true, None).await;
+                if !self.is_agent_locked_at(&finalized, Utc::now()) {
+                    let coord = self.clone();
+                    let ag_clone = finalized.clone();
+                    tokio::spawn(async move {
+                        let _ = coord.evaluate_free_agent_dispatch(&ag_clone).await;
+                    });
+                }
+            } else {
+                self.emit_agent_updated_everywhere(&reconciled);
+            }
+        } else if prev_count != now_count {
+            if now_count > 0 {
+                self.known_locked_agents
+                    .lock()
+                    .expect("known_locked_agents mutex poisoned")
+                    .insert(agent.agent_id.clone());
+            }
+            let latest = self
+                .store
+                .get_agent(&agent.agent_id)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| agent.clone());
+            self.sync_agent_chatroom_context(&latest.agent_id).await;
+            self.emit_agent_updated_everywhere(&latest);
+        }
+    }
+
+    async fn reconcile_agent_runtime_and_processes(&self, agent: &RoomAgent) -> RoomAgent {
+        if agent.is_manager() {
+            return agent.clone();
+        }
+        let initial_act_id = agent.active_activation_id.clone();
+        let initial_state = agent.runtime_state;
+        let snapshot_started_at = Utc::now();
+        let (sess_res, procs_res) = tokio::join!(
+            self.ragents_client.get_session(&agent.active_session_id),
+            self.ragents_client
+                .list_session_processes(&agent.active_session_id),
+        );
+
+        let mut current = self
+            .store
+            .get_agent(&agent.agent_id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| agent.clone());
+
+        if current.active_session_id != agent.active_session_id {
+            return current;
+        }
+
+        if let Ok(procs_resp) = procs_res {
+            if procs_resp.node_online && procs_resp.error.is_none() {
+                self.replace_agent_running_background_processes(
+                    &current.agent_id,
+                    &current.active_session_id,
+                    procs_resp.processes,
+                    Some(snapshot_started_at),
+                );
+            }
+        }
+
+        if let Ok(Some(sess)) = sess_res {
+            if let Some(ref live_act_id) = sess.status.active_activation_id {
+                let desired_state = match self.ragents_client.get_activation(live_act_id).await {
+                    Ok(Some(act)) if act.status.phase == ActivationPhase::WaitingForInteraction => {
+                        AgentRuntimeState::WaitingPermission
+                    }
+                    _ => AgentRuntimeState::Thinking,
+                };
+                if current.runtime_state != desired_state
+                    || current.active_activation_id.as_ref() != Some(live_act_id)
+                {
+                    if let Ok(updated) = self.store.update_agent_runtime_state(
+                        &current.agent_id,
+                        desired_state,
+                        Some(live_act_id.clone()),
+                    ) {
+                        current = updated;
+                    }
+                }
+            } else if current.active_activation_id == initial_act_id
+                && (initial_act_id.is_some() || initial_state != AgentRuntimeState::Idle)
+                && (current.runtime_state != AgentRuntimeState::Idle
+                    || current.active_activation_id.is_some())
+            {
+                if let Ok(updated) = self.store.update_agent_runtime_state(
+                    &current.agent_id,
+                    AgentRuntimeState::Idle,
+                    None,
+                ) {
+                    current = updated;
+                }
+            }
+        }
+
+        current
+    }
+
+    async fn finalize_agent_idle_lock(
+        &self,
+        agent: &RoomAgent,
+        start_fresh_idle_timer: bool,
+        preserved_until: Option<chrono::DateTime<Utc>>,
+    ) -> RoomAgent {
+        if agent.is_manager() {
+            self.emit_agent_updated_everywhere(agent);
+            return agent.clone();
+        }
+        let now = Utc::now();
+        let active_rid = agent
+            .active_room_id
+            .clone()
+            .or_else(|| agent.scope_room_id.clone())
+            .unwrap_or_else(|| agent.room_id.clone());
+
+        if preserved_until.is_some_and(|u| u > now) {
+            self.known_locked_agents
+                .lock()
+                .expect("known_locked_agents mutex poisoned")
+                .insert(agent.agent_id.clone());
+            self.sync_agent_chatroom_context(&agent.agent_id).await;
+            self.emit_agent_updated_everywhere(agent);
+            return agent.clone();
+        }
+
+        if start_fresh_idle_timer {
+            if let Some(ref curr_rid) = agent.active_room_id {
+                let lock_secs = self.effective_lock_timeout_secs(agent);
+                if lock_secs > 0 {
+                    if let Ok(Some(refreshed)) =
+                        self.store
+                            .refresh_agent_room_lock(&agent.agent_id, curr_rid, lock_secs)
+                    {
+                        self.known_locked_agents
+                            .lock()
+                            .expect("known_locked_agents mutex poisoned")
+                            .insert(refreshed.agent_id.clone());
+                        self.sync_agent_chatroom_context(&refreshed.agent_id).await;
+                        self.emit_agent_updated_everywhere(&refreshed);
+                        return refreshed;
+                    }
+                } else {
+                    let released = self
+                        .store
+                        .release_agent_room_lock(&agent.agent_id)
+                        .unwrap_or_else(|_| agent.clone());
+                    let was_known = self
+                        .known_locked_agents
+                        .lock()
+                        .expect("known_locked_agents mutex poisoned")
+                        .remove(&released.agent_id);
+                    if was_known && !active_rid.is_empty() {
+                        self.emit_flow_status(
+                            &active_rid,
+                            format!(
+                                "[🔓 锁定到期] @{} 已彻底空闲（锁定时长 0s），转为 Free 状态",
+                                released.display_name()
+                            ),
+                        );
+                    }
+                    self.sync_agent_chatroom_context(&released.agent_id).await;
+                    self.emit_agent_updated_everywhere(&released);
+                    return released;
+                }
+            }
+        }
+
+        let was_known = self
+            .known_locked_agents
+            .lock()
+            .expect("known_locked_agents mutex poisoned")
+            .remove(&agent.agent_id);
+        let settled = if agent.room_locked_until.is_some() {
+            self.store
+                .release_agent_room_lock(&agent.agent_id)
+                .unwrap_or_else(|_| agent.clone())
+        } else {
+            agent.clone()
+        };
+        if was_known && !active_rid.is_empty() {
+            self.emit_flow_status(
+                &active_rid,
+                format!(
+                    "[🔓 锁定到期] @{} 静默窥屏后锁定已到期，转为 Free 状态",
+                    settled.display_name()
+                ),
+            );
+        }
+        self.sync_agent_chatroom_context(&settled.agent_id).await;
+        self.emit_agent_updated_everywhere(&settled);
+        settled
     }
 
     fn agent_switch_lock(&self, agent_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -164,19 +579,23 @@ impl RoomCoordinator {
                 .iter()
                 .find(|m| m.room_id == rid)
                 .map(|m| m.room_name.clone())
-                .or_else(|| {
-                    self.store
-                        .get_room(rid)
-                        .ok()
-                        .flatten()
-                        .map(|r| r.name)
-                })
+                .or_else(|| self.store.get_room(rid).ok().flatten().map(|r| r.name))
         });
         let waiting_here_count = memberships
             .iter()
             .find(|m| m.room_id == agent.room_id)
             .map(|m| m.unread_count)
             .unwrap_or(0);
+        let now = Utc::now();
+        let running_bg_count = self.agent_running_background_process_count(&agent.agent_id) as u32;
+        let has_active_work = self.agent_has_active_work(&agent);
+        let is_locked = self.is_agent_locked_at(&agent, now);
+        let is_locked_here = if agent.is_manager() {
+            agent.scope_room_id.as_deref() == Some(agent.room_id.as_str())
+                || agent.room_id == agent.room_id
+        } else {
+            agent.active_room_id.as_deref() == Some(agent.room_id.as_str()) && is_locked
+        };
         let mut pub_agent: RoomAgentPublic = agent.into();
         pub_agent.token_usage = usage;
         pub_agent.active_schedule_count = self
@@ -187,6 +606,13 @@ impl RoomCoordinator {
         pub_agent.active_room_name = active_room_name;
         pub_agent.waiting_here_count = waiting_here_count;
         pub_agent.joined_rooms = memberships;
+        pub_agent.is_locked = is_locked;
+        pub_agent.is_locked_here = is_locked_here;
+        pub_agent.is_free = !is_locked;
+        pub_agent.running_background_process_count = running_bg_count;
+        if has_active_work {
+            pub_agent.room_locked_until = None;
+        }
         pub_agent
     }
 
@@ -325,10 +751,7 @@ impl RoomCoordinator {
         guard.insert(agent.agent_id.clone());
     }
 
-    pub async fn build_agent_message_queues(
-        &self,
-        agent: &RoomAgent,
-    ) -> AgentMessageQueueSnapshot {
+    pub async fn build_agent_message_queues(&self, agent: &RoomAgent) -> AgentMessageQueueSnapshot {
         let Ok(resp) = self
             .ragents_client
             .list_session_queues(&agent.active_session_id)
@@ -337,41 +760,38 @@ impl RoomCoordinator {
             return AgentMessageQueueSnapshot::default();
         };
 
-        let is_agent_idle = agent.runtime_state == AgentRuntimeState::Idle
-            && agent.active_activation_id.is_none();
+        let is_agent_idle =
+            agent.runtime_state == AgentRuntimeState::Idle && agent.active_activation_id.is_none();
 
-        let map_entry = |msg: SessionQueueMessage, idx: usize, total: usize| -> BaseQueuedMessageEntry {
-            let msg_seqs: Vec<u64> = msg
-                .metadata
-                .get("msg_seqs")
-                .map(|raw| {
-                    raw.split(',')
-                        .filter_map(|s| s.trim().parse::<u64>().ok())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let primary_msg_seq = msg
-                .metadata
-                .get("primary_msg_seq")
-                .and_then(|s| s.trim().parse::<u64>().ok());
+        let map_entry =
+            |msg: SessionQueueMessage, idx: usize, total: usize| -> BaseQueuedMessageEntry {
+                let msg_seqs: Vec<u64> = msg
+                    .metadata
+                    .get("msg_seqs")
+                    .map(|raw| {
+                        raw.split(',')
+                            .filter_map(|s| s.trim().parse::<u64>().ok())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let primary_msg_seq = msg
+                    .metadata
+                    .get("primary_msg_seq")
+                    .and_then(|s| s.trim().parse::<u64>().ok());
 
-            let raw_text = msg
-                .content
-                .iter()
-                .filter_map(|c| match c {
-                    MessageContent::InputText { text }
-                    | MessageContent::OutputText { text, .. }
-                    | MessageContent::PlainText { text } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
+                let raw_text = msg
+                    .content
+                    .iter()
+                    .filter_map(|c| match c {
+                        MessageContent::InputText { text }
+                        | MessageContent::OutputText { text, .. }
+                        | MessageContent::PlainText { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
 
-            let sender_label = msg
-                .metadata
-                .get("sender_name")
-                .cloned()
-                .unwrap_or_else(|| {
+                let sender_label = msg.metadata.get("sender_name").cloned().unwrap_or_else(|| {
                     if raw_text.contains("Background Process Exited") {
                         "⚙️ 后台进程通知".to_string()
                     } else if raw_text.contains("<scheduled_task_trigger") {
@@ -383,11 +803,7 @@ impl RoomCoordinator {
                     }
                 });
 
-            let preview = msg
-                .metadata
-                .get("preview")
-                .cloned()
-                .unwrap_or_else(|| {
+                let preview = msg.metadata.get("preview").cloned().unwrap_or_else(|| {
                     let trimmed = raw_text.trim();
                     let mut out = String::new();
                     for ch in trimmed.chars().take(180) {
@@ -399,40 +815,40 @@ impl RoomCoordinator {
                     out
                 });
 
-            let status_label = match msg.queue_kind {
-                QueueKind::Realtime => {
-                    if is_agent_idle {
-                        "实时队列 · 待调度执行".to_string()
-                    } else {
-                        "实时队列 · 等待当前步骤间隙全量注入".to_string()
-                    }
-                }
-                QueueKind::Pending => {
-                    if idx == 0 {
+                let status_label = match msg.queue_kind {
+                    QueueKind::Realtime => {
                         if is_agent_idle {
-                            "阻塞队首 · 待调度执行".to_string()
+                            "实时队列 · 待调度执行".to_string()
                         } else {
-                            "阻塞队首 · 等待当前回合结束 (1-by-1)".to_string()
+                            "实时队列 · 等待当前步骤间隙全量注入".to_string()
                         }
-                    } else {
-                        format!("阻塞队列 #{}/{} · 顺位独立执行", idx + 1, total)
                     }
+                    QueueKind::Pending => {
+                        if idx == 0 {
+                            if is_agent_idle {
+                                "阻塞队首 · 待调度执行".to_string()
+                            } else {
+                                "阻塞队首 · 等待当前回合结束 (1-by-1)".to_string()
+                            }
+                        } else {
+                            format!("阻塞队列 #{}/{} · 顺位独立执行", idx + 1, total)
+                        }
+                    }
+                };
+
+                BaseQueuedMessageEntry {
+                    id: msg.id,
+                    queue_kind: msg.queue_kind,
+                    sender_label,
+                    preview,
+                    tool_policy: msg.tool_policy,
+                    metadata: msg.metadata,
+                    msg_seqs,
+                    primary_msg_seq,
+                    status_label,
+                    created_at: msg.created_at,
                 }
             };
-
-            BaseQueuedMessageEntry {
-                id: msg.id,
-                queue_kind: msg.queue_kind,
-                sender_label,
-                preview,
-                tool_policy: msg.tool_policy,
-                metadata: msg.metadata,
-                msg_seqs,
-                primary_msg_seq,
-                status_label,
-                created_at: msg.created_at,
-            }
-        };
 
         let rt_total = resp.realtime.len();
         let pd_total = resp.pending.len();
@@ -478,10 +894,7 @@ impl RoomCoordinator {
             if m.sender_kind == SenderKind::System {
                 continue;
             }
-            let reads_for_msg = reads_map
-                .get(&m.msg_seq)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
+            let reads_for_msg = reads_map.get(&m.msg_seq).map(Vec::as_slice).unwrap_or(&[]);
             let status = ChatroomStore::evaluate_message_consumption(
                 &m,
                 &agents,
@@ -517,8 +930,10 @@ impl RoomCoordinator {
         let per_agent = agents
             .into_iter()
             .map(|ag| {
-                let (unread_count, countable_unread_count) =
-                    per_agent_unread.get(&ag.agent_id).copied().unwrap_or((0, 0));
+                let (unread_count, countable_unread_count) = per_agent_unread
+                    .get(&ag.agent_id)
+                    .copied()
+                    .unwrap_or((0, 0));
                 let active_room_name = ag.active_room_id.as_deref().and_then(|rid| {
                     if rid == room_id {
                         Some(room.name.clone())
@@ -526,8 +941,13 @@ impl RoomCoordinator {
                         self.store.get_room(rid).ok().flatten().map(|r| r.name)
                     }
                 });
-                let is_locked_elsewhere =
-                    ag.active_room_id.as_deref() != Some(room_id) && ag.is_locked_at(now);
+                let is_locked_elsewhere = ag.active_room_id.as_deref() != Some(room_id)
+                    && self.is_agent_locked_at(&ag, now);
+                let room_locked_until = if self.agent_has_active_work(&ag) {
+                    None
+                } else {
+                    ag.room_locked_until
+                };
                 RoomPendingPoolAgentStatus {
                     agent_id: ag.agent_id,
                     agent_name: ag.name,
@@ -537,7 +957,7 @@ impl RoomCoordinator {
                     countable_unread_count,
                     is_locked_elsewhere,
                     active_room_name,
-                    room_locked_until: ag.room_locked_until,
+                    room_locked_until,
                 }
             })
             .collect();
@@ -728,10 +1148,7 @@ impl RoomCoordinator {
             let _ = self
                 .store
                 .lock_agent_to_room(&agent.agent_id, &room.room_id, lock_secs);
-            self.known_locked_agents
-                .lock()
-                .expect("known_locked_agents mutex poisoned")
-                .insert(agent.agent_id.clone());
+            self.record_activation_started_lock_snapshot(&agent, true);
         }
 
         let (updated_agent, act) = if !unread.is_empty() {
@@ -739,9 +1156,11 @@ impl RoomCoordinator {
             let formatted =
                 format_delivery_payload(&room, &agent, &unread, DeliveryMode::DirectMention);
             let metadata = build_chatroom_queue_metadata(&unread, "chatroom_retry", true);
-            let upd = self
-                .store
-                .advance_agent_delivery_cursor(&room.room_id, &agent.agent_id, max_seq)?;
+            let upd = self.store.advance_agent_delivery_cursor(
+                &room.room_id,
+                &agent.agent_id,
+                max_seq,
+            )?;
             let _ = self
                 .store
                 .mark_membership_synced(&room.room_id, &agent.agent_id, max_seq);
@@ -833,10 +1252,9 @@ impl RoomCoordinator {
                 Some(node_id.clone()),
                 Some(workspace_path.to_string_lossy().into_owned()),
             ),
-            SchedulingMode::Floating { .. } => (
-                session.and_then(|s| s.status.bound_node_id.clone()),
-                None,
-            ),
+            SchedulingMode::Floating { .. } => {
+                (session.and_then(|s| s.status.bound_node_id.clone()), None)
+            }
         };
 
         let node = match &node_id {
@@ -849,7 +1267,11 @@ impl RoomCoordinator {
             defaults.insert(cat.to_string(), "ask".to_string());
         }
 
-        fn apply_default(defaults: &mut BTreeMap<String, String>, cat: &str, rs: &Option<RuleSet<String>>) {
+        fn apply_default(
+            defaults: &mut BTreeMap<String, String>,
+            cat: &str,
+            rs: &Option<RuleSet<String>>,
+        ) {
             if let Some(r) = rs {
                 if let Some(d) = r.default {
                     let s = match d {
@@ -1038,10 +1460,7 @@ impl RoomCoordinator {
             let mut req_map: BTreeMap<PermissionRequestId, CapabilityRequest> = BTreeMap::new();
             for env in events {
                 if let SessionEvent::PermissionRequested { ref request } = env.event {
-                    let ev_act = env
-                        .activation_id
-                        .as_ref()
-                        .unwrap_or(&request.activation_id);
+                    let ev_act = env.activation_id.as_ref().unwrap_or(&request.activation_id);
                     if ev_act == current_act_id {
                         req_map.insert(request.id.clone(), request.capability.clone());
                     }
@@ -1148,7 +1567,10 @@ impl RoomCoordinator {
                     .ok_or_else(|| anyhow::anyhow!("节点 {nid} 不存在"))?;
                 let mut ws_map = node.spec.workspace_permissions.clone();
                 let mut removed = false;
-                if let SchedulingMode::Pinned { ref workspace_path, .. } = session.spec.scheduling {
+                if let SchedulingMode::Pinned {
+                    ref workspace_path, ..
+                } = session.spec.scheduling
+                {
                     let raw_ws = workspace_path.to_string_lossy().into_owned();
                     let norm_ws = normalize_and_resolve_workspace_path(workspace_path)
                         .to_string_lossy()
@@ -1198,7 +1620,9 @@ impl RoomCoordinator {
                     .await?;
             }
             other => {
-                anyhow::bail!("该权限来源 ({other}) 属于系统默认或 daemon.toml 静态配置，不支持直接删除");
+                anyhow::bail!(
+                    "该权限来源 ({other}) 属于系统默认或 daemon.toml 静态配置，不支持直接删除"
+                );
             }
         }
 
@@ -1377,7 +1801,8 @@ impl RoomCoordinator {
 
         if let Ok(all_standard) = self.store.list_all_standard_agents() {
             for ag in all_standard {
-                if ag.is_locked_at(now) {
+                let ag = self.reconcile_agent_runtime_and_processes(&ag).await;
+                if self.is_agent_locked_at(&ag, now) {
                     self.known_locked_agents
                         .lock()
                         .expect("known_locked_agents mutex poisoned")
@@ -1389,7 +1814,9 @@ impl RoomCoordinator {
                 if let Some(room) = rooms.iter().find(|r| &r.room_id == active_rid) {
                     if let Some(bn) = self.sync_single_session_on_startup(&ag, room).await {
                         if room.workspace_path.is_none() && room.node_id.is_none() {
-                            detected_room_nodes.entry(room.room_id.clone()).or_insert(bn);
+                            detected_room_nodes
+                                .entry(room.room_id.clone())
+                                .or_insert(bn);
                         }
                     }
                 }
@@ -1412,7 +1839,11 @@ impl RoomCoordinator {
         let Ok(Some(sess)) = self.ragents_client.get_session(&ag.active_session_id).await else {
             return None;
         };
-        let bound_node = sess.status.bound_node_id.as_ref().map(|bn| bn.as_str().to_string());
+        let bound_node = sess
+            .status
+            .bound_node_id
+            .as_ref()
+            .map(|bn| bn.as_str().to_string());
         let room_tmp_dir = Self::room_tmp_dir(&room.room_id);
         let extra_tmp = vec![PathBuf::from(&room_tmp_dir)];
         let mut exts = sess.spec.extensions.clone();
@@ -1558,12 +1989,7 @@ impl RoomCoordinator {
                             }
                         }
                     }
-                    if !agent.is_manager() && agent.is_locked_at(Utc::now()) {
-                        self.was_locked_on_activation
-                            .lock()
-                            .expect("was_locked_on_activation mutex poisoned")
-                            .insert(agent.agent_id.clone());
-                    }
+                    self.record_activation_started_lock_snapshot(&agent, false);
                     if let Ok(updated) = self.store.update_agent_runtime_state(
                         &agent.agent_id,
                         AgentRuntimeState::Thinking,
@@ -1577,6 +2003,7 @@ impl RoomCoordinator {
                                 activity: "🚀 已调度至节点，准备启动回合...".to_string(),
                             });
                         }
+                        self.sync_agent_chatroom_context(&updated.agent_id).await;
                         self.emit_agent_updated_everywhere(&updated);
                     }
                 }
@@ -1833,6 +2260,24 @@ impl RoomCoordinator {
             }
             SessionEvent::BackgroundProcessStarted { process } => {
                 if let Ok(Some(agent)) = self.store.get_agent_by_session(&env.session_id) {
+                    if !agent.is_manager()
+                        && process.session_id == agent.active_session_id
+                        && process.phase == ManagedProcessPhase::Running
+                    {
+                        self.upsert_agent_running_background_process(
+                            &agent.agent_id,
+                            process.clone(),
+                        );
+                        if process.lifecycle == ProcessLifecycle::Session {
+                            self.upgrade_activation_lock_to_real_task(&agent.agent_id);
+                        }
+                        self.known_locked_agents
+                            .lock()
+                            .expect("known_locked_agents mutex poisoned")
+                            .insert(agent.agent_id.clone());
+                        self.sync_agent_chatroom_context(&agent.agent_id).await;
+                        self.emit_agent_updated_everywhere(&agent);
+                    }
                     let active_rid = agent.active_room_id.as_deref().unwrap_or(&agent.room_id);
                     if !active_rid.is_empty() {
                         let pid_str = process
@@ -1868,6 +2313,37 @@ impl RoomCoordinator {
                             ),
                         );
                     }
+                    if !agent.is_manager() {
+                        let prev_count =
+                            self.agent_running_background_process_count(&agent.agent_id);
+                        self.remove_agent_running_background_process(
+                            &agent.agent_id,
+                            process.process_id.as_str(),
+                        );
+                        let now_count =
+                            self.agent_running_background_process_count(&agent.agent_id);
+                        if prev_count > 0 && now_count == 0 {
+                            let reconciled =
+                                self.reconcile_agent_runtime_and_processes(&agent).await;
+                            if !self.agent_has_active_work(&reconciled) {
+                                let finalized =
+                                    self.finalize_agent_idle_lock(&reconciled, true, None).await;
+                                if !self.is_agent_locked_at(&finalized, Utc::now()) {
+                                    let coord = self.clone();
+                                    let ag_clone = finalized.clone();
+                                    tokio::spawn(async move {
+                                        let _ = coord.evaluate_free_agent_dispatch(&ag_clone).await;
+                                    });
+                                }
+                            } else {
+                                self.sync_agent_chatroom_context(&reconciled.agent_id).await;
+                                self.emit_agent_updated_everywhere(&reconciled);
+                            }
+                        } else if prev_count != now_count {
+                            self.sync_agent_chatroom_context(&agent.agent_id).await;
+                            self.emit_agent_updated_everywhere(&agent);
+                        }
+                    }
                 }
             }
             SessionEvent::ActivationCompleted { .. }
@@ -1884,10 +2360,14 @@ impl RoomCoordinator {
                     _ => None,
                 };
                 if let Ok(Some(agent)) = self.store.get_agent_by_session(&env.session_id) {
-                    let was_locked_at_start = self
-                        .was_locked_on_activation
+                    self.purge_activation_scoped_processes(
+                        &agent.agent_id,
+                        env.activation_id.as_ref(),
+                    );
+                    let lock_snapshot = self
+                        .activation_lock_snapshots
                         .lock()
-                        .expect("was_locked_on_activation mutex poisoned")
+                        .expect("activation_lock_snapshots mutex poisoned")
                         .remove(&agent.agent_id);
                     let was_silent_peek = self
                         .silent_peek_agents
@@ -1899,7 +2379,6 @@ impl RoomCoordinator {
                         AgentRuntimeState::Idle,
                         None,
                     ) {
-                        self.emit_agent_updated_everywhere(&updated);
                         let active_rid = updated
                             .active_room_id
                             .clone()
@@ -1999,7 +2478,7 @@ impl RoomCoordinator {
                         self.on_agent_activation_finished(
                             &updated,
                             is_completed_ok,
-                            was_locked_at_start,
+                            lock_snapshot,
                             was_silent_peek,
                         )
                         .await;
@@ -2014,7 +2493,7 @@ impl RoomCoordinator {
         &self,
         agent: &RoomAgent,
         completed_ok: bool,
-        was_locked_at_start: bool,
+        lock_snapshot: Option<ActivationLockSnapshot>,
         was_silent_peek: bool,
     ) {
         let active_rid = agent
@@ -2041,7 +2520,12 @@ impl RoomCoordinator {
                 .lock()
                 .expect("direct_mentions mutex poisoned");
             if let Some(state) = dm_guard.get_mut(&agent.agent_id) {
-                if !has_pending_handoff && completed_ok && state.from_human && !state.spoke && !state.nudged {
+                if !has_pending_handoff
+                    && completed_ok
+                    && state.from_human
+                    && !state.spoke
+                    && !state.nudged
+                {
                     state.nudged = true;
                     (true, false)
                 } else {
@@ -2075,7 +2559,8 @@ impl RoomCoordinator {
                 "preview".to_string(),
                 "被人类点名后未调用 chatroom_speak 提醒".to_string(),
             );
-            let _ = self
+            self.record_activation_started_lock_snapshot(&latest_agent, true);
+            match self
                 .ragents_client
                 .enqueue_session_message(
                     &agent.active_session_id,
@@ -2087,8 +2572,29 @@ impl RoomCoordinator {
                         model_override: None,
                     },
                 )
-                .await;
-            return;
+                .await
+            {
+                Ok(resp) => {
+                    if let Some(spawned_act_id) = resp.spawned_activation_id {
+                        if let Ok(thinking_agent) = self.store.update_agent_runtime_state(
+                            &agent.agent_id,
+                            AgentRuntimeState::Thinking,
+                            Some(spawned_act_id),
+                        ) {
+                            self.emit_agent_updated_everywhere(&thinking_agent);
+                            return;
+                        }
+                    }
+                    self.emit_agent_updated_everywhere(&latest_agent);
+                    return;
+                }
+                Err(_) => {
+                    self.activation_lock_snapshots
+                        .lock()
+                        .expect("activation_lock_snapshots mutex poisoned")
+                        .remove(&agent.agent_id);
+                }
+            }
         }
 
         if silent_agent_mention && !active_rid.is_empty() {
@@ -2151,51 +2657,89 @@ impl RoomCoordinator {
             }
         }
 
-        // 4. Refresh room lock if a non-silent task ran while locked (especially if lock expired mid-turn)
-        if !latest_agent.is_manager() {
-            let now = Utc::now();
-            if was_locked_at_start && !was_silent_peek {
-                if let Some(ref curr_rid) = latest_agent.active_room_id {
-                    let lock_secs = self.effective_lock_timeout_secs(&latest_agent);
-                    if let Ok(Some(refreshed)) = self.store.refresh_agent_room_lock(
-                        &latest_agent.agent_id,
-                        curr_rid,
-                        lock_secs,
-                    ) {
-                        self.known_locked_agents
-                            .lock()
-                            .expect("known_locked_agents mutex poisoned")
-                            .insert(refreshed.agent_id.clone());
-                        self.emit_agent_updated_everywhere(&refreshed);
+        let latest_agent = self
+            .store
+            .get_agent(&agent.agent_id)
+            .ok()
+            .flatten()
+            .unwrap_or(latest_agent);
+
+        // 4. Only once BOTH active activation AND running background processes are gone should
+        //    the `room_lock_secs` idle countdown run or transition to `Free`.
+        if latest_agent.is_manager() {
+            self.emit_agent_updated_everywhere(&latest_agent);
+            return;
+        }
+
+        if self.agent_running_background_process_count(&latest_agent.agent_id) > 0 {
+            let mut kept = latest_agent;
+            if let Some(ref curr_rid) = kept.active_room_id {
+                if kept.room_locked_until.is_some() {
+                    if let Ok(Some(cleared)) =
+                        self.store
+                            .set_agent_room_locked_until(&kept.agent_id, curr_rid, None)
+                    {
+                        kept = cleared;
                     }
-                }
-            } else if !latest_agent.is_locked_at(now) {
-                // Agent is now Free (either was Free before a silent peek, or lock expired during a silent peek):
-                // notify UI and check if another joined room is waiting!
-                if self
-                    .known_locked_agents
-                    .lock()
-                    .expect("known_locked_agents mutex poisoned")
-                    .remove(&latest_agent.agent_id)
-                {
-                    if !active_rid.is_empty() {
-                        self.emit_flow_status(
-                            &active_rid,
-                            format!(
-                                "[🔓 锁定到期] @{} 静默窥屏后锁定已到期，转为 Free 状态",
-                                latest_agent.display_name()
-                            ),
-                        );
-                    }
-                    self.emit_agent_updated_everywhere(&latest_agent);
-                }
-                if self.evaluate_free_agent_dispatch(&latest_agent).await {
-                    return;
                 }
             }
+            self.known_locked_agents
+                .lock()
+                .expect("known_locked_agents mutex poisoned")
+                .insert(kept.agent_id.clone());
+            self.sync_agent_chatroom_context(&kept.agent_id).await;
+            self.emit_agent_updated_everywhere(&kept);
             if !active_rid.is_empty() {
                 self.schedule_room_peek_if_ready(&active_rid);
             }
+            return;
+        }
+
+        if self.agent_has_active_work(&latest_agent) {
+            self.sync_agent_chatroom_context(&latest_agent.agent_id)
+                .await;
+            self.emit_agent_updated_everywhere(&latest_agent);
+            return;
+        }
+
+        let effective_silent_peek =
+            was_silent_peek && lock_snapshot.map(|s| s.is_silent_peek).unwrap_or(true);
+        let finalized = if !effective_silent_peek {
+            self.finalize_agent_idle_lock(&latest_agent, true, None)
+                .await
+        } else {
+            let paused_until = lock_snapshot.and_then(|snap| {
+                snap.preserved_locked_until.and_then(|orig| {
+                    if orig > snap.started_at {
+                        Some(Utc::now() + (orig - snap.started_at))
+                    } else {
+                        None
+                    }
+                })
+            });
+            let mut base_agent = latest_agent;
+            if let Some(resumed) = paused_until {
+                if let Some(ref curr_rid) = base_agent.active_room_id {
+                    if let Ok(Some(updated_until)) = self.store.set_agent_room_locked_until(
+                        &base_agent.agent_id,
+                        curr_rid,
+                        Some(resumed),
+                    ) {
+                        base_agent = updated_until;
+                    }
+                }
+            }
+            self.finalize_agent_idle_lock(&base_agent, false, paused_until)
+                .await
+        };
+
+        if !self.is_agent_locked_at(&finalized, Utc::now())
+            && self.evaluate_free_agent_dispatch(&finalized).await
+        {
+            return;
+        }
+        if !active_rid.is_empty() {
+            self.schedule_room_peek_if_ready(&active_rid);
         }
     }
 
@@ -2240,12 +2784,17 @@ impl RoomCoordinator {
         }
 
         let now = Utc::now();
-        let lock_remaining_secs = agent
-            .room_locked_until
-            .and_then(|u| (u - now).to_std().ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let is_locked = agent.is_locked_at(now);
+        let has_active_work = self.agent_has_active_work(agent);
+        let is_locked = self.is_agent_locked_at(agent, now);
+        let lock_remaining_secs = if has_active_work {
+            0
+        } else {
+            agent
+                .room_locked_until
+                .and_then(|u| (u - now).to_std().ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        };
         let badges = self.build_agent_membership_badges(agent);
         let joined_rooms: Vec<serde_json::Value> = badges
             .into_iter()
@@ -2338,11 +2887,9 @@ impl RoomCoordinator {
         req: CreateRoomRequest,
     ) -> anyhow::Result<RoomDetailResponse> {
         let mgr = self.store.get_manager_settings()?;
-        let room = self.store.create_room_with_prompts(
-            &req.name,
-            &req.description,
-            req.room_prompts,
-        )?;
+        let room =
+            self.store
+                .create_room_with_prompts(&req.name, &req.description, req.room_prompts)?;
 
         let default_name = match req
             .default_agent_name
@@ -2435,10 +2982,8 @@ impl RoomCoordinator {
         let model_name = mgr.manager_model.clone();
         let reasoning_effort = mgr.default_reasoning_effort.clone();
         let reasoning_summary = mgr.default_reasoning_summary.clone();
-        let reasoning_cfg = build_reasoning_config(
-            reasoning_effort.as_deref(),
-            reasoning_summary.as_deref(),
-        );
+        let reasoning_cfg =
+            build_reasoning_config(reasoning_effort.as_deref(), reasoning_summary.as_deref());
 
         let mut extensions = Vec::new();
         if let Some(compact_ext) = mgr
@@ -2496,8 +3041,14 @@ impl RoomCoordinator {
         labels.insert("ragents.chat.room_name".to_string(), room.name.clone());
         labels.insert("ragents.chat.agent_id".to_string(), agent_id.clone());
         labels.insert("ragents.chat.agent_name".to_string(), "Manager".to_string());
-        labels.insert("ragents.chat.role".to_string(), "chatroom_manager".to_string());
-        labels.insert("ragents.chat.role_title".to_string(), "聊天室管家".to_string());
+        labels.insert(
+            "ragents.chat.role".to_string(),
+            "chatroom_manager".to_string(),
+        );
+        labels.insert(
+            "ragents.chat.role_title".to_string(),
+            "聊天室管家".to_string(),
+        );
         if let Some(ref sticky_nid) = room.node_id {
             labels.insert("ragents.io/preferred-node".to_string(), sticky_nid.clone());
         }
@@ -2622,10 +3173,8 @@ impl RoomCoordinator {
             .reasoning_summary
             .filter(|s| !s.trim().is_empty())
             .or(mgr.default_reasoning_summary);
-        let reasoning_cfg = build_reasoning_config(
-            reasoning_effort.as_deref(),
-            reasoning_summary.as_deref(),
-        );
+        let reasoning_cfg =
+            build_reasoning_config(reasoning_effort.as_deref(), reasoning_summary.as_deref());
         let web_search = req.web_search.unwrap_or(mgr.default_web_search);
         let prompt_hint = req.prompt_hint.unwrap_or(mgr.default_prompt_hint);
 
@@ -2710,11 +3259,9 @@ impl RoomCoordinator {
             let _ = std::fs::create_dir_all(&abs_w);
             let ws_str = abs_w.to_string_lossy().to_string();
             if room.node_id.is_none() || room.workspace_path.is_none() {
-                let _ = self.store.set_room_binding(
-                    room_id,
-                    Some(&target_node_id),
-                    Some(&ws_str),
-                );
+                let _ = self
+                    .store
+                    .set_room_binding(room_id, Some(&target_node_id), Some(&ws_str));
             }
             pinned_workspace_str = Some(ws_str);
             SchedulingMode::Pinned {
@@ -2799,7 +3346,10 @@ impl RoomCoordinator {
         );
         labels.insert("ragents.chat.agent_id".to_string(), agent_id.clone());
         labels.insert("ragents.chat.agent_name".to_string(), clean_name.clone());
-        labels.insert("ragents.chat.role_title".to_string(), req.role_title.clone());
+        labels.insert(
+            "ragents.chat.role_title".to_string(),
+            req.role_title.clone(),
+        );
         if let Some(ref pref_nid) = preferred_floating_node {
             labels.insert("ragents.io/preferred-node".to_string(), pref_nid.clone());
         }
@@ -2889,7 +3439,7 @@ impl RoomCoordinator {
             Some(effective_lock_secs),
             initial_synced,
         )?;
-        if inserted.is_locked_at(Utc::now()) {
+        if self.is_agent_locked_at(&inserted, Utc::now()) {
             self.known_locked_agents
                 .lock()
                 .expect("known_locked_agents mutex poisoned")
@@ -2950,7 +3500,27 @@ impl RoomCoordinator {
                 "Room @Manager 绑定在所属房间，不支持创建独立私聊房".to_string(),
             ));
         }
-        if agent.is_locked_at(Utc::now()) {
+        let agent = self.reconcile_agent_runtime_and_processes(&agent).await;
+        let bg_count = self.agent_running_background_process_count(&agent.agent_id);
+        if bg_count > 0 {
+            return Err((
+                409,
+                format!(
+                    "Agent @{} 当前仍有 {bg_count} 个后台进程正在运行，请先停止或等待其完成后再创建私聊房间",
+                    agent.name
+                ),
+            ));
+        }
+        if agent.has_active_activation() {
+            return Err((
+                409,
+                format!(
+                    "Agent @{} 当前仍有回合正在执行，请等待其空闲后再创建私聊房间",
+                    agent.name
+                ),
+            ));
+        }
+        if self.is_agent_locked_at(&agent, Utc::now()) {
             let locked_name = agent
                 .active_room_id
                 .as_deref()
@@ -2962,15 +3532,6 @@ impl RoomCoordinator {
                 format!(
                     "Agent @{} 当前仍锁定于「{}」，请先点击「释放」进入 Free 状态后再创建私聊房间",
                     agent.name, locked_name
-                ),
-            ));
-        }
-        if agent.runtime_state != AgentRuntimeState::Idle || agent.active_activation_id.is_some() {
-            return Err((
-                409,
-                format!(
-                    "Agent @{} 当前仍有回合正在执行，请等待其空闲后再创建私聊房间",
-                    agent.name
                 ),
             ));
         }
@@ -3038,12 +3599,7 @@ impl RoomCoordinator {
         };
 
         let existing_rooms = self.store.list_rooms().map_err(|e| (500, e.to_string()))?;
-        let room_name = match req
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        let room_name = match req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(explicit) => explicit.to_string(),
             None => {
                 let base = format!("私聊 · @{}", agent.name);
@@ -3157,9 +3713,13 @@ impl RoomCoordinator {
                 let _ = self.ragents_client.cancel_activation(act_id).await;
             }
         }
-        self.was_locked_on_activation
+        self.activation_lock_snapshots
             .lock()
-            .expect("was_locked_on_activation mutex poisoned")
+            .expect("activation_lock_snapshots mutex poisoned")
+            .remove(agent_id);
+        self.silent_peek_agents
+            .lock()
+            .expect("silent_peek_agents mutex poisoned")
             .remove(agent_id);
         self.known_locked_agents
             .lock()
@@ -3167,7 +3727,22 @@ impl RoomCoordinator {
             .remove(agent_id);
 
         let released = self.store.release_agent_room_lock(agent_id)?;
-        if let Some(ref rid) = released.active_room_id {
+        let has_active_work = self.agent_has_active_work(&released);
+        if has_active_work {
+            self.known_locked_agents
+                .lock()
+                .expect("known_locked_agents mutex poisoned")
+                .insert(released.agent_id.clone());
+            if let Some(ref rid) = released.active_room_id {
+                self.emit_flow_status(
+                    rid,
+                    format!(
+                        "[🔓 清除空闲计时] @{} 仍在执行任务/后台进程中，待全部任务完成后将直接进入 Free 状态",
+                        released.name
+                    ),
+                );
+            }
+        } else if let Some(ref rid) = released.active_room_id {
             self.emit_flow_status(
                 rid,
                 format!(
@@ -3179,9 +3754,7 @@ impl RoomCoordinator {
         self.sync_agent_chatroom_context(&released.agent_id).await;
         self.emit_agent_updated_everywhere(&released);
 
-        if released.runtime_state == AgentRuntimeState::Idle
-            && released.active_activation_id.is_none()
-        {
+        if !self.is_agent_locked_at(&released, Utc::now()) {
             let coord = self.clone();
             let ag_clone = released.clone();
             tokio::spawn(async move {
@@ -3334,17 +3907,35 @@ impl RoomCoordinator {
                 .lock()
                 .expect("known_locked_agents mutex poisoned")
                 .remove(agent_id);
-            self.was_locked_on_activation
+            self.activation_lock_snapshots
                 .lock()
-                .expect("was_locked_on_activation mutex poisoned")
+                .expect("activation_lock_snapshots mutex poisoned")
                 .remove(agent_id);
+            self.silent_peek_agents
+                .lock()
+                .expect("silent_peek_agents mutex poisoned")
+                .remove(agent_id);
+            self.clear_agent_running_background_processes(agent_id);
             self.emit_room_event(ChatroomEvent::GlobalAgentRemoved {
                 agent_id: agent_id.to_string(),
             });
         } else {
+            if res.removed_agent.active_room_id.is_none() {
+                self.clear_agent_running_background_processes(agent_id);
+                self.activation_lock_snapshots
+                    .lock()
+                    .expect("activation_lock_snapshots mutex poisoned")
+                    .remove(agent_id);
+                self.silent_peek_agents
+                    .lock()
+                    .expect("silent_peek_agents mutex poisoned")
+                    .remove(agent_id);
+            }
             self.sync_agent_chatroom_context(agent_id).await;
             self.emit_agent_updated_everywhere(&res.removed_agent);
-            if res.removed_agent.active_room_id.is_none() {
+            if res.removed_agent.active_room_id.is_none()
+                && !self.is_agent_locked_at(&res.removed_agent, Utc::now())
+            {
                 let coord = self.clone();
                 let ag_clone = res.removed_agent.clone();
                 tokio::spawn(async move {
@@ -3418,17 +4009,33 @@ impl RoomCoordinator {
                     .lock()
                     .expect("known_locked_agents mutex poisoned")
                     .remove(&ag.agent_id);
-                self.was_locked_on_activation
+                self.activation_lock_snapshots
                     .lock()
-                    .expect("was_locked_on_activation mutex poisoned")
+                    .expect("activation_lock_snapshots mutex poisoned")
                     .remove(&ag.agent_id);
+                self.silent_peek_agents
+                    .lock()
+                    .expect("silent_peek_agents mutex poisoned")
+                    .remove(&ag.agent_id);
+                self.clear_agent_running_background_processes(&ag.agent_id);
                 self.emit_room_event(ChatroomEvent::GlobalAgentRemoved {
                     agent_id: ag.agent_id,
                 });
             } else {
+                if ag.active_room_id.is_none() {
+                    self.clear_agent_running_background_processes(&ag.agent_id);
+                    self.activation_lock_snapshots
+                        .lock()
+                        .expect("activation_lock_snapshots mutex poisoned")
+                        .remove(&ag.agent_id);
+                    self.silent_peek_agents
+                        .lock()
+                        .expect("silent_peek_agents mutex poisoned")
+                        .remove(&ag.agent_id);
+                }
                 self.sync_agent_chatroom_context(&ag.agent_id).await;
                 self.emit_agent_updated_everywhere(&ag);
-                if ag.active_room_id.is_none() {
+                if ag.active_room_id.is_none() && !self.is_agent_locked_at(&ag, Utc::now()) {
                     let coord = self.clone();
                     tokio::spawn(async move {
                         let _ = coord.evaluate_free_agent_dispatch(&ag).await;
@@ -3472,7 +4079,9 @@ impl RoomCoordinator {
         }
 
         let mgr = self.store.get_manager_settings()?;
-        let lock_secs = agent.room_lock_secs.unwrap_or(mgr.default_agent_room_lock_secs);
+        let lock_secs = agent
+            .room_lock_secs
+            .unwrap_or(mgr.default_agent_room_lock_secs);
 
         if agent.active_room_id.as_deref() == Some(target_room_id) {
             let locked = self
@@ -3523,7 +4132,12 @@ impl RoomCoordinator {
             );
         }
 
-        let old_sess_opt = self.ragents_client.get_session(&old_sid).await.ok().flatten();
+        let old_sess_opt = self
+            .ragents_client
+            .get_session(&old_sid)
+            .await
+            .ok()
+            .flatten();
         if let Some(ref old_sess) = old_sess_opt {
             if let Some(ref old_rid) = old_room_id_opt {
                 if let Ok(Some(old_room)) = self.store.get_room(old_rid) {
@@ -3620,11 +4234,20 @@ impl RoomCoordinator {
         });
 
         let mut labels = BTreeMap::new();
-        labels.insert("ragents.chat.room_id".to_string(), target_room.room_id.clone());
-        labels.insert("ragents.chat.room_name".to_string(), target_room.name.clone());
+        labels.insert(
+            "ragents.chat.room_id".to_string(),
+            target_room.room_id.clone(),
+        );
+        labels.insert(
+            "ragents.chat.room_name".to_string(),
+            target_room.name.clone(),
+        );
         labels.insert("ragents.chat.agent_id".to_string(), agent.agent_id.clone());
         labels.insert("ragents.chat.agent_name".to_string(), agent.name.clone());
-        labels.insert("ragents.chat.role_title".to_string(), agent.role_title.clone());
+        labels.insert(
+            "ragents.chat.role_title".to_string(),
+            agent.role_title.clone(),
+        );
         if target_room.workspace_path.is_none() {
             if let Some(ref pref_nid) = target_room.node_id {
                 labels.insert("ragents.io/preferred-node".to_string(), pref_nid.clone());
@@ -3672,6 +4295,15 @@ impl RoomCoordinator {
                 },
             )
             .await;
+        self.clear_agent_running_background_processes(agent_id);
+        self.activation_lock_snapshots
+            .lock()
+            .expect("activation_lock_snapshots mutex poisoned")
+            .remove(agent_id);
+        self.silent_peek_agents
+            .lock()
+            .expect("silent_peek_agents mutex poisoned")
+            .remove(agent_id);
 
         let switched_agent = self.store.record_agent_room_switch(
             agent_id,
@@ -3693,11 +4325,7 @@ impl RoomCoordinator {
             &target_room.room_id,
             format!(
                 "[🚪 进入房间] @{} 已切换进入「{}」({})，已继承 {} 条历史上下文并锁定 {}s",
-                switched_agent.name,
-                target_room.name,
-                reason,
-                effective_count,
-                lock_secs
+                switched_agent.name, target_room.name, reason, effective_count, lock_secs
             ),
         );
         self.sync_agent_chatroom_context(agent_id).await;
@@ -3723,7 +4351,9 @@ impl RoomCoordinator {
             agent,
             mgr.default_agent_join_context_limit,
         )?;
-        let from_human = entry_msgs.iter().any(|m| m.sender_kind == SenderKind::Human);
+        let from_human = entry_msgs
+            .iter()
+            .any(|m| m.sender_kind == SenderKind::Human);
         let has_realtime = entry_msgs.iter().any(|m| m.is_realtime);
         let has_mention = entry_msgs.iter().any(|m| {
             m.mentions
@@ -3785,10 +4415,7 @@ impl RoomCoordinator {
                 "sender_name".to_string(),
                 format!("🚪 进入房间: {}", room.name),
             );
-            metadata.insert(
-                "preview".to_string(),
-                format!("切换进入「{}」", room.name),
-            );
+            metadata.insert("preview".to_string(), format!("切换进入「{}」", room.name));
         }
 
         let queue_kind = if has_realtime {
@@ -3796,6 +4423,7 @@ impl RoomCoordinator {
         } else {
             QueueKind::Pending
         };
+        self.record_activation_started_lock_snapshot(agent, true);
         let resp = self
             .ragents_client
             .enqueue_session_message(
@@ -3816,6 +4444,8 @@ impl RoomCoordinator {
                 AgentRuntimeState::Thinking,
                 Some(spawned_act_id),
             ) {
+                self.sync_agent_chatroom_context(&thinking_agent.agent_id)
+                    .await;
                 self.emit_agent_updated_everywhere(&thinking_agent);
             }
         } else if let Ok(Some(refreshed)) = self.store.get_agent(&agent.agent_id) {
@@ -3829,11 +4459,7 @@ impl RoomCoordinator {
             return false;
         }
         let now = Utc::now();
-        if agent.is_locked_at(now)
-            || agent.runtime_state != AgentRuntimeState::Idle
-            || agent.active_activation_id.is_some()
-            || agent.pending_handoff_room_id.is_some()
-        {
+        if self.is_agent_locked_at(agent, now) || self.agent_has_active_work(agent) {
             return false;
         }
         let Ok(memberships) = self.store.list_agent_memberships(&agent.agent_id) else {
@@ -3936,11 +4562,48 @@ impl RoomCoordinator {
             return false;
         };
 
+        // Re-verify live daemon process snapshot immediately before migrating across rooms
+        // (prevents killing `ProcessLifecycle::Session` processes if a start event raced).
+        let fresh_agent = self
+            .store
+            .get_agent(&agent.agent_id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| agent.clone());
+        if self.is_agent_locked_at(&fresh_agent, Utc::now()) {
+            return false;
+        }
+        let snapshot_at = Utc::now();
+        if let Ok(procs_resp) = self
+            .ragents_client
+            .list_session_processes(&fresh_agent.active_session_id)
+            .await
+        {
+            if procs_resp.node_online && procs_resp.error.is_none() {
+                self.replace_agent_running_background_processes(
+                    &fresh_agent.agent_id,
+                    &fresh_agent.active_session_id,
+                    procs_resp.processes,
+                    Some(snapshot_at),
+                );
+                if self.agent_running_background_process_count(&fresh_agent.agent_id) > 0 {
+                    self.known_locked_agents
+                        .lock()
+                        .expect("known_locked_agents mutex poisoned")
+                        .insert(fresh_agent.agent_id.clone());
+                    self.sync_agent_chatroom_context(&fresh_agent.agent_id)
+                        .await;
+                    self.emit_agent_updated_everywhere(&fresh_agent);
+                    return false;
+                }
+            }
+        }
+
         if let Some(sched_id) = winner.due_schedule_id {
-            if agent.active_room_id.as_deref() != Some(winner.room_id.as_str())
+            if fresh_agent.active_room_id.as_deref() != Some(winner.room_id.as_str())
                 && self
                     .switch_agent_to_room(
-                        &agent.agent_id,
+                        &fresh_agent.agent_id,
                         &winner.room_id,
                         "free_priority_schedule",
                         false,
@@ -3951,17 +4614,17 @@ impl RoomCoordinator {
                 return false;
             }
             let _ = self
-                .trigger_agent_schedule(&agent.agent_id, &sched_id, false)
+                .trigger_agent_schedule(&fresh_agent.agent_id, &sched_id, false)
                 .await;
             return true;
         }
 
-        let reason = if agent.active_room_id.as_deref() == Some(winner.room_id.as_str()) {
+        let reason = if fresh_agent.active_room_id.as_deref() == Some(winner.room_id.as_str()) {
             "free_same_room_mention"
         } else {
             "free_cross_room_mention"
         };
-        self.switch_agent_to_room(&agent.agent_id, &winner.room_id, reason, true)
+        self.switch_agent_to_room(&fresh_agent.agent_id, &winner.room_id, reason, true)
             .await
             .is_ok()
     }
@@ -3971,8 +4634,26 @@ impl RoomCoordinator {
             return;
         };
         let now = Utc::now();
-        for ag in agents {
-            if ag.is_locked_at(now) {
+        for mut ag in agents {
+            if self.agent_running_background_process_count(&ag.agent_id) > 0
+                && !ag.has_active_activation()
+            {
+                if let Ok(procs_resp) = self
+                    .ragents_client
+                    .list_session_processes(&ag.active_session_id)
+                    .await
+                {
+                    self.sync_agent_running_processes_from_snapshot(&ag, &procs_resp)
+                        .await;
+                    ag = self
+                        .store
+                        .get_agent(&ag.agent_id)
+                        .ok()
+                        .flatten()
+                        .unwrap_or(ag);
+                }
+            }
+            if self.is_agent_locked_at(&ag, now) {
                 self.known_locked_agents
                     .lock()
                     .expect("known_locked_agents mutex poisoned")
@@ -3997,10 +4678,7 @@ impl RoomCoordinator {
                 self.sync_agent_chatroom_context(&ag.agent_id).await;
                 self.emit_agent_updated_everywhere(&ag);
             }
-            if ag.runtime_state == AgentRuntimeState::Idle
-                && ag.active_activation_id.is_none()
-                && ag.pending_handoff_room_id.is_none()
-            {
+            if !self.agent_has_active_work(&ag) {
                 let _ = self.evaluate_free_agent_dispatch(&ag).await;
             }
         }
@@ -4012,10 +4690,7 @@ impl RoomCoordinator {
         req: PostMessageRequest,
     ) -> anyhow::Result<RoomMessage> {
         let agents = self.store.list_room_agents(room_id)?;
-        let mgr_name = self
-            .store
-            .get_room_manager_agent(room_id)?
-            .map(|m| m.name);
+        let mgr_name = self.store.get_room_manager_agent(room_id)?.map(|m| m.name);
         let mut mentions =
             parse_mentions(&req.content, &req.mentions, &agents, mgr_name.as_deref());
 
@@ -4028,9 +4703,7 @@ impl RoomCoordinator {
         let visible_to =
             resolve_explicit_mentions(&req.visible_to, &agents, None, mgr_name.as_deref());
         // Realtime delivery only applies to explicitly @mentioned targets; unmentioned members (or broadcasts with no @mentions) always treat it as non-realtime.
-        let has_agent_mention = mentions
-            .iter()
-            .any(|m| !m.eq_ignore_ascii_case("Human"));
+        let has_agent_mention = mentions.iter().any(|m| !m.eq_ignore_ascii_case("Human"));
         let effective_is_realtime = req.is_realtime && has_agent_mention;
         let (msg, updated_room) = self.store.append_message(
             room_id,
@@ -4077,7 +4750,10 @@ impl RoomCoordinator {
         if !mgr_agent.is_manager()
             || mgr_agent.scope_room_id.as_deref() != Some(req.room_id.as_str())
         {
-            return Err((403, "only room @Manager can call chatroom_add_agent".to_string()));
+            return Err((
+                403,
+                "only room @Manager can call chatroom_add_agent".to_string(),
+            ));
         }
 
         let provided = bearer_token.unwrap_or("");
@@ -4210,7 +4886,12 @@ impl RoomCoordinator {
         let target = existing_agents
             .into_iter()
             .find(|a| a.name.eq_ignore_ascii_case(target_clean) || a.agent_id == target_clean)
-            .ok_or_else(|| (404, format!("agent '{}' not found in room", req.target_name)))?;
+            .ok_or_else(|| {
+                (
+                    404,
+                    format!("agent '{}' not found in room", req.target_name),
+                )
+            })?;
 
         self.remove_agent_from_room(&req.room_id, &target.agent_id)
             .await
@@ -4325,7 +5006,14 @@ impl RoomCoordinator {
             .enumerate()
             .map(|(idx, a)| {
                 let is_active_here = a.active_room_id.as_deref() == Some(room.room_id.as_str());
-                let is_free = !a.is_locked_at(now);
+                let is_free = !self.is_agent_locked_at(a, now);
+                let has_active_work = self.agent_has_active_work(a);
+                let running_bg_count = self.agent_running_background_process_count(&a.agent_id);
+                let room_locked_until = if has_active_work {
+                    None
+                } else {
+                    a.room_locked_until
+                };
                 let active_room_name = a.active_room_id.as_deref().and_then(|rid| {
                     if rid == room.room_id {
                         Some(room.name.clone())
@@ -4350,7 +5038,8 @@ impl RoomCoordinator {
                     "active_room_id": a.active_room_id,
                     "active_room_name": active_room_name,
                     "is_free": is_free,
-                    "room_locked_until": a.room_locked_until,
+                    "room_locked_until": room_locked_until,
+                    "running_background_process_count": running_bg_count,
                     "active_session_id": a.active_session_id.as_str(),
                     "active_activation_id": a.active_activation_id.as_ref().map(|x| x.as_str()),
                     "last_delivered_seq": a.last_delivered_seq,
@@ -4505,9 +5194,7 @@ impl RoomCoordinator {
             }
         }
         let cleaned_content = strip_leading_redundant_mentions(&req.content, &mentions);
-        let has_agent_mention = mentions
-            .iter()
-            .any(|m| !m.eq_ignore_ascii_case("Human"));
+        let has_agent_mention = mentions.iter().any(|m| !m.eq_ignore_ascii_case("Human"));
         let effective_is_realtime = req.delivery_mode.unwrap_or_default()
             == ScheduleDeliveryMode::Realtime
             && has_agent_mention;
@@ -4522,17 +5209,14 @@ impl RoomCoordinator {
                 st.spoke = true;
             }
         }
-        self.silent_peek_agents
-            .lock()
-            .expect("silent_peek_agents mutex poisoned")
-            .remove(&agent.agent_id);
+        self.upgrade_activation_lock_to_real_task(&agent.agent_id);
 
         if !is_manager {
             let lock_secs = self.effective_lock_timeout_secs(&agent);
             if lock_secs > 0 {
-                let _ = self
-                    .store
-                    .refresh_agent_room_lock(&agent.agent_id, &active_room_id, lock_secs);
+                let _ =
+                    self.store
+                        .refresh_agent_room_lock(&agent.agent_id, &active_room_id, lock_secs);
                 self.known_locked_agents
                     .lock()
                     .expect("known_locked_agents mutex poisoned")
@@ -4590,7 +5274,10 @@ impl RoomCoordinator {
             room_id: active_room_id.clone(),
             room: updated_room,
         });
-        if let Ok(Some(updated_sender)) = self.store.get_agent_in_room(&active_room_id, &agent.agent_id) {
+        if let Ok(Some(updated_sender)) = self
+            .store
+            .get_agent_in_room(&active_room_id, &agent.agent_id)
+        {
             self.emit_agent_updated_everywhere(&updated_sender);
         }
 
@@ -4621,13 +5308,17 @@ impl RoomCoordinator {
         if agent.is_manager() {
             return Err((
                 403,
-                "Room @Manager is permanently bound to its room and cannot switch rooms".to_string(),
+                "Room @Manager is permanently bound to its room and cannot switch rooms"
+                    .to_string(),
             ));
         }
 
         let query_room = req.room.trim();
         if query_room.is_empty() {
-            return Err((400, "missing target `room` (room_id or exact room name)".to_string()));
+            return Err((
+                400,
+                "missing target `room` (room_id or exact room name)".to_string(),
+            ));
         }
         let memberships = self
             .store
@@ -4675,10 +5366,7 @@ impl RoomCoordinator {
         self.store
             .set_agent_pending_handoff(&agent.agent_id, Some(&target_room.room_id))
             .map_err(|e| (500, e.to_string()))?;
-        self.silent_peek_agents
-            .lock()
-            .expect("silent_peek_agents mutex poisoned")
-            .remove(&agent.agent_id);
+        self.upgrade_activation_lock_to_real_task(&agent.agent_id);
 
         let reason_note = req
             .reason
@@ -4778,11 +5466,10 @@ impl RoomCoordinator {
             )
             .map_err(|e| (500, e.to_string()))?;
 
-        if let Ok(marked) = self.store.record_pending_human_reads(
-            &active_room_id,
-            &result.results,
-            &agent,
-        ) {
+        if let Ok(marked) =
+            self.store
+                .record_pending_human_reads(&active_room_id, &result.results, &agent)
+        {
             if marked > 0 {
                 if let Ok(Some(room)) = self.store.get_room(&active_room_id) {
                     self.emit_room_event(ChatroomEvent::RoomUpdated {
@@ -4841,11 +5528,10 @@ impl RoomCoordinator {
             )
             .map_err(|e| (500, e.to_string()))?;
 
-        if let Ok(marked) = self.store.record_pending_human_reads(
-            &active_room_id,
-            &result.messages,
-            &agent,
-        ) {
+        if let Ok(marked) =
+            self.store
+                .record_pending_human_reads(&active_room_id, &result.messages, &agent)
+        {
             if marked > 0 {
                 if let Ok(Some(room)) = self.store.get_room(&active_room_id) {
                     self.emit_room_event(ChatroomEvent::RoomUpdated {
@@ -4893,7 +5579,10 @@ impl RoomCoordinator {
         .ok_or_else(|| (403, "agent has no active room".to_string()))?;
 
         if !req.room_id.trim().is_empty() && req.room_id != active_room_id {
-            return Err((403, "agent is currently active in a different room".to_string()));
+            return Err((
+                403,
+                "agent is currently active in a different room".to_string(),
+            ));
         }
 
         let agent = self
@@ -5262,7 +5951,10 @@ impl RoomCoordinator {
         .ok_or_else(|| (403, "agent has no active room".to_string()))?;
 
         if !req.room_id.trim().is_empty() && req.room_id != active_room_id {
-            return Err((403, "agent is currently active in a different room".to_string()));
+            return Err((
+                403,
+                "agent is currently active in a different room".to_string(),
+            ));
         }
 
         let agent = self
@@ -5486,18 +6178,16 @@ impl RoomCoordinator {
         let now_ms = now.timestamp_millis();
 
         if !agent.is_manager() && agent.active_room_id.as_deref() != Some(room.room_id.as_str()) {
-            if agent.is_locked_at(now) {
+            if self.is_agent_locked_at(&agent, now) {
                 if manual {
                     anyhow::bail!(
-                        "Agent @{} 当前锁定于其他房间，请先解除锁定或等待到期后再手动跨房间执行此定时任务",
+                        "Agent @{} 当前锁定于其他房间或仍有任务/后台进程运行中，请先等待完成或解除锁定后再手动跨房间执行此定时任务",
                         agent.name
                     );
                 }
                 return Ok(sched);
             }
-            if agent.runtime_state != AgentRuntimeState::Idle
-                || agent.active_activation_id.is_some()
-            {
+            if self.agent_has_active_work(&agent) {
                 return Ok(sched);
             }
             agent = self
@@ -5505,8 +6195,7 @@ impl RoomCoordinator {
                 .await?;
         }
 
-        let is_busy =
-            agent.runtime_state != AgentRuntimeState::Idle || agent.active_activation_id.is_some();
+        let is_busy = agent.has_active_activation();
 
         if is_busy && !manual && sched.delivery_mode == ScheduleDeliveryMode::Pending {
             if let Ok(queues) = self
@@ -5547,10 +6236,9 @@ impl RoomCoordinator {
         sched.run_count += 1;
         sched.last_run_at = Some(now);
         sched.last_status = Some("triggered".to_string());
-        let next_ms =
-            compute_next_run_at_ms(&sched.spec, now_ms, sched.run_count, sched.max_runs)
-                .ok()
-                .flatten();
+        let next_ms = compute_next_run_at_ms(&sched.spec, now_ms, sched.run_count, sched.max_runs)
+            .ok()
+            .flatten();
         sched.next_run_at = next_ms.and_then(chrono::DateTime::from_timestamp_millis);
         if sched.next_run_at.is_none() {
             sched.enabled = false;
@@ -5577,7 +6265,11 @@ impl RoomCoordinator {
                 updated_sched.run_count,
                 agent.name,
                 updated_sched.title,
-                if manual { "手动立即触发" } else { &updated_sched.schedule_summary }
+                if manual {
+                    "手动立即触发"
+                } else {
+                    &updated_sched.schedule_summary
+                }
             ),
         );
 
@@ -5623,10 +6315,7 @@ Task Instructions:\n\
         ));
 
         let mut metadata = build_chatroom_queue_metadata(&unread, "schedule", false);
-        metadata.insert(
-            "schedule_id".to_string(),
-            updated_sched.schedule_id.clone(),
-        );
+        metadata.insert("schedule_id".to_string(), updated_sched.schedule_id.clone());
         metadata.insert(
             "sender_name".to_string(),
             format!("⏰ 定时任务: {}", updated_sched.title),
@@ -5636,27 +6325,26 @@ Task Instructions:\n\
             format!(
                 "[#{}] {}",
                 updated_sched.run_count,
-                updated_sched.task_prompt.chars().take(160).collect::<String>()
+                updated_sched
+                    .task_prompt
+                    .chars()
+                    .take(160)
+                    .collect::<String>()
             ),
         );
 
-        let updated_agent = self
-            .store
-            .advance_agent_delivery_cursor(&room.room_id, &agent.agent_id, max_seq)?;
+        let updated_agent =
+            self.store
+                .advance_agent_delivery_cursor(&room.room_id, &agent.agent_id, max_seq)?;
         let _ = self
             .store
             .mark_membership_synced(&room.room_id, &agent.agent_id, max_seq);
         if !updated_agent.is_manager() {
             let lock_secs = self.effective_lock_timeout_secs(&updated_agent);
-            if lock_secs > 0 {
-                let _ = self
-                    .store
+            let _ =
+                self.store
                     .lock_agent_to_room(&updated_agent.agent_id, &room.room_id, lock_secs);
-                self.known_locked_agents
-                    .lock()
-                    .expect("known_locked_agents mutex poisoned")
-                    .insert(updated_agent.agent_id.clone());
-            }
+            self.record_activation_started_lock_snapshot(&updated_agent, true);
         }
 
         let resp = self
@@ -5787,22 +6475,38 @@ Task Instructions:\n\
                                 msg.is_realtime,
                             )
                             .await;
-                    } else if target_agent.is_locked_at(now) {
+                    } else if self.is_agent_locked_at(target_agent, now) {
                         let locked_room_name = target_agent
                             .active_room_id
                             .as_deref()
                             .and_then(|rid| self.store.get_room(rid).ok().flatten())
                             .map(|r| r.name)
                             .unwrap_or_else(|| "其他房间".to_string());
-                        let rem_mins = target_agent
-                            .room_locked_until
-                            .and_then(|u| (u - now).to_std().ok())
-                            .map(|d| d.as_secs().div_ceil(60))
-                            .unwrap_or(0);
-                        deferred_locked_notes.push(format!(
-                            "@{} 锁定于「{}」(剩余~{}m)",
-                            target_agent.name, locked_room_name, rem_mins
-                        ));
+                        let note = if self
+                            .agent_running_background_process_count(&target_agent.agent_id)
+                            > 0
+                        {
+                            format!(
+                                "@{} 正在「{}」执行后台任务",
+                                target_agent.name, locked_room_name
+                            )
+                        } else if target_agent.has_active_activation() {
+                            format!(
+                                "@{} 正在「{}」执行回合中",
+                                target_agent.name, locked_room_name
+                            )
+                        } else {
+                            let rem_mins = target_agent
+                                .room_locked_until
+                                .and_then(|u| (u - now).to_std().ok())
+                                .map(|d| d.as_secs().div_ceil(60))
+                                .unwrap_or(0);
+                            format!(
+                                "@{} 锁定于「{}」(剩余~{}m)",
+                                target_agent.name, locked_room_name, rem_mins
+                            )
+                        };
+                        deferred_locked_notes.push(note);
                         self.sync_agent_chatroom_context(&target_agent.agent_id)
                             .await;
                         self.emit_agent_updated_everywhere(target_agent);
@@ -5929,7 +6633,9 @@ Task Instructions:\n\
         is_realtime: bool,
     ) -> anyhow::Result<()> {
         let mgr = self.store.get_manager_settings()?;
-        let membership = self.store.get_membership(&room.room_id, &target_agent.agent_id)?;
+        let membership = self
+            .store
+            .get_membership(&room.room_id, &target_agent.agent_id)?;
         let needs_initial_window = membership
             .as_ref()
             .map(|m| !m.initial_context_synced)
@@ -5974,22 +6680,11 @@ Task Instructions:\n\
 
         if !updated_agent.is_manager() {
             let lock_secs = self.effective_lock_timeout_secs(&updated_agent);
-            if lock_secs > 0 {
-                let _ = self.store.lock_agent_to_room(
-                    &updated_agent.agent_id,
-                    &room.room_id,
-                    lock_secs,
-                );
-                self.known_locked_agents
-                    .lock()
-                    .expect("known_locked_agents mutex poisoned")
-                    .insert(updated_agent.agent_id.clone());
-            }
+            let _ =
+                self.store
+                    .lock_agent_to_room(&updated_agent.agent_id, &room.room_id, lock_secs);
+            self.record_activation_started_lock_snapshot(&updated_agent, true);
         }
-        self.silent_peek_agents
-            .lock()
-            .expect("silent_peek_agents mutex poisoned")
-            .remove(&target_agent.agent_id);
 
         {
             let mut dm_guard = self
@@ -6051,9 +6746,11 @@ Task Instructions:\n\
         trigger_msg: &RoomMessage,
     ) -> anyhow::Result<()> {
         let mgr_agent = self.ensure_room_manager_agent(&room.room_id).await?;
-        let unread = self
-            .store
-            .list_room_messages_for_member(&room.room_id, mgr_agent.last_delivered_seq, &mgr_agent)?;
+        let unread = self.store.list_room_messages_for_member(
+            &room.room_id,
+            mgr_agent.last_delivered_seq,
+            &mgr_agent,
+        )?;
         if unread.is_empty() {
             return Ok(());
         }
@@ -6225,7 +6922,10 @@ Task Instructions:\n\
             }
         }
         if !room.peek_enabled {
-            self.emit_flow_status(&room.room_id, "[🛑 窥屏已关闭] 已清空待触发窥屏计时器".to_string());
+            self.emit_flow_status(
+                &room.room_id,
+                "[🛑 窥屏已关闭] 已清空待触发窥屏计时器".to_string(),
+            );
             return;
         }
         let mode_label = match room.peek_idle_mode {
@@ -6289,7 +6989,8 @@ Task Instructions:\n\
                         guard
                             .get(&room_id_owned)
                             .map(|st| {
-                                st.timer_generation == my_gen && st.active_peeking_agent_id.is_none()
+                                st.timer_generation == my_gen
+                                    && st.active_peeking_agent_id.is_none()
                             })
                             .unwrap_or(false)
                     };
@@ -6318,7 +7019,7 @@ Task Instructions:\n\
                         if ag.active_room_id.as_deref() != Some(room_id) {
                             continue;
                         }
-                        if ag.runtime_state != AgentRuntimeState::Idle {
+                        if ag.has_active_activation() {
                             let gen = st
                                 .per_agent_timer_gens
                                 .entry(ag.agent_id.clone())
@@ -6332,7 +7033,12 @@ Task Instructions:\n\
                         {
                             continue;
                         }
-                        if st.per_agent_armed.get(&ag.agent_id).copied().unwrap_or(false) {
+                        if st
+                            .per_agent_armed
+                            .get(&ag.agent_id)
+                            .copied()
+                            .unwrap_or(false)
+                        {
                             continue;
                         }
 
@@ -6384,11 +7090,8 @@ Task Instructions:\n\
                                 .lock()
                                 .expect("room_peek_states mutex poisoned");
                             if let Some(st) = guard.get_mut(&room_id_owned) {
-                                let gen_ok = st
-                                    .per_agent_timer_gens
-                                    .get(&agent_id)
-                                    .copied()
-                                    == Some(my_gen);
+                                let gen_ok =
+                                    st.per_agent_timer_gens.get(&agent_id).copied() == Some(my_gen);
                                 let armed_ok =
                                     st.per_agent_armed.get(&agent_id).copied().unwrap_or(false);
                                 if gen_ok && armed_ok {
@@ -6431,7 +7134,7 @@ Task Instructions:\n\
             return;
         };
         if target_agent.active_room_id.as_deref() != Some(room_id)
-            || target_agent.runtime_state != AgentRuntimeState::Idle
+            || target_agent.has_active_activation()
         {
             return;
         }
@@ -6484,10 +7187,15 @@ Task Instructions:\n\
                     st.active_peeking_agent_id = Some(target_agent.agent_id.clone());
                     true
                 } else {
-                    if !st.eligible_queue.iter().any(|(id, _)| id == &target_agent.agent_id)
-                        && st.active_peeking_agent_id.as_deref() != Some(target_agent.agent_id.as_str())
+                    if !st
+                        .eligible_queue
+                        .iter()
+                        .any(|(id, _)| id == &target_agent.agent_id)
+                        && st.active_peeking_agent_id.as_deref()
+                            != Some(target_agent.agent_id.as_str())
                     {
-                        st.eligible_queue.push_back((target_agent.agent_id.clone(), roll));
+                        st.eligible_queue
+                            .push_back((target_agent.agent_id.clone(), roll));
                         let mut vec: Vec<_> = st.eligible_queue.drain(..).collect();
                         vec.sort_by(|a, b| b.1.cmp(&a.1));
                         st.eligible_queue = vec.into_iter().collect();
@@ -6530,13 +7238,14 @@ Task Instructions:\n\
         roll: u8,
         allow_speak: bool,
     ) -> bool {
-        let Ok(Some(fresh_agent)) = self.store.get_agent_in_room(&room.room_id, &target_agent.agent_id)
+        let Ok(Some(fresh_agent)) = self
+            .store
+            .get_agent_in_room(&room.room_id, &target_agent.agent_id)
         else {
             return false;
         };
         if fresh_agent.active_room_id.as_deref() != Some(room.room_id.as_str())
-            || fresh_agent.runtime_state != AgentRuntimeState::Idle
-            || fresh_agent.active_activation_id.is_some()
+            || fresh_agent.has_active_activation()
         {
             return false;
         }
@@ -6572,11 +7281,10 @@ Task Instructions:\n\
             },
         );
 
-        let Ok(updated_agent) = self.store.advance_agent_delivery_cursor(
-            &room.room_id,
-            &fresh_agent.agent_id,
-            max_seq,
-        ) else {
+        let Ok(updated_agent) =
+            self.store
+                .advance_agent_delivery_cursor(&room.room_id, &fresh_agent.agent_id, max_seq)
+        else {
             return false;
         };
         let _ = self
@@ -6587,6 +7295,7 @@ Task Instructions:\n\
             .lock()
             .expect("silent_peek_agents mutex poisoned")
             .insert(fresh_agent.agent_id.clone());
+        self.record_activation_started_lock_snapshot(&fresh_agent, false);
 
         self.emit_flow_status(
             &room.room_id,
@@ -6630,6 +7339,8 @@ Task Instructions:\n\
                         AgentRuntimeState::Thinking,
                         Some(act_id),
                     ) {
+                        self.sync_agent_chatroom_context(&thinking_agent.agent_id)
+                            .await;
                         self.emit_agent_updated_everywhere(&thinking_agent);
                     }
                 }
@@ -6639,6 +7350,10 @@ Task Instructions:\n\
                 self.silent_peek_agents
                     .lock()
                     .expect("silent_peek_agents mutex poisoned")
+                    .remove(&fresh_agent.agent_id);
+                self.activation_lock_snapshots
+                    .lock()
+                    .expect("activation_lock_snapshots mutex poisoned")
                     .remove(&fresh_agent.agent_id);
                 false
             }
@@ -6668,7 +7383,7 @@ Task Instructions:\n\
         // Wait until all active agents in this room are Idle before starting a Global Peek & Interject round
         let busy_names: Vec<String> = active_here
             .iter()
-            .filter(|a| a.runtime_state != AgentRuntimeState::Idle)
+            .filter(|a| a.has_active_activation())
             .map(|a| format!("@{}", a.name))
             .collect();
         if !busy_names.is_empty() {
@@ -6719,7 +7434,10 @@ Task Instructions:\n\
                 let roll: u8 = rng.gen_range(0..=100);
                 if room.interject_enabled && roll >= room.mute_probability {
                     eligible.push((ag.agent_id.clone(), roll));
-                    roll_summary.push(format!("@{}=🎲{}(≥{}% 可插话)", ag.name, roll, room.mute_probability));
+                    roll_summary.push(format!(
+                        "@{}=🎲{}(≥{}% 可插话)",
+                        ag.name, roll, room.mute_probability
+                    ));
                 } else {
                     muted.push((ag.agent_id.clone(), roll));
                     roll_summary.push(format!(
@@ -6823,7 +7541,7 @@ Task Instructions:\n\
                 return;
             };
             if target_agent.active_room_id.as_deref() != Some(room_id)
-                || target_agent.runtime_state != AgentRuntimeState::Idle
+                || target_agent.has_active_activation()
             {
                 {
                     let mut guard = self
@@ -6977,9 +7695,7 @@ fn is_peek_countable_message(m: &RoomMessage) -> bool {
         return false;
     }
     // Messages addressed exclusively to @Manager also do not count toward peek_msg_interval
-    if !m.mentions.is_empty()
-        && m.mentions.iter().all(|t| t.eq_ignore_ascii_case("Manager"))
-    {
+    if !m.mentions.is_empty() && m.mentions.iter().all(|t| t.eq_ignore_ascii_case("Manager")) {
         return false;
     }
     true
@@ -7011,7 +7727,10 @@ fn format_single_room_message(m: &RoomMessage) -> String {
                 vis_tags.push(format!("@{v}"));
             }
         }
-        format!(" [🔒 Private Whisper visible ONLY to: {}]", vis_tags.join(", "))
+        format!(
+            " [🔒 Private Whisper visible ONLY to: {}]",
+            vis_tags.join(", ")
+        )
     };
     format!(
         "[#{} | {} | {}{}{}{}]: {}",

@@ -264,9 +264,7 @@ impl ModelBackend for ChatroomTestModelBackend {
         }
 
         // 4. If muted peek (`(Muted`) or no `chatroom_speak` tool available
-        if latest_user.contains("(Muted")
-            || !tool_names.iter().any(|t| t == "chatroom_speak")
-        {
+        if latest_user.contains("(Muted") || !tool_names.iter().any(|t| t == "chatroom_speak") {
             return Ok(make_openresponses_resource(
                 "resp_muted",
                 "gpt-4.1-mini",
@@ -339,7 +337,9 @@ impl ModelBackend for ChatroomTestModelBackend {
 
 fn chatroom_wasm_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../extensions/chatroom/target/wasm32-wasip2/release/ragent_chatroom_extension.wasm")
+        .join(
+            "../../extensions/chatroom/target/wasm32-wasip2/release/ragent_chatroom_extension.wasm",
+        )
         .canonicalize()
         .expect("ragent_chatroom_extension.wasm must be built")
 }
@@ -355,7 +355,8 @@ async fn test_end_to_end_chatroom_single_and_group_chat_peek_interject_and_inspe
     exts.add_authn(Arc::new(StaticTokenAuthnPlugin::new(ragents_token)));
 
     let store = SqliteStore::open_in_memory().expect("in-memory ragents store");
-    let apiserver_state = ApiServerState::new(store.clone(), DEFAULT_LEASE_TTL_MS).with_extensions(exts);
+    let apiserver_state =
+        ApiServerState::new(store.clone(), DEFAULT_LEASE_TTL_MS).with_extensions(exts);
     let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api_addr = serve_tcp(api_listener, apiserver_state, cancel.clone())
         .await
@@ -421,8 +422,7 @@ async fn test_end_to_end_chatroom_single_and_group_chat_peek_interject_and_inspe
         ragents_client.clone(),
         callback_base_url.clone(),
     );
-    let chat_state =
-        ChatServerState::new(coordinator.clone(), Some(chat_auth_token.to_string()));
+    let chat_state = ChatServerState::new(coordinator.clone(), Some(chat_auth_token.to_string()));
     let chat_addr = serve_chat_tcp(chat_listener, chat_state, cancel.clone())
         .await
         .unwrap();
@@ -458,7 +458,10 @@ async fn test_end_to_end_chatroom_single_and_group_chat_peek_interject_and_inspe
         .json()
         .await
         .unwrap();
-    assert!(models_refreshed.models.iter().any(|m| m.id == "gpt-4.1-mini"));
+    assert!(models_refreshed
+        .models
+        .iter()
+        .any(|m| m.id == "gpt-4.1-mini"));
 
     // 5. Create a room with 1 default agent (`@Assistant`)
     let created_room: RoomDetailResponse = http
@@ -532,17 +535,24 @@ async fn test_end_to_end_chatroom_single_and_group_chat_peek_interject_and_inspe
             assert_eq!(reply.sender_name, "Assistant");
             assert!(reply.content.contains("收到你的点名提问"));
             // Ensure private thoughts did NOT leak into the chatroom
-            assert!(!reply.content.contains("INTERNAL_PRIVATE_THOUGHT_DO_NOT_LEAK"));
+            assert!(!reply
+                .content
+                .contains("INTERNAL_PRIVATE_THOUGHT_DO_NOT_LEAK"));
             assistant_replied = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(assistant_replied, "@Assistant should reply via chatroom_speak");
+    assert!(
+        assistant_replied,
+        "@Assistant should reply via chatroom_speak"
+    );
 
     // 7. Verify Read-Only Session Inspector CAN see `INTERNAL_PRIVATE_THOUGHT_DO_NOT_LEAK`
     let inspector: InspectorResponse = http
-        .get(format!("{chat_base}/api/v1/agents/{assistant_id}/inspector"))
+        .get(format!(
+            "{chat_base}/api/v1/agents/{assistant_id}/inspector"
+        ))
         .bearer_auth(chat_auth_token)
         .send()
         .await
@@ -709,15 +719,14 @@ async fn test_end_to_end_chatroom_single_and_group_chat_peek_interject_and_inspe
         {
             let guard = seen_tools.lock().unwrap();
             for (prompt, tools) in guard.iter() {
-                if prompt.contains("[Chatroom Unread Peek")
-                    && prompt.contains("(Muted")
-                {
+                if prompt.contains("[Chatroom Unread Peek") && prompt.contains("(Muted") {
                     assert!(
                         !tools.contains(&"chatroom_speak".to_string()),
                         "disabled_tools must strip chatroom_speak tool when muted!"
                     );
                     saw_muted_peek_without_speak_tool = true;
-                    if prompt.contains("我已经为您招募了安全审计专家 @SecAuditor 入群！") {
+                    if prompt.contains("我已经为您招募了安全审计专家 @SecAuditor 入群！")
+                    {
                         saw_manager_msg_inside_peek_context = true;
                     }
                 }
@@ -780,7 +789,8 @@ async fn test_end_to_end_chatroom_single_and_group_chat_peek_interject_and_inspe
         .bearer_auth(chat_auth_token)
         .json(&PostMessageRequest {
             sender_name: "Alice".to_string(),
-            content: "TRIGGER_INTERJECT 大家觉得这个方案有没有安全隐患？（未点名任何人的自由讨论）".to_string(),
+            content: "TRIGGER_INTERJECT 大家觉得这个方案有没有安全隐患？（未点名任何人的自由讨论）"
+                .to_string(),
             mentions: vec![],
             visible_to: vec![],
             reply_to_seq: None,
@@ -882,7 +892,9 @@ async fn test_end_to_end_chatroom_single_and_group_chat_peek_interject_and_inspe
     assert!(rt_msg.is_realtime);
 
     let unmentioned_insp: InspectorResponse = http
-        .get(format!("{chat_base}/api/v1/agents/{assistant_id}/inspector"))
+        .get(format!(
+            "{chat_base}/api/v1/agents/{assistant_id}/inspector"
+        ))
         .bearer_auth(chat_auth_token)
         .send()
         .await
@@ -1077,7 +1089,9 @@ async fn test_end_to_end_chatroom_single_and_group_chat_peek_interject_and_inspe
     );
 
     let schedules: Vec<AgentSchedule> = http
-        .get(format!("{chat_base}/api/v1/agents/{assistant_id}/schedules"))
+        .get(format!(
+            "{chat_base}/api/v1/agents/{assistant_id}/schedules"
+        ))
         .bearer_auth(chat_auth_token)
         .send()
         .await
@@ -1183,7 +1197,9 @@ async fn test_end_to_end_chatroom_single_and_group_chat_peek_interject_and_inspe
 
     let mgr_agent_id = detail_after_remove.manager_agent.unwrap().agent_id;
     let mgr_inspector: InspectorResponse = http
-        .get(format!("{chat_base}/api/v1/agents/{mgr_agent_id}/inspector"))
+        .get(format!(
+            "{chat_base}/api/v1/agents/{mgr_agent_id}/inspector"
+        ))
         .bearer_auth(chat_auth_token)
         .send()
         .await
@@ -1656,8 +1672,7 @@ async fn test_live_multi_agent_chatroom_when_env_present() {
         ragents_client.clone(),
         callback_base_url.clone(),
     );
-    let chat_state =
-        ChatServerState::new(coordinator.clone(), Some(chat_auth_token.to_string()));
+    let chat_state = ChatServerState::new(coordinator.clone(), Some(chat_auth_token.to_string()));
     let chat_addr = serve_chat_tcp(chat_listener, chat_state, cancel.clone())
         .await
         .unwrap();
@@ -1735,7 +1750,10 @@ async fn test_live_multi_agent_chatroom_when_env_present() {
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    assert!(architect_replied, "Live @Architect must reply via chatroom_speak");
+    assert!(
+        architect_replied,
+        "Live @Architect must reply via chatroom_speak"
+    );
 
     // 6. Ask `@Manager` to recruit a Rust Engineer (`@RustDev`) into the room
     let mgr_msg: RoomMessage = http
@@ -1772,8 +1790,9 @@ async fn test_live_multi_agent_chatroom_when_env_present() {
 
 #[tokio::test]
 async fn test_chatroom_extension_concurrency_safe_flags_and_call_prepare() {
-    let chatroom_wasm = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../extensions/chatroom/target/wasm32-wasip2/release/ragent_chatroom_extension.wasm");
+    let chatroom_wasm = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+        "../../extensions/chatroom/target/wasm32-wasip2/release/ragent_chatroom_extension.wasm",
+    );
     if !chatroom_wasm.exists() {
         return;
     }
@@ -1837,11 +1856,19 @@ async fn test_chatroom_extension_concurrency_safe_flags_and_call_prepare() {
         "concurrency_safe": false
     });
     let list_res = manager
-        .transform_validated(ragents_core::HOOK_TOOL_CALL_PREPARE, Some(1), list_req, |_| Ok(()))
+        .transform_validated(
+            ragents_core::HOOK_TOOL_CALL_PREPARE,
+            Some(1),
+            list_req,
+            |_| Ok(()),
+        )
         .await
         .unwrap();
     assert_eq!(
-        list_res.payload.get("concurrency_safe").and_then(|v| v.as_bool()),
+        list_res
+            .payload
+            .get("concurrency_safe")
+            .and_then(|v| v.as_bool()),
         Some(true)
     );
 
@@ -1854,11 +1881,19 @@ async fn test_chatroom_extension_concurrency_safe_flags_and_call_prepare() {
         "concurrency_safe": false
     });
     let create_res = manager
-        .transform_validated(ragents_core::HOOK_TOOL_CALL_PREPARE, Some(1), create_req, |_| Ok(()))
+        .transform_validated(
+            ragents_core::HOOK_TOOL_CALL_PREPARE,
+            Some(1),
+            create_req,
+            |_| Ok(()),
+        )
         .await
         .unwrap();
     assert_eq!(
-        create_res.payload.get("concurrency_safe").and_then(|v| v.as_bool()),
+        create_res
+            .payload
+            .get("concurrency_safe")
+            .and_then(|v| v.as_bool()),
         Some(false)
     );
 
@@ -1882,11 +1917,19 @@ async fn test_chatroom_extension_concurrency_safe_flags_and_call_prepare() {
         "concurrency_safe": false
     });
     let rp_list_res = manager
-        .transform_validated(ragents_core::HOOK_TOOL_CALL_PREPARE, Some(1), rp_list_req, |_| Ok(()))
+        .transform_validated(
+            ragents_core::HOOK_TOOL_CALL_PREPARE,
+            Some(1),
+            rp_list_req,
+            |_| Ok(()),
+        )
         .await
         .unwrap();
     assert_eq!(
-        rp_list_res.payload.get("concurrency_safe").and_then(|v| v.as_bool()),
+        rp_list_res
+            .payload
+            .get("concurrency_safe")
+            .and_then(|v| v.as_bool()),
         Some(true)
     );
 
@@ -1898,11 +1941,19 @@ async fn test_chatroom_extension_concurrency_safe_flags_and_call_prepare() {
         "concurrency_safe": false
     });
     let rp_add_res = manager
-        .transform_validated(ragents_core::HOOK_TOOL_CALL_PREPARE, Some(1), rp_add_req, |_| Ok(()))
+        .transform_validated(
+            ragents_core::HOOK_TOOL_CALL_PREPARE,
+            Some(1),
+            rp_add_req,
+            |_| Ok(()),
+        )
         .await
         .unwrap();
     assert_eq!(
-        rp_add_res.payload.get("concurrency_safe").and_then(|v| v.as_bool()),
+        rp_add_res
+            .payload
+            .get("concurrency_safe")
+            .and_then(|v| v.as_bool()),
         Some(false)
     );
 
@@ -1911,8 +1962,9 @@ async fn test_chatroom_extension_concurrency_safe_flags_and_call_prepare() {
 
 #[tokio::test]
 async fn test_chatroom_extension_room_prompt_injection() {
-    let chatroom_wasm = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../extensions/chatroom/target/wasm32-wasip2/release/ragent_chatroom_extension.wasm");
+    let chatroom_wasm = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+        "../../extensions/chatroom/target/wasm32-wasip2/release/ragent_chatroom_extension.wasm",
+    );
     if !chatroom_wasm.exists() {
         return;
     }
@@ -1959,15 +2011,24 @@ async fn test_chatroom_extension_room_prompt_injection() {
         .unwrap();
 
     assert!(prepared.system_prompt.contains("<room_prompt>"));
-    assert!(prepared.system_prompt.contains("[0 · 成员信息]\n- @Lead: 负责拆解任务"));
-    assert!(prepared.system_prompt.contains("[1 · 房间公告]\n公告A：提交前必须跑 cargo test"));
-    assert!(prepared.system_prompt.contains("[3 · 房间公告]\n公告B：禁止直接修改 .env"));
+    assert!(prepared
+        .system_prompt
+        .contains("[0 · 成员信息]\n- @Lead: 负责拆解任务"));
+    assert!(prepared
+        .system_prompt
+        .contains("[1 · 房间公告]\n公告A：提交前必须跑 cargo test"));
+    assert!(prepared
+        .system_prompt
+        .contains("[3 · 房间公告]\n公告B：禁止直接修改 .env"));
     assert!(
         prepared.system_prompt.contains("ask `@Manager`"),
         "working agents should be instructed to ask @Manager for room info"
     );
     assert!(
-        !prepared.tools.iter().any(|t| t.definition.name == "chatroom_room_info"),
+        !prepared
+            .tools
+            .iter()
+            .any(|t| t.definition.name == "chatroom_room_info"),
         "working agents must not see @Manager-only chatroom_room_info tool"
     );
 
@@ -1993,7 +2054,9 @@ async fn test_chatroom_extension_room_prompt_injection() {
         "agent_token": "tok",
         "chatroom_callback_url": "http://127.0.0.1:18090/api/v1/internal/agent-speak"
     });
-    mgr_hooks.add_plugin_with_config(mgr_plugin, mgr_cfg).unwrap();
+    mgr_hooks
+        .add_plugin_with_config(mgr_plugin, mgr_cfg)
+        .unwrap();
     mgr_hooks.initialize().await.unwrap();
     let (mgr_prepared, _, _) = mgr_hooks
         .prepare_extensions(
@@ -2019,8 +2082,9 @@ async fn test_chatroom_extension_room_prompt_injection() {
 
 #[tokio::test]
 async fn test_room_prompts_lifecycle_permissions_and_session_sync() {
-    let chatroom_wasm = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../extensions/chatroom/target/wasm32-wasip2/release/ragent_chatroom_extension.wasm");
+    let chatroom_wasm = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+        "../../extensions/chatroom/target/wasm32-wasip2/release/ragent_chatroom_extension.wasm",
+    );
     if !chatroom_wasm.exists() {
         return;
     }
@@ -2054,7 +2118,11 @@ async fn test_room_prompts_lifecycle_permissions_and_session_sync() {
         }],
     )
     .unwrap();
-    let coordinator = RoomCoordinator::new(chat_store.clone(), ragents_client.clone(), chat_base.clone());
+    let coordinator = RoomCoordinator::new(
+        chat_store.clone(),
+        ragents_client.clone(),
+        chat_base.clone(),
+    );
     let chat_state = ChatServerState::new(coordinator.clone(), Some(chat_token.to_string()));
     serve_chat_tcp(chat_listener, chat_state, cancel.clone())
         .await
@@ -2117,8 +2185,14 @@ async fn test_room_prompts_lifecycle_permissions_and_session_sync() {
         .await
         .unwrap();
 
-    let mgr_internal = chat_store.get_room_manager_agent(&room_id).unwrap().unwrap();
-    let lead_internal = chat_store.get_agent(&created.agents[0].agent_id).unwrap().unwrap();
+    let mgr_internal = chat_store
+        .get_room_manager_agent(&room_id)
+        .unwrap()
+        .unwrap();
+    let lead_internal = chat_store
+        .get_agent(&created.agents[0].agent_id)
+        .unwrap()
+        .unwrap();
     let worker_internal = chat_store.get_agent(&worker_pub.agent_id).unwrap().unwrap();
 
     // 1b. Only @Manager can call `/api/v1/internal/manager/room-info`, and it returns complete room metadata & agents
@@ -2147,7 +2221,10 @@ async fn test_room_prompts_lifecycle_permissions_and_session_sync() {
     assert_eq!(mgr_room_info_resp.status().as_u16(), 200);
     let mgr_room_info: serde_json::Value = mgr_room_info_resp.json().await.unwrap();
     assert_eq!(
-        mgr_room_info.get("room").and_then(|r| r.get("name")).and_then(|v| v.as_str()),
+        mgr_room_info
+            .get("room")
+            .and_then(|r| r.get("name"))
+            .and_then(|v| v.as_str()),
         Some("PromptSyncRoom")
     );
     let info_agents = mgr_room_info
@@ -2155,11 +2232,24 @@ async fn test_room_prompts_lifecycle_permissions_and_session_sync() {
         .and_then(|v| v.as_array())
         .expect("agents array in room-info");
     assert_eq!(info_agents.len(), 2);
-    assert_eq!(info_agents[0].get("name").and_then(|v| v.as_str()), Some("Lead"));
-    assert_eq!(info_agents[0].get("is_default_lead").and_then(|v| v.as_bool()), Some(true));
-    assert_eq!(info_agents[1].get("name").and_then(|v| v.as_str()), Some("Worker"));
     assert_eq!(
-        info_agents[1].get("persona_prompt").and_then(|v| v.as_str()),
+        info_agents[0].get("name").and_then(|v| v.as_str()),
+        Some("Lead")
+    );
+    assert_eq!(
+        info_agents[0]
+            .get("is_default_lead")
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        info_agents[1].get("name").and_then(|v| v.as_str()),
+        Some("Worker")
+    );
+    assert_eq!(
+        info_agents[1]
+            .get("persona_prompt")
+            .and_then(|v| v.as_str()),
         Some("Worker persona")
     );
     assert!(mgr_room_info.get("room_prompts").is_some());
@@ -2473,7 +2563,9 @@ impl ModelBackend for PeekIsolationModelBackend {
             return Ok(make_openresponses_resource(
                 "resp_peek_muted",
                 "gpt-4.1-mini",
-                vec![Item::assistant_message("Observed quietly during muted peek.")],
+                vec![Item::assistant_message(
+                    "Observed quietly during muted peek.",
+                )],
                 None,
             ));
         }
@@ -2583,8 +2675,11 @@ async fn test_muted_peek_isolation_and_post_peek_continuation_speak() {
 
     let ragents_client =
         RagentsClient::new(ragents_url).with_auth_token(Some(ragents_token.to_string()));
-    let coordinator =
-        RoomCoordinator::new(chat_store.clone(), ragents_client.clone(), callback_base_url);
+    let coordinator = RoomCoordinator::new(
+        chat_store.clone(),
+        ragents_client.clone(),
+        callback_base_url,
+    );
     let chat_state = ChatServerState::new(coordinator.clone(), Some(chat_auth_token.to_string()));
     let chat_addr = serve_chat_tcp(chat_listener, chat_state, cancel.clone())
         .await
@@ -2699,7 +2794,9 @@ async fn test_muted_peek_isolation_and_post_peek_continuation_speak() {
         let turns = seen_turns.lock().unwrap();
         let peek_turn = turns
             .iter()
-            .find(|(prompt, _)| prompt.contains("[Chatroom Unread Peek") && prompt.contains("(Muted"))
+            .find(|(prompt, _)| {
+                prompt.contains("[Chatroom Unread Peek") && prompt.contains("(Muted")
+            })
             .expect("muted peek turn recorded");
         assert!(
             !peek_turn.1.iter().any(|t| t == "chatroom_speak"),
@@ -2844,7 +2941,8 @@ async fn test_muted_peek_isolation_and_post_peek_continuation_speak() {
             QueueKind::Realtime,
             EnqueueSessionMessageRequest {
                 content: vec![MessageContent::InputText {
-                    text: "[System Notification: Background Process Exited]\nExit code: 0".to_string(),
+                    text: "[System Notification: Background Process Exited]\nExit code: 0"
+                        .to_string(),
                 }],
                 tool_policy: QueueToolPolicy::default(),
                 metadata: bg_meta,
@@ -3028,8 +3126,8 @@ async fn test_agent_inspector_background_processes_list_and_manual_stop() {
         interceptors: vec![],
         default_permissions: PermissionPolicyLayer::default(),
     };
-    let daemon = AgentDaemon::new(daemon_cfg)
-        .with_model_backend(Arc::new(BgInspectorModelBackend {
+    let daemon =
+        AgentDaemon::new(daemon_cfg).with_model_backend(Arc::new(BgInspectorModelBackend {
             step: AtomicUsize::new(0),
         }));
     daemon.start(cancel.clone()).await.unwrap();
@@ -3042,8 +3140,11 @@ async fn test_agent_inspector_background_processes_list_and_manual_stop() {
 
     let ragents_client =
         RagentsClient::new(ragents_url).with_auth_token(Some(ragents_token.to_string()));
-    let coordinator =
-        RoomCoordinator::new(chat_store.clone(), ragents_client.clone(), callback_base_url);
+    let coordinator = RoomCoordinator::new(
+        chat_store.clone(),
+        ragents_client.clone(),
+        callback_base_url,
+    );
     let chat_state = ChatServerState::new(coordinator.clone(), Some(chat_auth_token.to_string()));
     let chat_addr = serve_chat_tcp(chat_listener, chat_state, cancel.clone())
         .await
@@ -3351,13 +3452,12 @@ async fn test_approve_permission_deny_with_optional_message_e2e() {
         interceptors: vec![],
         default_permissions: PermissionPolicyLayer::default(),
     };
-    let daemon = AgentDaemon::new(daemon_cfg).with_model_backend(Arc::new(
-        DenyMessageModelBackend {
+    let daemon =
+        AgentDaemon::new(daemon_cfg).with_model_backend(Arc::new(DenyMessageModelBackend {
             step: AtomicUsize::new(0),
             target_path: secret_file.to_string_lossy().to_string(),
             captured_tool_outputs: captured_tool_outputs.clone(),
-        },
-    ));
+        }));
     daemon.start(cancel.clone()).await.unwrap();
 
     let chat_auth_token = "chat-deny-msg-secret";
@@ -3368,8 +3468,11 @@ async fn test_approve_permission_deny_with_optional_message_e2e() {
 
     let ragents_client =
         RagentsClient::new(ragents_url).with_auth_token(Some(ragents_token.to_string()));
-    let coordinator =
-        RoomCoordinator::new(chat_store.clone(), ragents_client.clone(), callback_base_url);
+    let coordinator = RoomCoordinator::new(
+        chat_store.clone(),
+        ragents_client.clone(),
+        callback_base_url,
+    );
     let chat_state = ChatServerState::new(coordinator.clone(), Some(chat_auth_token.to_string()));
     let chat_addr = serve_chat_tcp(chat_listener, chat_state, cancel.clone())
         .await
@@ -3497,8 +3600,9 @@ async fn test_approve_permission_deny_with_optional_message_e2e() {
 
 #[tokio::test]
 async fn test_chatroom_extension_speak_delivery_mode_validation_and_schema() {
-    let chatroom_wasm = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../extensions/chatroom/target/wasm32-wasip2/release/ragent_chatroom_extension.wasm");
+    let chatroom_wasm = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+        "../../extensions/chatroom/target/wasm32-wasip2/release/ragent_chatroom_extension.wasm",
+    );
     if !chatroom_wasm.exists() {
         return;
     }
@@ -3699,13 +3803,17 @@ impl ModelBackend for AgentDeliveryModeBackend {
             1 => Ok(make_openresponses_resource(
                 "resp_worker_dm_2",
                 "gpt-4.1-mini",
-                vec![Item::assistant_message("Worker Turn 2 absorbed realtime message.")],
+                vec![Item::assistant_message(
+                    "Worker Turn 2 absorbed realtime message.",
+                )],
                 None,
             )),
             _ => Ok(make_openresponses_resource(
                 "resp_worker_dm_3",
                 "gpt-4.1-mini",
-                vec![Item::assistant_message("Worker processed pending message in new activation.")],
+                vec![Item::assistant_message(
+                    "Worker processed pending message in new activation.",
+                )],
                 None,
             )),
         }
@@ -3773,16 +3881,15 @@ async fn test_agent_to_agent_speak_delivery_mode_pending_and_realtime_e2e() {
         interceptors: vec![],
         default_permissions: PermissionPolicyLayer::default(),
     };
-    let daemon = AgentDaemon::new(daemon_cfg).with_model_backend(Arc::new(
-        AgentDeliveryModeBackend {
+    let daemon =
+        AgentDaemon::new(daemon_cfg).with_model_backend(Arc::new(AgentDeliveryModeBackend {
             worker_started_notify: worker_started_notify.clone(),
             worker_release_notify: worker_release_notify.clone(),
             lead_done_notify: lead_done_notify.clone(),
             worker_step: AtomicUsize::new(0),
             lead_step: AtomicUsize::new(0),
             worker_seen_contexts: worker_seen_contexts.clone(),
-        },
-    ));
+        }));
     daemon.start(cancel.clone()).await.unwrap();
 
     let chat_auth_token = "chat-dm-secret";
@@ -3793,8 +3900,11 @@ async fn test_agent_to_agent_speak_delivery_mode_pending_and_realtime_e2e() {
 
     let ragents_client =
         RagentsClient::new(ragents_url).with_auth_token(Some(ragents_token.to_string()));
-    let coordinator =
-        RoomCoordinator::new(chat_store.clone(), ragents_client.clone(), callback_base_url);
+    let coordinator = RoomCoordinator::new(
+        chat_store.clone(),
+        ragents_client.clone(),
+        callback_base_url,
+    );
     let chat_state = ChatServerState::new(coordinator.clone(), Some(chat_auth_token.to_string()));
     let chat_addr = serve_chat_tcp(chat_listener, chat_state, cancel.clone())
         .await
@@ -3896,7 +4006,10 @@ async fn test_agent_to_agent_speak_delivery_mode_pending_and_realtime_e2e() {
     let mut queued_ok = false;
     for _ in 0..50 {
         let q: AgentMessageQueueSnapshot = http
-            .get(format!("{chat_base}/api/v1/agents/{}/queues", worker_agent.agent_id))
+            .get(format!(
+                "{chat_base}/api/v1/agents/{}/queues",
+                worker_agent.agent_id
+            ))
             .bearer_auth(chat_auth_token)
             .send()
             .await
@@ -3912,7 +4025,10 @@ async fn test_agent_to_agent_speak_delivery_mode_pending_and_realtime_e2e() {
         }
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
-    assert!(queued_ok, "Worker must hold 1 realtime + 1 pending item from Lead");
+    assert!(
+        queued_ok,
+        "Worker must hold 1 realtime + 1 pending item from Lead"
+    );
 
     let mid_detail: RoomDetailResponse = http
         .get(format!("{chat_base}/api/v1/rooms/{room_id}"))
@@ -3950,7 +4066,10 @@ async fn test_agent_to_agent_speak_delivery_mode_pending_and_realtime_e2e() {
     let mut all_done = false;
     for _ in 0..80 {
         let q: AgentMessageQueueSnapshot = http
-            .get(format!("{chat_base}/api/v1/agents/{}/queues", worker_agent.agent_id))
+            .get(format!(
+                "{chat_base}/api/v1/agents/{}/queues",
+                worker_agent.agent_id
+            ))
             .bearer_auth(chat_auth_token)
             .send()
             .await
@@ -3980,7 +4099,10 @@ async fn test_agent_to_agent_speak_delivery_mode_pending_and_realtime_e2e() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(all_done, "Worker should drain realtime mid-activation and then execute pending activation");
+    assert!(
+        all_done,
+        "Worker should drain realtime mid-activation and then execute pending activation"
+    );
 
     let seen = worker_seen_contexts.lock().unwrap().clone();
     assert!(
@@ -4054,10 +4176,11 @@ impl ModelBackend for DecoupledSwitchBackend {
             })
             .unwrap_or_default();
 
-        self.seen_turns
-            .lock()
-            .unwrap()
-            .push((latest_user.clone(), tool_names.clone(), instructions.clone()));
+        self.seen_turns.lock().unwrap().push((
+            latest_user.clone(),
+            tool_names.clone(),
+            instructions.clone(),
+        ));
 
         if last_item_is_tool_output {
             if last_tool_output_text.contains("room_last_seq")
@@ -4187,8 +4310,9 @@ impl ModelBackend for DecoupledSwitchBackend {
 
 #[tokio::test]
 async fn test_decoupled_multi_room_lock_free_switch_permissions_and_pagination_e2e() {
-    let chatroom_wasm = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../extensions/chatroom/target/wasm32-wasip2/release/ragent_chatroom_extension.wasm");
+    let chatroom_wasm = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+        "../../extensions/chatroom/target/wasm32-wasip2/release/ragent_chatroom_extension.wasm",
+    );
     if !chatroom_wasm.exists() {
         return;
     }
@@ -4255,8 +4379,7 @@ async fn test_decoupled_multi_room_lock_free_switch_permissions_and_pagination_e
     let chat_base = format!("http://{chat_addr}");
     let chat_auth_token = "chat-decoupled-tok";
 
-    let ragents_client =
-        RagentsClient::new(&api_base).with_auth_token(Some("api-tok".to_string()));
+    let ragents_client = RagentsClient::new(&api_base).with_auth_token(Some("api-tok".to_string()));
     let default_extensions = vec![ExtensionSpec {
         name: "chatroom".to_string(),
         path: chatroom_wasm.to_string_lossy().to_string(),
@@ -4267,8 +4390,11 @@ async fn test_decoupled_multi_room_lock_free_switch_permissions_and_pagination_e
     }];
 
     let chat_store = ChatroomStore::open_in_memory("gpt-4.1-mini", default_extensions).unwrap();
-    let coordinator =
-        RoomCoordinator::new(chat_store.clone(), ragents_client.clone(), chat_base.clone());
+    let coordinator = RoomCoordinator::new(
+        chat_store.clone(),
+        ragents_client.clone(),
+        chat_base.clone(),
+    );
     let chat_state = ChatServerState::new(coordinator.clone(), Some(chat_auth_token.to_string()));
     serve_chat_tcp(chat_listener, chat_state, cancel.clone())
         .await
@@ -4391,7 +4517,10 @@ async fn test_decoupled_multi_room_lock_free_switch_permissions_and_pagination_e
         .unwrap();
     assert_eq!(dup_resp.status().as_u16(), 400);
 
-    let beta_mgr_internal = chat_store.get_room_manager_agent(&beta_id).unwrap().unwrap();
+    let beta_mgr_internal = chat_store
+        .get_room_manager_agent(&beta_id)
+        .unwrap()
+        .unwrap();
     let mgr_add_dup = http
         .post(format!("{chat_base}/api/v1/internal/manager/add-agent"))
         .bearer_auth(&beta_mgr_internal.agent_secret_token)
@@ -4458,7 +4587,9 @@ async fn test_decoupled_multi_room_lock_free_switch_permissions_and_pagination_e
             .json()
             .await
             .unwrap();
-        if d.messages.iter().any(|m| m.content.contains("ACK_FROM_AGENT"))
+        if d.messages
+            .iter()
+            .any(|m| m.content.contains("ACK_FROM_AGENT"))
             && d.agents[0].runtime_state == AgentRuntimeState::Idle
         {
             alpha_done = true;
@@ -4615,9 +4746,13 @@ async fn test_decoupled_multi_room_lock_free_switch_permissions_and_pagination_e
 
     // 8. Manually release lock on Alpha_Assistant -> auto-dispatches Free agent into Beta!
     let rel_resp: RoomAgentPublic = http
-        .post(format!("{chat_base}/api/v1/agents/{alpha_agt_id}/release-lock"))
+        .post(format!(
+            "{chat_base}/api/v1/agents/{alpha_agt_id}/release-lock"
+        ))
         .bearer_auth(chat_auth_token)
-        .json(&ReleaseAgentLockRequest { cancel_active: false })
+        .json(&ReleaseAgentLockRequest {
+            cancel_active: false,
+        })
         .send()
         .await
         .unwrap()
@@ -4667,7 +4802,10 @@ async fn test_decoupled_multi_room_lock_free_switch_permissions_and_pagination_e
 
     // Inspect new Beta session: ContinuedFrom lineage, Closed old Alpha session, restored Beta permission, <joined_rooms> in prompt
     let switched_ag = chat_store.get_agent(&alpha_agt_id).unwrap().unwrap();
-    assert_eq!(switched_ag.active_room_id.as_deref(), Some(beta_id.as_str()));
+    assert_eq!(
+        switched_ag.active_room_id.as_deref(),
+        Some(beta_id.as_str())
+    );
     assert_ne!(switched_ag.active_session_id, alpha_sess_before);
     assert_eq!(switched_ag.session_chain.len(), 2);
     assert_eq!(
@@ -4706,11 +4844,11 @@ async fn test_decoupled_multi_room_lock_free_switch_permissions_and_pagination_e
     {
         let turns = seen_turns.lock().unwrap();
         assert!(
-            turns
-                .iter()
-                .any(|(prompt, _, instr)| prompt.contains("RUN_SEARCH_AND_CONTEXT")
+            turns.iter().any(
+                |(prompt, _, instr)| prompt.contains("RUN_SEARCH_AND_CONTEXT")
                     && instr.contains("<joined_rooms")
-                    && instr.contains("Beta")),
+                    && instr.contains("Beta")
+            ),
             "Switched session must include <joined_rooms> in layer 4 extension prompt"
         );
     }
@@ -4760,7 +4898,9 @@ async fn test_decoupled_multi_room_lock_free_switch_permissions_and_pagination_e
 
     // 10. Removing Alpha_Assistant from Alpha keeps it alive in Beta; removing from Beta destroys it!
     let del_alpha_res = http
-        .delete(format!("{chat_base}/api/v1/rooms/{alpha_id}/agents/{alpha_agt_id}"))
+        .delete(format!(
+            "{chat_base}/api/v1/rooms/{alpha_id}/agents/{alpha_agt_id}"
+        ))
         .bearer_auth(chat_auth_token)
         .send()
         .await
@@ -4769,7 +4909,9 @@ async fn test_decoupled_multi_room_lock_free_switch_permissions_and_pagination_e
     assert!(chat_store.get_agent(&alpha_agt_id).unwrap().is_some());
 
     let del_beta_res = http
-        .delete(format!("{chat_base}/api/v1/rooms/{beta_id}/agents/{alpha_agt_id}"))
+        .delete(format!(
+            "{chat_base}/api/v1/rooms/{beta_id}/agents/{alpha_agt_id}"
+        ))
         .bearer_auth(chat_auth_token)
         .send()
         .await
@@ -4799,8 +4941,7 @@ async fn test_free_agent_cross_room_priority_order_e2e() {
     let chat_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let chat_addr = chat_listener.local_addr().unwrap();
     let chat_base = format!("http://{chat_addr}");
-    let ragents_client =
-        RagentsClient::new(&api_base).with_auth_token(Some("api-tok".to_string()));
+    let ragents_client = RagentsClient::new(&api_base).with_auth_token(Some("api-tok".to_string()));
     let chat_store = ChatroomStore::open_in_memory(
         "gpt-4.1-mini",
         vec![ExtensionSpec {
@@ -4813,8 +4954,11 @@ async fn test_free_agent_cross_room_priority_order_e2e() {
         }],
     )
     .unwrap();
-    let coordinator =
-        RoomCoordinator::new(chat_store.clone(), ragents_client.clone(), chat_base.clone());
+    let coordinator = RoomCoordinator::new(
+        chat_store.clone(),
+        ragents_client.clone(),
+        chat_base.clone(),
+    );
 
     // Create 4 rooms; share `Rover` across all 4
     let r_home = coordinator
@@ -4962,7 +5106,10 @@ async fn test_free_agent_cross_room_priority_order_e2e() {
         .unwrap();
 
     // Release lock -> Tier 1 (realtime) must beat both @Manager non-realtime & PendingRoom!
-    let released = coordinator.release_agent_lock(&rover_id, false).await.unwrap();
+    let released = coordinator
+        .release_agent_lock(&rover_id, false)
+        .await
+        .unwrap();
     let mut picked_realtime_room = false;
     for _ in 0..40 {
         if let Some(ag) = chat_store.get_agent(&released.agent_id).unwrap() {
@@ -4982,7 +5129,10 @@ async fn test_free_agent_cross_room_priority_order_e2e() {
     chat_store
         .update_agent_runtime_state(&rover_id, AgentRuntimeState::Idle, None)
         .unwrap();
-    coordinator.release_agent_lock(&rover_id, false).await.unwrap();
+    coordinator
+        .release_agent_lock(&rover_id, false)
+        .await
+        .unwrap();
     let mut picked_pending_room = false;
     for _ in 0..40 {
         if let Some(ag) = chat_store.get_agent(&rover_id).unwrap() {
@@ -5002,7 +5152,10 @@ async fn test_free_agent_cross_room_priority_order_e2e() {
     chat_store
         .update_agent_runtime_state(&rover_id, AgentRuntimeState::Idle, None)
         .unwrap();
-    coordinator.release_agent_lock(&rover_id, false).await.unwrap();
+    coordinator
+        .release_agent_lock(&rover_id, false)
+        .await
+        .unwrap();
     let mut picked_manager_room = false;
     for _ in 0..40 {
         if let Some(ag) = chat_store.get_agent(&rover_id).unwrap() {
@@ -5023,8 +5176,9 @@ async fn test_free_agent_cross_room_priority_order_e2e() {
 
 #[tokio::test]
 async fn test_free_agent_create_private_room_e2e() {
-    let chatroom_wasm = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../extensions/chatroom/target/wasm32-wasip2/release/ragent_chatroom_extension.wasm");
+    let chatroom_wasm = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+        "../../extensions/chatroom/target/wasm32-wasip2/release/ragent_chatroom_extension.wasm",
+    );
     if !chatroom_wasm.exists() {
         return;
     }
@@ -5091,8 +5245,7 @@ async fn test_free_agent_create_private_room_e2e() {
     let chat_base = format!("http://{chat_addr}");
     let chat_auth_token = "chat-private-tok";
 
-    let ragents_client =
-        RagentsClient::new(&api_base).with_auth_token(Some("api-tok".to_string()));
+    let ragents_client = RagentsClient::new(&api_base).with_auth_token(Some("api-tok".to_string()));
     let default_extensions = vec![ExtensionSpec {
         name: "chatroom".to_string(),
         path: chatroom_wasm.to_string_lossy().to_string(),
@@ -5103,8 +5256,11 @@ async fn test_free_agent_create_private_room_e2e() {
     }];
 
     let chat_store = ChatroomStore::open_in_memory("gpt-4.1-mini", default_extensions).unwrap();
-    let coordinator =
-        RoomCoordinator::new(chat_store.clone(), ragents_client.clone(), chat_base.clone());
+    let coordinator = RoomCoordinator::new(
+        chat_store.clone(),
+        ragents_client.clone(),
+        chat_base.clone(),
+    );
     let chat_state = ChatServerState::new(coordinator.clone(), Some(chat_auth_token.to_string()));
     serve_chat_tcp(chat_listener, chat_state, cancel.clone())
         .await
@@ -5194,7 +5350,9 @@ async fn test_free_agent_create_private_room_e2e() {
             .json()
             .await
             .unwrap();
-        if d.messages.iter().any(|m| m.content.contains("ACK_FROM_AGENT"))
+        if d.messages
+            .iter()
+            .any(|m| m.content.contains("ACK_FROM_AGENT"))
             && d.agents[0].runtime_state == AgentRuntimeState::Idle
         {
             main_done = true;
@@ -5202,7 +5360,10 @@ async fn test_free_agent_create_private_room_e2e() {
         }
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
-    assert!(main_done, "SoloAgent should answer initial message in MainLab");
+    assert!(
+        main_done,
+        "SoloAgent should answer initial message in MainLab"
+    );
 
     // 1. While locked, creating a private room MUST reject with 409 Conflict
     let locked_resp = http
@@ -5221,7 +5382,9 @@ async fn test_free_agent_create_private_room_e2e() {
     let released: RoomAgentPublic = http
         .post(format!("{chat_base}/api/v1/agents/{solo_id}/release-lock"))
         .bearer_auth(chat_auth_token)
-        .json(&ReleaseAgentLockRequest { cancel_active: false })
+        .json(&ReleaseAgentLockRequest {
+            cancel_active: false,
+        })
         .send()
         .await
         .unwrap()
@@ -5247,13 +5410,25 @@ async fn test_free_agent_create_private_room_e2e() {
     let dm_room_id = dm_detail.room.room_id.clone();
 
     assert_eq!(dm_detail.room.name, "私聊 · @SoloAgent");
-    assert_eq!(dm_detail.room.node_id.as_deref(), Some("node-private-room-e2e"));
-    assert_eq!(dm_detail.room.workspace_path.as_deref(), Some(ws_str.as_str()));
-    assert!(dm_detail.manager_agent.is_none(), "1v1 private room must not auto-create @Manager");
+    assert_eq!(
+        dm_detail.room.node_id.as_deref(),
+        Some("node-private-room-e2e")
+    );
+    assert_eq!(
+        dm_detail.room.workspace_path.as_deref(),
+        Some(ws_str.as_str())
+    );
+    assert!(
+        dm_detail.manager_agent.is_none(),
+        "1v1 private room must not auto-create @Manager"
+    );
     assert_eq!(dm_detail.agents.len(), 1);
     assert_eq!(dm_detail.agents[0].agent_id, solo_id);
     assert!(dm_detail.agents[0].is_locked);
-    assert_eq!(dm_detail.agents[0].active_room_id.as_deref(), Some(dm_room_id.as_str()));
+    assert_eq!(
+        dm_detail.agents[0].active_room_id.as_deref(),
+        Some(dm_room_id.as_str())
+    );
     assert_ne!(dm_detail.agents[0].active_session_id, old_session_id);
     assert!(dm_detail.agents[0].session_chain.len() >= 2);
 
@@ -5299,7 +5474,9 @@ async fn test_free_agent_create_private_room_e2e() {
             .json()
             .await
             .unwrap();
-        if d.messages.iter().any(|m| m.content.contains("ACK_FROM_AGENT"))
+        if d.messages
+            .iter()
+            .any(|m| m.content.contains("ACK_FROM_AGENT"))
             && d.agents[0].runtime_state == AgentRuntimeState::Idle
         {
             dm_replied = true;
@@ -5307,7 +5484,10 @@ async fn test_free_agent_create_private_room_e2e() {
         }
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
-    assert!(dm_replied, "SoloAgent should reply automatically in 1v1 private room");
+    assert!(
+        dm_replied,
+        "SoloAgent should reply automatically in 1v1 private room"
+    );
 
     // 4. Delete the 1v1 room -> SoloAgent stays alive in MainLab & shared workspace permissions remain
     let del_dm_resp = http
@@ -5466,8 +5646,7 @@ async fn test_room_pending_pool_withdraw_human_and_unconsumed_only_e2e() {
     let chat_base = format!("http://{chat_addr}");
     let chat_auth_token = "chat-pool-tok";
 
-    let ragents_client =
-        RagentsClient::new(&api_base).with_auth_token(Some("api-tok".to_string()));
+    let ragents_client = RagentsClient::new(&api_base).with_auth_token(Some("api-tok".to_string()));
     let default_extensions = vec![ExtensionSpec {
         name: "chatroom".to_string(),
         path: chatroom_wasm.to_string_lossy().to_string(),
@@ -5478,8 +5657,11 @@ async fn test_room_pending_pool_withdraw_human_and_unconsumed_only_e2e() {
     }];
 
     let chat_store = ChatroomStore::open_in_memory("gpt-4.1-mini", default_extensions).unwrap();
-    let coordinator =
-        RoomCoordinator::new(chat_store.clone(), ragents_client.clone(), chat_base.clone());
+    let coordinator = RoomCoordinator::new(
+        chat_store.clone(),
+        ragents_client.clone(),
+        chat_base.clone(),
+    );
     let chat_state = ChatServerState::new(coordinator.clone(), Some(chat_auth_token.to_string()));
     serve_chat_tcp(chat_listener, chat_state, cancel.clone())
         .await
@@ -5604,7 +5786,10 @@ async fn test_room_pending_pool_withdraw_human_and_unconsumed_only_e2e() {
             .iter()
             .find(|m| m.content.contains("ALPHA_BROADCAST_UNCONSUMED"))
         {
-            if d.agents.iter().all(|a| a.runtime_state == AgentRuntimeState::Idle) {
+            if d.agents
+                .iter()
+                .all(|a| a.runtime_state == AgentRuntimeState::Idle)
+            {
                 agent_msg_seq = Some(m.msg_seq);
                 break;
             }
@@ -5754,3 +5939,944 @@ async fn test_room_pending_pool_withdraw_human_and_unconsumed_only_e2e() {
     cancel.cancel();
 }
 
+struct FreeStateRegressionBackend {
+    peek_entered: Arc<tokio::sync::Notify>,
+    peek_release: Arc<tokio::sync::Notify>,
+    peek_released: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait]
+impl ModelBackend for FreeStateRegressionBackend {
+    async fn create_response(
+        &self,
+        _endpoint: &ModelEndpointConfig,
+        request: CreateResponseBody,
+    ) -> Result<ResponseResource, CoreError> {
+        let mut all_user_texts = Vec::new();
+        let mut last_tool_name = String::new();
+        let mut last_item_is_tool_output = false;
+
+        if let Some(Input::Items(ref items)) = request.input {
+            for item in items {
+                match item {
+                    Item::Message { role, content, .. } if *role == MessageRole::User => {
+                        let mut txt = String::new();
+                        for part in content {
+                            match part {
+                                MessageContent::InputText { text }
+                                | MessageContent::OutputText { text, .. }
+                                | MessageContent::PlainText { text } => txt.push_str(text),
+                                _ => {}
+                            }
+                        }
+                        all_user_texts.push(txt);
+                        last_item_is_tool_output = false;
+                    }
+                    Item::FunctionCallOutput { call_id, .. } => {
+                        last_item_is_tool_output = true;
+                        for prev in items {
+                            if let Item::FunctionCall {
+                                call_id: fc_id,
+                                name,
+                                ..
+                            } = prev
+                            {
+                                if fc_id == call_id {
+                                    last_tool_name = name.clone();
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let latest_user = all_user_texts.last().cloned().unwrap_or_default();
+
+        if latest_user.contains("[Chatroom Unread Peek") && latest_user.contains("(Muted") {
+            self.peek_entered.notify_waiters();
+            while !self.peek_released.load(Ordering::SeqCst) {
+                let notified = self.peek_release.notified();
+                if self.peek_released.load(Ordering::SeqCst) {
+                    break;
+                }
+                notified.await;
+            }
+            return Ok(make_openresponses_resource(
+                "resp_free_reg_peek",
+                "gpt-4.1-mini",
+                vec![Item::assistant_message("Silent peek observation complete.")],
+                None,
+            ));
+        }
+
+        if last_item_is_tool_output && last_tool_name == "shell" {
+            let msg = if all_user_texts.iter().any(|t| t.contains("START_SHORT_BG")) {
+                "SHORT_BG_LAUNCHED"
+            } else {
+                "LONG_BG_LAUNCHED"
+            };
+            return Ok(make_openresponses_resource(
+                "resp_free_reg_speak_bg",
+                "gpt-4.1-mini",
+                vec![Item::FunctionCall {
+                    id: Some("fc_speak_bg".into()),
+                    call_id: format!("call_speak_bg_{}", uuid::Uuid::now_v7()),
+                    name: "chatroom_speak".into(),
+                    arguments: json!({ "content": msg }).to_string(),
+                    status: Some(FunctionCallStatus::Completed),
+                }],
+                None,
+            ));
+        }
+
+        if last_item_is_tool_output && last_tool_name == "chatroom_speak" {
+            return Ok(make_openresponses_resource(
+                "resp_free_reg_done",
+                "gpt-4.1-mini",
+                vec![Item::assistant_message("Turn finished.")],
+                None,
+            ));
+        }
+
+        if latest_user.contains("START_LONG_BG") {
+            return Ok(make_openresponses_resource(
+                "resp_free_reg_shell_long",
+                "gpt-4.1-mini",
+                vec![Item::FunctionCall {
+                    id: Some("fc_shell_long".into()),
+                    call_id: format!("call_shell_long_{}", uuid::Uuid::now_v7()),
+                    name: "shell".into(),
+                    arguments: json!({
+                        "command": "sleep 30",
+                        "wait": false,
+                        "lifecycle": "session"
+                    })
+                    .to_string(),
+                    status: Some(FunctionCallStatus::Completed),
+                }],
+                None,
+            ));
+        }
+
+        if latest_user.contains("START_SHORT_BG") {
+            return Ok(make_openresponses_resource(
+                "resp_free_reg_shell_short",
+                "gpt-4.1-mini",
+                vec![Item::FunctionCall {
+                    id: Some("fc_shell_short".into()),
+                    call_id: format!("call_shell_short_{}", uuid::Uuid::now_v7()),
+                    name: "shell".into(),
+                    arguments: json!({
+                        "command": "sh -c 'sleep 2; echo NATURAL_BG_DONE'",
+                        "wait": false,
+                        "lifecycle": "session"
+                    })
+                    .to_string(),
+                    status: Some(FunctionCallStatus::Completed),
+                }],
+                None,
+            ));
+        }
+
+        let reply = if latest_user.contains("Background Process Exited") {
+            "NATURAL_BG_REPORTED"
+        } else if latest_user.contains("ROOM_B_CHECK_BG") {
+            "BG_ROOM_B_REPLY"
+        } else if latest_user.contains("ROOM_B_CHECK_PEEK") {
+            "PEEK_ROOM_B_REPLY"
+        } else {
+            "GENERIC_REPLY"
+        };
+
+        Ok(make_openresponses_resource(
+            "resp_free_reg_speak",
+            "gpt-4.1-mini",
+            vec![Item::FunctionCall {
+                id: Some("fc_speak_reply".into()),
+                call_id: format!("call_speak_reply_{}", uuid::Uuid::now_v7()),
+                name: "chatroom_speak".into(),
+                arguments: json!({ "content": reply }).to_string(),
+                status: Some(FunctionCallStatus::Completed),
+            }],
+            None,
+        ))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_free_state_blocks_during_silent_peek_and_background_processes_and_counts_idle_after_exit(
+) {
+    let shell_wasm_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../ragents/extensions/shell/target/wasm32-wasip2/release/ragent_shell_extension.wasm");
+    if !shell_wasm_path.exists() {
+        return;
+    }
+
+    let cancel = CancellationToken::new();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws_root = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws_root).unwrap();
+
+    let ragents_token = "ragents-free-reg-token";
+    let mut exts = ApiServerExtensions::new();
+    exts.add_authn(Arc::new(StaticTokenAuthnPlugin::new(ragents_token)));
+
+    let api_store = SqliteStore::open_in_memory().unwrap();
+    let apiserver_state =
+        ApiServerState::new(api_store, DEFAULT_LEASE_TTL_MS).with_extensions(exts);
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = serve_tcp(api_listener, apiserver_state, cancel.clone())
+        .await
+        .unwrap();
+    let ragents_url = format!("http://{api_addr}");
+
+    let mut models = BTreeMap::new();
+    models.insert(
+        "gpt-4.1-mini".to_string(),
+        LocalModelConfig {
+            base_url: "http://127.0.0.1:9/v1".to_string(),
+            api_key: Some("sk-test".to_string()),
+            api_key_env: None,
+            extra_headers: BTreeMap::new(),
+            default_temperature: Some(0.0),
+            default_max_output_tokens: Some(1024),
+        },
+    );
+
+    let mut allowed_dirs = default_allowed_workspace_dirs();
+    allowed_dirs.push(ws_root.clone());
+
+    let peek_entered = Arc::new(tokio::sync::Notify::new());
+    let peek_release = Arc::new(tokio::sync::Notify::new());
+    let peek_released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let daemon_cfg = DaemonConfig {
+        node_id: NodeId::new("node-free-reg"),
+        server_url: ragents_url.clone(),
+        auth_token: Some(ragents_token.to_string()),
+        executor_mode: ExecutorMode::InProcess,
+        max_concurrent_runners: 4,
+        max_turns: None,
+        default_system_prompt: "You are a helpful agent.".to_string(),
+        default_model: Some("gpt-4.1-mini".to_string()),
+        temp_root_dir: tmp.path().join("daemon_tmp"),
+        extensions_dir: chatroom_wasm_path().parent().unwrap().to_path_buf(),
+        allowed_workspace_dirs: allowed_dirs,
+        labels: BTreeMap::new(),
+        auto_discover_models: false,
+        use_cluster_models: true,
+        models,
+        extensions: vec![ExtensionSpec {
+            name: "shell".to_string(),
+            path: shell_wasm_path.to_string_lossy().to_string(),
+            enabled: true,
+            config: json!({}),
+            allowed_dirs: vec![],
+            filter_env: vec![],
+        }],
+        interceptors: vec![],
+        default_permissions: PermissionPolicyLayer::default(),
+    };
+    let daemon =
+        AgentDaemon::new(daemon_cfg).with_model_backend(Arc::new(FreeStateRegressionBackend {
+            peek_entered: peek_entered.clone(),
+            peek_release: peek_release.clone(),
+            peek_released: peek_released.clone(),
+        }));
+    daemon.start(cancel.clone()).await.unwrap();
+
+    let chat_auth_token = "chat-free-reg-secret";
+    let chat_store = ChatroomStore::open_in_memory("gpt-4.1-mini", vec![]).unwrap();
+    let chat_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let chat_local_addr = chat_listener.local_addr().unwrap();
+    let callback_base_url = format!("http://{chat_local_addr}");
+
+    let ragents_client =
+        RagentsClient::new(ragents_url).with_auth_token(Some(ragents_token.to_string()));
+    let coordinator = RoomCoordinator::new(
+        chat_store.clone(),
+        ragents_client.clone(),
+        callback_base_url,
+    );
+    let chat_state = ChatServerState::new(coordinator.clone(), Some(chat_auth_token.to_string()));
+    let chat_addr = serve_chat_tcp(chat_listener, chat_state, cancel.clone())
+        .await
+        .unwrap();
+    let chat_base = format!("http://{chat_addr}");
+    let http = reqwest::Client::new();
+
+    // =========================================================================
+    // Part 1: Active activation without `@mention` and without `chatroom_speak`
+    //         must NOT be reported or dispatched as `free`.
+    // =========================================================================
+    let room_peek_a: RoomDetailResponse = http
+        .post(format!("{chat_base}/api/v1/rooms"))
+        .bearer_auth(chat_auth_token)
+        .json(&CreateRoomRequest {
+            name: "PeekRoomA".to_string(),
+            description: String::new(),
+            default_agent_name: Some("Sentinel".to_string()),
+            default_agent_role: Some("观察者".to_string()),
+            default_agent_persona: Some("You are @Sentinel.".to_string()),
+            default_agent_model: Some("gpt-4.1-mini".to_string()),
+            reasoning_effort: None,
+            reasoning_summary: None,
+            web_search: None,
+            prompt_hint: None,
+            node_id: Some("node-free-reg".to_string()),
+            workspace_path: Some(ws_root.to_string_lossy().to_string()),
+            room_prompts: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let peek_room_a_id = room_peek_a.room.room_id.clone();
+    let sentinel_id = room_peek_a.agents[0].agent_id.clone();
+
+    // Add a second agent (`Anchor`) so unmentioned Human messages stay unmentioned (no single-chat auto-mention)
+    let _anchor: RoomAgentPublic = http
+        .post(format!("{chat_base}/api/v1/rooms/{peek_room_a_id}/agents"))
+        .bearer_auth(chat_auth_token)
+        .json(&CreateAgentRequest {
+            name: "Anchor".to_string(),
+            role_title: "锚点".to_string(),
+            avatar: "⚓".to_string(),
+            persona_prompt: "You are @Anchor.".to_string(),
+            model: Some("gpt-4.1-mini".to_string()),
+            reasoning_effort: None,
+            reasoning_summary: None,
+            web_search: None,
+            prompt_hint: None,
+            node_id: None,
+            workspace_path: None,
+            room_lock_secs: Some(60),
+            initial_context_limit: Some(10),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let room_peek_b: RoomDetailResponse = http
+        .post(format!("{chat_base}/api/v1/rooms"))
+        .bearer_auth(chat_auth_token)
+        .json(&CreateRoomRequest {
+            name: "PeekRoomB".to_string(),
+            description: String::new(),
+            default_agent_name: Some("HelperB".to_string()),
+            default_agent_role: Some("助手".to_string()),
+            default_agent_persona: Some("You are @HelperB.".to_string()),
+            default_agent_model: Some("gpt-4.1-mini".to_string()),
+            reasoning_effort: None,
+            reasoning_summary: None,
+            web_search: None,
+            prompt_hint: None,
+            node_id: Some("node-free-reg".to_string()),
+            workspace_path: Some(ws_root.to_string_lossy().to_string()),
+            room_prompts: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let peek_room_b_id = room_peek_b.room.room_id.clone();
+
+    let attach_resp = http
+        .post(format!(
+            "{chat_base}/api/v1/rooms/{peek_room_b_id}/agents/attach"
+        ))
+        .bearer_auth(chat_auth_token)
+        .json(&AttachAgentToRoomRequest {
+            agent_id: sentinel_id.clone(),
+            initial_context_limit: Some(10),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(attach_resp.status().is_success());
+
+    // Release Sentinel first so Sentinel starts Free (`room_locked_until = None`),
+    // then enable muted PerAgent peek in PeekRoomA so Anchor stays silent (locked to Anchor's message? No, Anchor didn't receive it? Wait: Anchor gets peeked too, so lock Anchor or let both peek).
+    let _: serde_json::Value = http
+        .patch(format!("{chat_base}/api/v1/rooms/{peek_room_a_id}"))
+        .bearer_auth(chat_auth_token)
+        .json(&PatchRoomRequest {
+            name: None,
+            description: None,
+            node_id: None,
+            peek_enabled: Some(true),
+            peek_idle_mode: Some(PeekIdleMode::PerAgent),
+            peek_idle_secs: Some(1),
+            peek_msg_interval: Some(1),
+            interject_enabled: Some(false),
+            mute_probability: Some(100),
+            max_agent_relay_depth: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let released_sentinel: RoomAgentPublic = http
+        .post(format!(
+            "{chat_base}/api/v1/agents/{sentinel_id}/release-lock"
+        ))
+        .bearer_auth(chat_auth_token)
+        .json(&ReleaseAgentLockRequest {
+            cancel_active: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(released_sentinel.is_free);
+
+    // Post unmentioned broadcast -> Sentinel enters muted peek activation without @Sentinel and without speaking
+    let _: RoomMessage = http
+        .post(format!(
+            "{chat_base}/api/v1/rooms/{peek_room_a_id}/messages"
+        ))
+        .bearer_auth(chat_auth_token)
+        .json(&PostMessageRequest {
+            sender_name: "Human".to_string(),
+            content: "Broadcast without mention while Sentinel is free".to_string(),
+            mentions: vec![],
+            visible_to: vec![],
+            reply_to_seq: None,
+            is_realtime: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(15), peek_entered.notified())
+        .await
+        .expect("Sentinel should enter muted peek activation");
+
+    let mut sentinel_mid_peek: Option<RoomAgentPublic> = None;
+    for _ in 0..80 {
+        let ag: RoomAgentPublic = http
+            .get(format!("{chat_base}/api/v1/agents/{sentinel_id}"))
+            .bearer_auth(chat_auth_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if ag.runtime_state == AgentRuntimeState::Thinking && ag.active_activation_id.is_some() {
+            sentinel_mid_peek = Some(ag);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let sentinel_mid_peek =
+        sentinel_mid_peek.expect("Sentinel must reach Thinking during muted peek");
+    assert_eq!(sentinel_mid_peek.runtime_state, AgentRuntimeState::Thinking);
+    assert!(sentinel_mid_peek.active_activation_id.is_some());
+    assert!(
+        sentinel_mid_peek.is_locked && !sentinel_mid_peek.is_free,
+        "Agent with live non-@ non-speaking activation MUST NOT be free: {sentinel_mid_peek:?}"
+    );
+    assert!(
+        sentinel_mid_peek.room_locked_until.is_none(),
+        "room_locked_until must be masked while activation is running"
+    );
+
+    // While live activation is running, @mentioning Sentinel in PeekRoomB and polling free dispatch
+    // MUST NOT migrate Sentinel away from PeekRoomA!
+    let _: RoomMessage = http
+        .post(format!(
+            "{chat_base}/api/v1/rooms/{peek_room_b_id}/messages"
+        ))
+        .bearer_auth(chat_auth_token)
+        .json(&PostMessageRequest {
+            sender_name: "Human".to_string(),
+            content: "@Sentinel ROOM_B_CHECK_PEEK".to_string(),
+            mentions: vec!["Sentinel".to_string()],
+            visible_to: vec![],
+            reply_to_seq: None,
+            is_realtime: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    coordinator.poll_free_agents_and_expirations().await;
+    let sentinel_still_here: RoomAgentPublic = http
+        .get(format!("{chat_base}/api/v1/agents/{sentinel_id}"))
+        .bearer_auth(chat_auth_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        sentinel_still_here.active_room_id.as_deref(),
+        Some(peek_room_a_id.as_str())
+    );
+    assert!(!sentinel_still_here.is_free);
+
+    let dm_during_peek = http
+        .post(format!(
+            "{chat_base}/api/v1/agents/{sentinel_id}/private-room"
+        ))
+        .bearer_auth(chat_auth_token)
+        .json(&CreatePrivateRoomRequest::default())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dm_during_peek.status().as_u16(), 409);
+
+    // Let muted peek finish -> Sentinel is now completely idle + Free -> auto-dispatches to PeekRoomB!
+    peek_released.store(true, Ordering::SeqCst);
+    peek_release.notify_waiters();
+    let mut moved_to_peek_b = false;
+    for _ in 0..120 {
+        let d: RoomDetailResponse = http
+            .get(format!("{chat_base}/api/v1/rooms/{peek_room_b_id}"))
+            .bearer_auth(chat_auth_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.messages
+            .iter()
+            .any(|m| m.content.contains("PEEK_ROOM_B_REPLY"))
+        {
+            moved_to_peek_b = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(
+        moved_to_peek_b,
+        "After silent peek activation completes, pre-existing Free Sentinel should dispatch to PeekRoomB"
+    );
+
+    // =========================================================================
+    // Part 2: Running `ProcessLifecycle::Session` background process with NO
+    //         active activation (`Idle`) MUST prevent `free` even after
+    //         `room_lock_secs` elapses, defer idle countdown until exit, and
+    //         only transition to `Free` after process exits + `room_lock_secs` idle!
+    // =========================================================================
+    let room_bg_a: RoomDetailResponse = http
+        .post(format!("{chat_base}/api/v1/rooms"))
+        .bearer_auth(chat_auth_token)
+        .json(&CreateRoomRequest {
+            name: "BgRoomA".to_string(),
+            description: String::new(),
+            default_agent_name: Some("Runner".to_string()),
+            default_agent_role: Some("后台执行者".to_string()),
+            default_agent_persona: Some("You are @Runner.".to_string()),
+            default_agent_model: Some("gpt-4.1-mini".to_string()),
+            reasoning_effort: None,
+            reasoning_summary: None,
+            web_search: None,
+            prompt_hint: None,
+            node_id: Some("node-free-reg".to_string()),
+            workspace_path: Some(ws_root.to_string_lossy().to_string()),
+            room_prompts: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bg_room_a_id = room_bg_a.room.room_id.clone();
+    let runner_id = room_bg_a.agents[0].agent_id.clone();
+
+    // Configure 2-second idle lock timeout on Runner
+    let patched_runner: RoomAgentPublic = http
+        .patch(format!("{chat_base}/api/v1/agents/{runner_id}"))
+        .bearer_auth(chat_auth_token)
+        .json(&PatchAgentRequest {
+            role_title: None,
+            model: None,
+            persona_prompt: None,
+            reasoning_effort: None,
+            reasoning_summary: None,
+            web_search: None,
+            prompt_hint: None,
+            room_lock_secs: Some(Some(2)),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patched_runner.effective_room_lock_secs, 2);
+
+    let room_bg_b: RoomDetailResponse = http
+        .post(format!("{chat_base}/api/v1/rooms"))
+        .bearer_auth(chat_auth_token)
+        .json(&CreateRoomRequest {
+            name: "BgRoomB".to_string(),
+            description: String::new(),
+            default_agent_name: Some("HelperBgB".to_string()),
+            default_agent_role: Some("助手".to_string()),
+            default_agent_persona: Some("You are @HelperBgB.".to_string()),
+            default_agent_model: Some("gpt-4.1-mini".to_string()),
+            reasoning_effort: None,
+            reasoning_summary: None,
+            web_search: None,
+            prompt_hint: None,
+            node_id: Some("node-free-reg".to_string()),
+            workspace_path: Some(ws_root.to_string_lossy().to_string()),
+            room_prompts: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bg_room_b_id = room_bg_b.room.room_id.clone();
+
+    let attach_bg_b = http
+        .post(format!(
+            "{chat_base}/api/v1/rooms/{bg_room_b_id}/agents/attach"
+        ))
+        .bearer_auth(chat_auth_token)
+        .json(&AttachAgentToRoomRequest {
+            agent_id: runner_id.clone(),
+            initial_context_limit: Some(10),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(attach_bg_b.status().is_success());
+
+    // Start `sleep 30` background process (Session lifecycle) in BgRoomA
+    let _: RoomMessage = http
+        .post(format!("{chat_base}/api/v1/rooms/{bg_room_a_id}/messages"))
+        .bearer_auth(chat_auth_token)
+        .json(&PostMessageRequest {
+            sender_name: "Human".to_string(),
+            content: "@Runner START_LONG_BG".to_string(),
+            mentions: vec!["Runner".to_string()],
+            visible_to: vec![],
+            reply_to_seq: None,
+            is_realtime: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mut long_bg_launched = false;
+    for _ in 0..120 {
+        let d: RoomDetailResponse = http
+            .get(format!("{chat_base}/api/v1/rooms/{bg_room_a_id}"))
+            .bearer_auth(chat_auth_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.messages
+            .iter()
+            .any(|m| m.content.contains("LONG_BG_LAUNCHED"))
+            && d.agents[0].runtime_state == AgentRuntimeState::Idle
+        {
+            long_bg_launched = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(
+        long_bg_launched,
+        "Runner must launch sleep 30 and return activation to Idle"
+    );
+
+    // Sleep longer than `room_lock_secs = 2` while background process is STILL running (no live activation)
+    tokio::time::sleep(Duration::from_millis(2400)).await;
+
+    // Also post @Runner in BgRoomB and trigger poll_free_agents_and_expirations!
+    let _: RoomMessage = http
+        .post(format!("{chat_base}/api/v1/rooms/{bg_room_b_id}/messages"))
+        .bearer_auth(chat_auth_token)
+        .json(&PostMessageRequest {
+            sender_name: "Human".to_string(),
+            content: "@Runner ROOM_B_CHECK_BG".to_string(),
+            mentions: vec!["Runner".to_string()],
+            visible_to: vec![],
+            reply_to_seq: None,
+            is_realtime: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    coordinator.poll_free_agents_and_expirations().await;
+
+    let runner_with_bg: RoomAgentPublic = http
+        .get(format!("{chat_base}/api/v1/agents/{runner_id}"))
+        .bearer_auth(chat_auth_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(runner_with_bg.runtime_state, AgentRuntimeState::Idle);
+    assert!(runner_with_bg.active_activation_id.is_none());
+    assert_eq!(runner_with_bg.running_background_process_count, 1);
+    assert!(
+        runner_with_bg.is_locked && !runner_with_bg.is_free,
+        "Agent with running background process MUST NOT become Free even with no active activation and elapsed > room_lock_secs: {runner_with_bg:?}"
+    );
+    assert!(
+        runner_with_bg.room_locked_until.is_none(),
+        "Idle lock countdown MUST NOT start while background process is still running: {:?}",
+        runner_with_bg.room_locked_until
+    );
+    assert_eq!(
+        runner_with_bg.active_room_id.as_deref(),
+        Some(bg_room_a_id.as_str()),
+        "Runner must NOT migrate to BgRoomB while background process is running"
+    );
+
+    let dm_during_bg = http
+        .post(format!(
+            "{chat_base}/api/v1/agents/{runner_id}/private-room"
+        ))
+        .bearer_auth(chat_auth_token)
+        .json(&CreatePrivateRoomRequest::default())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dm_during_bg.status().as_u16(), 409);
+
+    // Stop the background process -> idle timer (2s) MUST start ONLY NOW (NOT immediately Free!)
+    let procs_resp: ListSessionProcessesResponse = http
+        .get(format!("{chat_base}/api/v1/agents/{runner_id}/processes"))
+        .bearer_auth(chat_auth_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(procs_resp.processes.len(), 1);
+    let bg_pid = procs_resp.processes[0].process_id.clone();
+
+    let stop_resp: StopAgentProcessResponse = http
+        .post(format!(
+            "{chat_base}/api/v1/agents/{runner_id}/processes/{bg_pid}/stop"
+        ))
+        .bearer_auth(chat_auth_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(stop_resp.stop_result.ok);
+
+    let runner_just_stopped: RoomAgentPublic = http
+        .get(format!("{chat_base}/api/v1/agents/{runner_id}"))
+        .bearer_auth(chat_auth_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(runner_just_stopped.running_background_process_count, 0);
+    assert!(
+        runner_just_stopped.is_locked && !runner_just_stopped.is_free,
+        "Agent must remain locked for configured room_lock_secs=2 immediately after background process stops"
+    );
+    assert!(
+        runner_just_stopped.room_locked_until.is_some(),
+        "room_locked_until countdown must begin once background process finishes"
+    );
+
+    // Wait for the 2s complete-idle countdown to expire, then poll -> Runner becomes Free and dispatches to BgRoomB!
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    coordinator.poll_free_agents_and_expirations().await;
+
+    let mut runner_replied_b = false;
+    for _ in 0..120 {
+        let d: RoomDetailResponse = http
+            .get(format!("{chat_base}/api/v1/rooms/{bg_room_b_id}"))
+            .bearer_auth(chat_auth_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.messages
+            .iter()
+            .any(|m| m.content.contains("BG_ROOM_B_REPLY"))
+            && d.agents
+                .iter()
+                .find(|a| a.agent_id == runner_id)
+                .is_some_and(|a| a.runtime_state == AgentRuntimeState::Idle)
+        {
+            runner_replied_b = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(
+        runner_replied_b,
+        "Runner should transition to Free and auto-dispatch to BgRoomB once background process exits and room_lock_secs elapses"
+    );
+
+    // =========================================================================
+    // Part 3: Natural exit of a `ProcessLifecycle::Session` background process
+    //         stays locked during execution + follow-up activation, then starts
+    //         `room_lock_secs = 2` idle timer only after natural exit + follow-up!
+    // =========================================================================
+    let _: RoomMessage = http
+        .post(format!("{chat_base}/api/v1/rooms/{bg_room_b_id}/messages"))
+        .bearer_auth(chat_auth_token)
+        .json(&PostMessageRequest {
+            sender_name: "Human".to_string(),
+            content: "@Runner START_SHORT_BG".to_string(),
+            mentions: vec!["Runner".to_string()],
+            visible_to: vec![],
+            reply_to_seq: None,
+            is_realtime: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Wait for Turn 1 to finish while short background process (`sleep 2`) is still running
+    let mut short_launched = false;
+    for _ in 0..120 {
+        let d: RoomDetailResponse = http
+            .get(format!("{chat_base}/api/v1/rooms/{bg_room_b_id}"))
+            .bearer_auth(chat_auth_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.messages
+            .iter()
+            .any(|m| m.content.contains("SHORT_BG_LAUNCHED"))
+            && d.agents
+                .iter()
+                .find(|a| a.agent_id == runner_id)
+                .is_some_and(|a| a.runtime_state == AgentRuntimeState::Idle)
+        {
+            short_launched = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert!(short_launched);
+
+    let runner_mid_short: RoomAgentPublic = http
+        .get(format!("{chat_base}/api/v1/agents/{runner_id}"))
+        .bearer_auth(chat_auth_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    if runner_mid_short.running_background_process_count > 0 {
+        assert!(runner_mid_short.is_locked && !runner_mid_short.is_free);
+        assert!(runner_mid_short.room_locked_until.is_none());
+    }
+
+    // Wait for natural background process exit + post-exit follow-up activation completion
+    let mut natural_reported = false;
+    for _ in 0..160 {
+        let d: RoomDetailResponse = http
+            .get(format!("{chat_base}/api/v1/rooms/{bg_room_b_id}"))
+            .bearer_auth(chat_auth_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if d.messages
+            .iter()
+            .any(|m| m.content.contains("NATURAL_BG_REPORTED"))
+            && d.agents
+                .iter()
+                .find(|a| a.agent_id == runner_id)
+                .is_some_and(|a| a.runtime_state == AgentRuntimeState::Idle)
+        {
+            natural_reported = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(
+        natural_reported,
+        "natural background exit should trigger follow-up turn"
+    );
+
+    // Immediately after natural exit + follow-up turn finishes: locked with fresh 2s countdown
+    let runner_after_natural: RoomAgentPublic = http
+        .get(format!("{chat_base}/api/v1/agents/{runner_id}"))
+        .bearer_auth(chat_auth_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(runner_after_natural.running_background_process_count, 0);
+    assert!(runner_after_natural.is_locked && !runner_after_natural.is_free);
+    assert!(runner_after_natural.room_locked_until.is_some());
+
+    // After 2.3s of complete idle + poll -> Free!
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    coordinator.poll_free_agents_and_expirations().await;
+    let runner_final: RoomAgentPublic = http
+        .get(format!("{chat_base}/api/v1/agents/{runner_id}"))
+        .bearer_auth(chat_auth_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        runner_final.is_free && !runner_final.is_locked,
+        "Runner must become Free after complete idle > room_lock_secs: {runner_final:?}"
+    );
+
+    cancel.cancel();
+}

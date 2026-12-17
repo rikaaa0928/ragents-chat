@@ -131,8 +131,10 @@ fn format_joined_rooms_section(cfg: &ChatroomPluginConfig) -> String {
     }
     let lock_status = if cfg.is_free {
         "free".to_string()
-    } else {
+    } else if cfg.lock_remaining_secs > 0 {
         format!("locked ({}s remaining)", cfg.lock_remaining_secs)
+    } else {
+        "locked (active work running)".to_string()
     };
     let mut lines = Vec::new();
     for r in &cfg.joined_rooms {

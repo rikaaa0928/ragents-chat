@@ -160,6 +160,7 @@ export interface RoomAgent {
   is_locked?: boolean;
   is_locked_here?: boolean;
   is_free?: boolean;
+  running_background_process_count?: number;
   name: string;
   display_name?: string;
   role_title: string;

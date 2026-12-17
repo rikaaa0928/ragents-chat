@@ -519,8 +519,17 @@ impl RoomAgent {
         }
     }
 
+    pub fn has_active_activation(&self) -> bool {
+        self.runtime_state != AgentRuntimeState::Idle
+            || self.active_activation_id.is_some()
+            || self.pending_handoff_room_id.is_some()
+    }
+
     pub fn is_locked_at(&self, now: DateTime<Utc>) -> bool {
         if self.is_manager() {
+            return true;
+        }
+        if self.has_active_activation() {
             return true;
         }
         self.active_room_id.is_some()
@@ -603,6 +612,8 @@ pub struct RoomAgentPublic {
     pub is_locked_here: bool,
     #[serde(default)]
     pub is_free: bool,
+    #[serde(default)]
+    pub running_background_process_count: u32,
     pub name: String,
     pub display_name: String,
     pub role_title: String,
@@ -640,6 +651,7 @@ pub struct RoomAgentPublic {
 impl From<RoomAgent> for RoomAgentPublic {
     fn from(a: RoomAgent) -> Self {
         let now = Utc::now();
+        let has_active = a.has_active_activation();
         let is_locked = a.is_locked_at(now);
         let is_locked_here = a.is_locked_in_room(&a.room_id, now);
         let display_name = a.display_name();
@@ -652,10 +664,15 @@ impl From<RoomAgent> for RoomAgentPublic {
             active_room_name: None,
             room_lock_secs: a.room_lock_secs,
             effective_room_lock_secs: a.room_lock_secs.unwrap_or_else(default_room_lock_secs),
-            room_locked_until: a.room_locked_until,
+            room_locked_until: if has_active {
+                None
+            } else {
+                a.room_locked_until
+            },
             is_locked,
             is_locked_here,
             is_free: !is_locked,
+            running_background_process_count: 0,
             name: a.name,
             display_name,
             role_title: a.role_title,
