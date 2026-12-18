@@ -59,6 +59,7 @@ pub struct RoomCoordinator {
     agent_token_usage: Arc<Mutex<HashMap<String, AgentTokenUsage>>>,
     seen_usage_rvs: Arc<Mutex<HashSet<u64>>>,
     hydrated_usage_agents: Arc<Mutex<HashSet<String>>>,
+    hydrating_usage_agents: Arc<Mutex<HashSet<String>>>,
     last_agent_activity: Arc<Mutex<HashMap<String, String>>>,
     agent_switch_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     activation_lock_snapshots: Arc<Mutex<HashMap<String, ActivationLockSnapshot>>>,
@@ -88,6 +89,7 @@ impl RoomCoordinator {
             agent_token_usage: Arc::new(Mutex::new(HashMap::new())),
             seen_usage_rvs: Arc::new(Mutex::new(HashSet::new())),
             hydrated_usage_agents: Arc::new(Mutex::new(HashSet::new())),
+            hydrating_usage_agents: Arc::new(Mutex::new(HashSet::new())),
             last_agent_activity: Arc::new(Mutex::new(HashMap::new())),
             agent_switch_locks: Arc::new(Mutex::new(HashMap::new())),
             activation_lock_snapshots: Arc::new(Mutex::new(HashMap::new())),
@@ -722,12 +724,18 @@ impl RoomCoordinator {
             session_ids.push(agent.active_session_id.clone());
         }
 
-        for sid in session_ids {
-            if let Ok(events) = self
+        let results = futures::future::join_all(session_ids.into_iter().map(|sid| async move {
+            let events = self
                 .ragents_client
                 .read_events_with_mode(Some(&sid), 0, ContentFetchMode::View)
                 .await
-            {
+                .ok();
+            (sid, events)
+        }))
+        .await;
+
+        for (sid, maybe_events) in results {
+            if let Some(events) = maybe_events {
                 for env in events {
                     if let SessionEvent::TurnCompleted {
                         usage: Some(ref u), ..
@@ -749,6 +757,69 @@ impl RoomCoordinator {
             .lock()
             .expect("hydrated_usage_agents mutex poisoned");
         guard.insert(agent.agent_id.clone());
+    }
+
+    pub fn trigger_background_usage_hydration(&self, agents: Vec<RoomAgent>) {
+        if agents.is_empty() {
+            return;
+        }
+        let mut to_hydrate = Vec::new();
+        {
+            let hydrated = self
+                .hydrated_usage_agents
+                .lock()
+                .expect("hydrated_usage_agents mutex poisoned");
+            let mut hydrating = self
+                .hydrating_usage_agents
+                .lock()
+                .expect("hydrating_usage_agents mutex poisoned");
+            for ag in agents {
+                if !hydrated.contains(&ag.agent_id) && hydrating.insert(ag.agent_id.clone()) {
+                    to_hydrate.push(ag);
+                }
+            }
+        }
+        if to_hydrate.is_empty() {
+            return;
+        }
+
+        let coord = self.clone();
+        tokio::spawn(async move {
+            futures::stream::iter(to_hydrate)
+                .for_each_concurrent(4, |ag| {
+                    let coord = coord.clone();
+                    async move {
+                        let had_usage_before = {
+                            let guard = coord
+                                .agent_token_usage
+                                .lock()
+                                .expect("agent_token_usage mutex poisoned");
+                            guard.contains_key(&ag.agent_id)
+                        };
+                        coord.ensure_agent_usage_hydrated(&ag).await;
+                        {
+                            let mut hydrating = coord
+                                .hydrating_usage_agents
+                                .lock()
+                                .expect("hydrating_usage_agents mutex poisoned");
+                            hydrating.remove(&ag.agent_id);
+                        }
+                        let has_usage_after = {
+                            let guard = coord
+                                .agent_token_usage
+                                .lock()
+                                .expect("agent_token_usage mutex poisoned");
+                            guard.contains_key(&ag.agent_id)
+                        };
+                        if !had_usage_before && has_usage_after {
+                            if let Ok(Some(fresh)) = coord.store.get_agent(&ag.agent_id) {
+                                coord.emit_agent_updated_everywhere(&fresh);
+                            }
+                        }
+                    }
+                })
+                .await;
+        });
     }
 
     pub async fn build_agent_message_queues(&self, agent: &RoomAgent) -> AgentMessageQueueSnapshot {
@@ -1897,6 +1968,9 @@ impl RoomCoordinator {
         let coord_init = self.clone();
         tokio::spawn(async move {
             coord_init.sync_existing_rooms_on_startup().await;
+            if let Ok(all_agents) = coord_init.store.list_all_standard_agents() {
+                coord_init.trigger_background_usage_hydration(all_agents);
+            }
         });
 
         let coord_sched = self.clone();

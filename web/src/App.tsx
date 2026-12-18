@@ -198,6 +198,11 @@ export const App: React.FC = () => {
   const [principal, setPrincipal] = useState<ChatPrincipal | null>(null);
   const [extManifest, setExtManifest] = useState<ExtensionManifest | null>(null);
   const [roomsList, setRoomsList] = useState<RoomListItem[]>([]);
+  const [roomsLoading, setRoomsLoading] = useState<boolean>(true);
+  const [roomDetailLoading, setRoomDetailLoading] = useState<boolean>(() =>
+    Boolean(localStorage.getItem('ragents_chat_room_id'))
+  );
+  const [authSubmitting, setAuthSubmitting] = useState<boolean>(false);
   const [globalAgents, setGlobalAgents] = useState<RoomAgent[]>([]);
   const [currentRoomId, setCurrentRoomId] = useState<string | null>(
     () => localStorage.getItem('ragents_chat_room_id') || null
@@ -344,8 +349,9 @@ export const App: React.FC = () => {
         'Content-Type': 'application/json',
         ...((options.headers as Record<string, string>) || {}),
       };
-      if (authToken) {
-        headers['Authorization'] = `Bearer ${authToken}`;
+      const effectiveToken = authTokenRef.current || authToken;
+      if (effectiveToken) {
+        headers['Authorization'] = `Bearer ${effectiveToken}`;
       }
       let res: Response;
       try {
@@ -406,9 +412,9 @@ export const App: React.FC = () => {
     []
   );
 
-  const refreshAvailableModels = useCallback(async () => {
-    try {
-      const data = await apiFetch('/api/v1/settings/manager');
+  const applyManagerSettingsPayload = useCallback(
+    (data: any) => {
+      if (!data) return;
       const s = data.settings || {};
       setManagerSettings((prev) => {
         const merged = { ...prev, ...s };
@@ -423,11 +429,19 @@ export const App: React.FC = () => {
         JSON.stringify(prev) === JSON.stringify(catalog) ? prev : catalog
       );
       applyModelsFromCatalog(catalog, s);
+    },
+    [applyModelsFromCatalog]
+  );
+
+  const refreshAvailableModels = useCallback(async () => {
+    try {
+      const data = await apiFetch('/api/v1/settings/manager');
+      applyManagerSettingsPayload(data);
       return data;
     } catch (_) {
       return null;
     }
-  }, [apiFetch, applyModelsFromCatalog]);
+  }, [apiFetch, applyManagerSettingsPayload]);
 
   const handleForceRefreshModels = useCallback(async () => {
     setRefreshingModels(true);
@@ -995,12 +1009,27 @@ export const App: React.FC = () => {
     }
   }, [apiFetch]);
 
+  const onReconnectResyncRef = useRef<() => void>(() => {});
+
   const subscribeGlobalStream = useCallback(() => {
     if (globalEsRef.current) {
       globalEsRef.current.close();
     }
     const es = new EventSource('/api/v1/events/stream');
     globalEsRef.current = es;
+    let openedOnce = false;
+    let sawError = false;
+    es.onopen = () => {
+      if (openedOnce && sawError) {
+        sawError = false;
+        onReconnectResyncRef.current();
+      }
+      openedOnce = true;
+      sawError = false;
+    };
+    es.onerror = () => {
+      sawError = true;
+    };
 
     es.onmessage = (e) => {
       try {
@@ -1131,7 +1160,7 @@ export const App: React.FC = () => {
   }, [refreshInspectorSnapshot]);
 
   const handleSelectRoom = useCallback(
-    async (roomId: string) => {
+    async (roomId: string, prefetchedDetail?: RoomDetailResponse | null) => {
       currentRoomIdRef.current = roomId;
       setCurrentRoomId(roomId);
       loadingEarlierRef.current = false;
@@ -1143,11 +1172,22 @@ export const App: React.FC = () => {
       inspectedAgentIdRef.current = null;
       setInspectedAgentId(null);
       setInspectorSnap(null);
-      const limit = managerSettingsRef.current.default_room_page_size ?? 50;
-      const detail: RoomDetailResponse = await apiFetch(
-        `/api/v1/rooms/${roomId}?limit=${limit}`
-      );
-      if (currentRoomIdRef.current !== roomId) return;
+
+      let detail: RoomDetailResponse | null = prefetchedDetail || null;
+      if (!detail) {
+        setRoomDetailLoading(true);
+        try {
+          const limit = managerSettingsRef.current.default_room_page_size ?? 50;
+          detail = await apiFetch(`/api/v1/rooms/${roomId}?limit=${limit}`);
+        } finally {
+          if (currentRoomIdRef.current === roomId) {
+            setRoomDetailLoading(false);
+          }
+        }
+      } else {
+        setRoomDetailLoading(false);
+      }
+      if (!detail || currentRoomIdRef.current !== roomId) return;
       setCurrentDetail(detail);
       if (detail.agents.length > 0) {
         setSelectedMentions(new Set([detail.agents[0].name]));
@@ -1207,20 +1247,48 @@ export const App: React.FC = () => {
   }, [apiFetch]);
 
   const refreshRooms = useCallback(async () => {
-    const list: RoomListItem[] = await apiFetch('/api/v1/rooms');
-    setRoomsList(list);
-    await refreshGlobalAgents();
-    if (list.length > 0) {
-      const targetId =
-        currentRoomId && list.some((r) => r.room.room_id === currentRoomId)
-          ? currentRoomId
-          : list[0].room.room_id;
-      await handleSelectRoom(targetId);
-    } else {
-      setCurrentRoomId(null);
-      setCurrentDetail(null);
+    setRoomsLoading(true);
+    try {
+      const savedRoomId = currentRoomIdRef.current;
+      const limit = managerSettingsRef.current.default_room_page_size ?? 50;
+      const listPromise: Promise<RoomListItem[]> = apiFetch('/api/v1/rooms');
+      const agentsPromise = apiFetch('/api/v1/agents').catch(() => null);
+      const savedDetailPromise: Promise<RoomDetailResponse | null> = savedRoomId
+        ? apiFetch(`/api/v1/rooms/${savedRoomId}?limit=${limit}`).catch(() => null)
+        : Promise.resolve(null);
+
+      const [list, agentsRes, prefetchedSavedDetail] = await Promise.all([
+        listPromise,
+        agentsPromise,
+        savedDetailPromise,
+      ]);
+      setRoomsList(list);
+      if (Array.isArray(agentsRes)) {
+        setGlobalAgents(agentsRes);
+      }
+      if (list.length > 0) {
+        const targetId =
+          savedRoomId && list.some((r) => r.room.room_id === savedRoomId)
+            ? savedRoomId
+            : list[0].room.room_id;
+        const matchedPrefetch =
+          targetId === savedRoomId ? prefetchedSavedDetail : null;
+        await handleSelectRoom(targetId, matchedPrefetch);
+      } else {
+        setCurrentRoomId(null);
+        setCurrentDetail(null);
+        setRoomDetailLoading(false);
+      }
+    } finally {
+      setRoomsLoading(false);
     }
-  }, [apiFetch, currentRoomId, handleSelectRoom, refreshGlobalAgents]);
+  }, [apiFetch, handleSelectRoom]);
+
+  useEffect(() => {
+    onReconnectResyncRef.current = () => {
+      void Promise.all([refreshAvailableModels(), refreshRooms()]);
+    };
+  }, [refreshAvailableModels, refreshRooms]);
 
   const handleDeleteNode = useCallback(
     async (nodeId: string) => {
@@ -1243,17 +1311,47 @@ export const App: React.FC = () => {
   useEffect(() => {
     (async () => {
       try {
-        const savedTok = localStorage.getItem('ragents_chat_token') || authToken;
-        const statusHeaders: Record<string, string> = {};
+        const savedTok = localStorage.getItem('ragents_chat_token') || authTokenRef.current;
+        const savedRoomId = currentRoomIdRef.current;
+        const baseHeaders: Record<string, string> = {};
         if (savedTok) {
-          statusHeaders['Authorization'] = `Bearer ${savedTok}`;
+          baseHeaders['Authorization'] = `Bearer ${savedTok}`;
         }
+
+        const safeFetchJson = async (url: string) => {
+          const r = await fetch(url, { headers: baseHeaders });
+          if (!r.ok) return null;
+          return r.json();
+        };
+
+        // When a local token exists, speculatively fire bootstrap APIs in parallel with auth/status
+        // so cold page loads finish in 1 round-trip instead of 5 serial round-trips.
+        const speculativeSettings = savedTok
+          ? safeFetchJson('/api/v1/settings/manager').catch(() => null)
+          : null;
+        const speculativeRooms = savedTok
+          ? safeFetchJson('/api/v1/rooms').catch(() => null)
+          : null;
+        const speculativeAgents = savedTok
+          ? safeFetchJson('/api/v1/agents').catch(() => null)
+          : null;
+        const speculativeDetail =
+          savedTok && savedRoomId
+            ? safeFetchJson(
+                `/api/v1/rooms/${encodeURIComponent(savedRoomId)}?limit=${
+                  managerSettingsRef.current.default_room_page_size ?? 50
+                }`
+              ).catch(() => null)
+            : null;
+
         const res = await fetch('/api/v1/auth/status', {
-          headers: statusHeaders,
+          headers: baseHeaders,
         });
         if (!res.ok) {
           const text = await res.text().catch(() => res.statusText);
           pushApiError('GET', '/api/v1/auth/status', res.status, text);
+          setRoomsLoading(false);
+          setRoomDetailLoading(false);
           return;
         }
         const st = await res.json();
@@ -1264,14 +1362,58 @@ export const App: React.FC = () => {
           setPrincipal(st.principal);
         }
         if (st.auth_required && !st.authenticated) {
+          setRoomsLoading(false);
+          setRoomDetailLoading(false);
           setActiveModal('auth');
           return;
         }
-        await refreshAvailableModels();
-        await refreshRooms();
+
+        if (savedTok && speculativeRooms) {
+          const [settingsData, roomsData, agentsData, detailData] =
+            await Promise.all([
+              speculativeSettings,
+              speculativeRooms,
+              speculativeAgents,
+              speculativeDetail,
+            ]);
+          if (settingsData) {
+            applyManagerSettingsPayload(settingsData);
+          } else {
+            void refreshAvailableModels();
+          }
+          if (Array.isArray(roomsData)) {
+            setRoomsList(roomsData);
+            if (Array.isArray(agentsData)) {
+              setGlobalAgents(agentsData);
+            } else {
+              void refreshGlobalAgents();
+            }
+            setRoomsLoading(false);
+            if (roomsData.length > 0) {
+              const targetId =
+                savedRoomId &&
+                roomsData.some((r: RoomListItem) => r.room.room_id === savedRoomId)
+                  ? savedRoomId
+                  : roomsData[0].room.room_id;
+              const matchedDetail =
+                targetId === savedRoomId ? detailData : null;
+              await handleSelectRoom(targetId, matchedDetail);
+            } else {
+              setCurrentRoomId(null);
+              setCurrentDetail(null);
+              setRoomDetailLoading(false);
+            }
+          } else {
+            await refreshRooms();
+          }
+        } else {
+          await Promise.all([refreshAvailableModels(), refreshRooms()]);
+        }
         subscribeGlobalStream();
       } catch (e: unknown) {
         console.error(e);
+        setRoomsLoading(false);
+        setRoomDetailLoading(false);
       }
     })();
     return () => {
@@ -1284,7 +1426,11 @@ export const App: React.FC = () => {
   // Periodically refresh cluster node status (Ready / NotReady, active runners, heartbeats)
   useEffect(() => {
     const timer = setInterval(() => {
-      if (!activeModal && !activeExtModal) {
+      if (
+        !activeModal &&
+        !activeExtModal &&
+        document.visibilityState !== 'hidden'
+      ) {
         refreshAvailableModels();
       }
     }, 8000);
@@ -1944,6 +2090,8 @@ export const App: React.FC = () => {
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed(!sidebarCollapsed)}
         rooms={roomsList}
+        roomsLoading={roomsLoading}
+        onRefreshRooms={() => void refreshRooms()}
         globalAgents={globalAgents}
         clusterNodes={clusterNodes}
         currentRoomId={currentRoomId}
@@ -2102,6 +2250,7 @@ export const App: React.FC = () => {
 
         <ChatArea
           room={currentDetail?.room || null}
+          roomLoading={roomDetailLoading}
           managerAgent={currentDetail?.manager_agent || null}
           agents={currentDetail?.agents || []}
           messages={currentDetail?.messages || []}
@@ -2198,7 +2347,9 @@ export const App: React.FC = () => {
         sendShortcutMode={sendShortcutMode}
         onChangeSendShortcutMode={setSendShortcutMode}
         createRoomPreset={createRoomPreset}
+        authSubmitting={authSubmitting}
         onSubmitAuth={async (tok) => {
+          setAuthSubmitting(true);
           try {
             const res = await fetch('/api/v1/auth/login', {
               method: 'POST',
@@ -2213,14 +2364,16 @@ export const App: React.FC = () => {
             if (loginData?.principal) {
               setPrincipal(loginData.principal);
             }
+            authTokenRef.current = tok;
             setAuthToken(tok);
             localStorage.setItem('ragents_chat_token', tok);
             setActiveModal(null);
-            await refreshAvailableModels();
-            await refreshRooms();
+            await Promise.all([refreshAvailableModels(), refreshRooms()]);
             subscribeGlobalStream();
           } catch (e: unknown) {
             alert(e instanceof Error ? e.message : String(e));
+          } finally {
+            setAuthSubmitting(false);
           }
         }}
         onSubmitCreateRoom={async (payload) => {

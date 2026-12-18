@@ -21,6 +21,7 @@ import {
   Unlock,
   MessageSquare,
   MessageSquarePlus,
+  RefreshCw,
 } from 'lucide-react';
 import {
   RoomListItem,
@@ -39,6 +40,8 @@ interface SidebarProps {
   collapsed: boolean;
   onToggleCollapse: () => void;
   rooms: RoomListItem[];
+  roomsLoading?: boolean;
+  onRefreshRooms?: () => void;
   globalAgents: RoomAgent[];
   clusterNodes: ClusterNode[];
   currentRoomId: string | null;
@@ -121,6 +124,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   collapsed,
   onToggleCollapse,
   rooms,
+  roomsLoading = false,
+  onRefreshRooms,
   globalAgents,
   clusterNodes,
   currentRoomId,
@@ -300,7 +305,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <MessageSquare className="w-3.5 h-3.5 shrink-0" />
             <span>房间</span>
             <span className="text-[10px] font-mono-code text-[var(--text-muted)]">
-              {rooms.length}
+              {roomsLoading && rooms.length === 0 ? '…' : rooms.length}
             </span>
           </button>
           <button
@@ -315,7 +320,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <Bot className="w-3.5 h-3.5 shrink-0" />
             <span>智能体</span>
             <span className="text-[10px] font-mono-code text-[var(--text-muted)]">
-              {globalAgents.length}
+              {roomsLoading && globalAgents.length === 0 ? '…' : globalAgents.length}
             </span>
           </button>
         </div>
@@ -335,10 +340,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </div>
 
             {globalAgents.length === 0 ? (
-              <div className="px-3 py-8 text-center text-xs text-[var(--text-muted)] space-y-1">
-                <div>暂无全局智能体</div>
-                <div className="text-[11px]">请在具体聊天室中创建或招募专家</div>
-              </div>
+              roomsLoading ? (
+                <div className="px-3 py-8 text-center text-xs text-[var(--text-muted)] space-y-2">
+                  <RefreshCw className="w-4 h-4 mx-auto animate-spin opacity-70" />
+                  <div>正在加载智能体列表...</div>
+                </div>
+              ) : (
+                <div className="px-3 py-8 text-center text-xs text-[var(--text-muted)] space-y-1">
+                  <div>暂无全局智能体</div>
+                  <div className="text-[11px]">请在具体聊天室中创建或招募专家</div>
+                </div>
+              )
             ) : (
               globalAgents.map((ag) => {
                 const isInspected = inspectedAgentId === ag.agent_id;
@@ -541,25 +553,52 @@ export const Sidebar: React.FC<SidebarProps> = ({
               ) : (
                 <ChevronRight className="w-3.5 h-3.5" />
               )}
-              协同聊天室 ({rooms.length})
+              协同聊天室 ({roomsLoading && rooms.length === 0 ? '…' : rooms.length})
             </span>
-            <span
-              onClick={(e) => {
-                e.stopPropagation();
-                onOpenCreateRoom();
-              }}
-              className="text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] px-1.5 py-0.5 rounded hover:bg-[var(--bg-hover)]"
-            >
-              + 新建
+            <span className="flex items-center gap-1">
+              {onRefreshRooms && (
+                <span
+                  role="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onRefreshRooms();
+                  }}
+                  title="刷新聊天室列表"
+                  className="text-[var(--text-muted)] hover:text-[var(--text-primary)] p-1 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
+                >
+                  <RefreshCw className={`w-3 h-3 ${roomsLoading ? 'animate-spin' : ''}`} />
+                </span>
+              )}
+              <span
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenCreateRoom();
+                }}
+                className="text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] px-1.5 py-0.5 rounded hover:bg-[var(--bg-hover)]"
+              >
+                + 新建
+              </span>
             </span>
           </button>
 
           {roomsSectionOpen && (
             <div className="mt-1 space-y-2">
               {groupedRooms.length === 0 ? (
-                <div className="px-3 py-6 text-center text-xs text-[var(--text-muted)]">
-                  暂无聊天室，点击右上角新建
-                </div>
+                roomsLoading ? (
+                  <div className="px-2.5 py-3 space-y-2">
+                    <div className="flex items-center gap-2 text-xs text-[var(--text-muted)] px-1">
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+                      <span>正在加载聊天室列表...</span>
+                    </div>
+                    <div className="h-11 rounded-xl bg-[var(--bg-surface)] animate-pulse" />
+                    <div className="h-11 rounded-xl bg-[var(--bg-surface)] animate-pulse opacity-75" />
+                    <div className="h-11 rounded-xl bg-[var(--bg-surface)] animate-pulse opacity-50" />
+                  </div>
+                ) : (
+                  <div className="px-3 py-6 text-center text-xs text-[var(--text-muted)]">
+                    暂无聊天室，点击右上角新建
+                  </div>
+                )
               ) : (
                 groupedRooms.map((group) => {
                   const isGroupCollapsed = Boolean(collapsedGroups[group.key]);

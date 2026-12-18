@@ -44,6 +44,7 @@ interface ModalsProps {
   sendShortcutMode: SendShortcutMode;
   onChangeSendShortcutMode: (mode: SendShortcutMode) => void;
   createRoomPreset?: CreateRoomPreset | null;
+  authSubmitting?: boolean;
   onSubmitAuth: (token: string) => void;
   onSubmitCreateRoom: (payload: {
     name: string;
@@ -96,6 +97,7 @@ export const Modals: React.FC<ModalsProps> = ({
   sendShortcutMode,
   onChangeSendShortcutMode,
   createRoomPreset,
+  authSubmitting = false,
   onSubmitAuth,
   onSubmitCreateRoom,
   onSubmitRecruit,
@@ -219,17 +221,30 @@ export const Modals: React.FC<ModalsProps> = ({
               <input
                 type="password"
                 value={authToken}
+                disabled={authSubmitting}
                 onChange={(e) => setAuthToken(e.target.value)}
+                onKeyDown={(e) => {
+                  if (
+                    e.key === 'Enter' &&
+                    !e.nativeEvent.isComposing &&
+                    e.keyCode !== 229 &&
+                    !authSubmitting
+                  ) {
+                    const tok = authToken.trim();
+                    if (tok) onSubmitAuth(tok);
+                  }
+                }}
                 placeholder="请输入服务端配置的访问密钥"
-                className="w-full px-3 py-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-default)] text-sm"
+                className="w-full px-3 py-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-default)] text-sm disabled:opacity-60"
               />
             </div>
             <div className="flex justify-end gap-2 pt-2">
               <button
+                disabled={authSubmitting || !authToken.trim()}
                 onClick={() => onSubmitAuth(authToken.trim())}
-                className="px-4 py-2 rounded-xl bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)] font-medium text-xs cursor-pointer"
+                className="px-4 py-2 rounded-xl bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)] font-medium text-xs cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
               >
-                解锁进入
+                {authSubmitting ? '解锁验证中...' : '解锁进入'}
               </button>
             </div>
           </div>

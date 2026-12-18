@@ -69,6 +69,7 @@ interface PendingAttachmentItem {
 
 interface ChatAreaProps {
   room: Room | null;
+  roomLoading?: boolean;
   managerAgent?: RoomAgent | null;
   agents: RoomAgent[];
   messages: ChatMessage[];
@@ -1375,6 +1376,7 @@ ChatComposer.displayName = 'ChatComposer';
 export const ChatArea: React.FC<ChatAreaProps> = React.memo(
   ({
     room,
+    roomLoading = false,
     managerAgent,
     agents,
     messages,
@@ -1662,21 +1664,35 @@ export const ChatArea: React.FC<ChatAreaProps> = React.memo(
             )}
 
             {messages.length === 0 ? (
-              <div className="py-24 text-center space-y-3">
-                <div className="w-11 h-11 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] flex items-center justify-center mx-auto text-[var(--text-primary)]">
-                  <Bot className="w-5 h-5" />
+              roomLoading ? (
+                <div className="py-24 text-center space-y-3">
+                  <div className="w-11 h-11 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] flex items-center justify-center mx-auto text-[var(--text-primary)]">
+                    <Loader2 className="w-5 h-5 animate-spin" />
+                  </div>
+                  <h3 className="text-base font-semibold text-[var(--text-primary)]">
+                    正在加载聊天室与消息...
+                  </h3>
+                  <p className="text-xs text-[var(--text-muted)] max-w-md mx-auto leading-relaxed">
+                    正在同步房间成员与近期对话记录，请稍候。
+                  </p>
                 </div>
-                <h3 className="text-base font-semibold text-[var(--text-primary)]">
-                  开始多智能体协同对话
-                </h3>
-                <p className="text-xs text-[var(--text-muted)] max-w-md mx-auto leading-relaxed">
-                  直接发送消息与当前 Agent 协作，或点名{' '}
-                  <code className="px-1 py-0.5 rounded bg-[var(--bg-surface)]">
-                    @Manager
-                  </code>{' '}
-                  动态招募更多领域的专家智能体入群。
-                </p>
-              </div>
+              ) : (
+                <div className="py-24 text-center space-y-3">
+                  <div className="w-11 h-11 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] flex items-center justify-center mx-auto text-[var(--text-primary)]">
+                    <Bot className="w-5 h-5" />
+                  </div>
+                  <h3 className="text-base font-semibold text-[var(--text-primary)]">
+                    开始多智能体协同对话
+                  </h3>
+                  <p className="text-xs text-[var(--text-muted)] max-w-md mx-auto leading-relaxed">
+                    直接发送消息与当前 Agent 协作，或点名{' '}
+                    <code className="px-1 py-0.5 rounded bg-[var(--bg-surface)]">
+                      @Manager
+                    </code>{' '}
+                    动态招募更多领域的专家智能体入群。
+                  </p>
+                </div>
+              )
             ) : (
               messages.map((m) => (
                 <div key={m.msg_seq} data-msg-seq={m.msg_seq}>

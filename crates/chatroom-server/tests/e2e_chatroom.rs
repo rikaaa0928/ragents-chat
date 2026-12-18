@@ -6910,3 +6910,86 @@ async fn test_free_state_blocks_during_silent_peek_and_background_processes_and_
 
     cancel.cancel();
 }
+
+#[tokio::test]
+async fn test_http_compression_etag_and_sse_uncompressed() {
+    let cancel = CancellationToken::new();
+    let chat_store = ChatroomStore::open_in_memory("gpt-4.1-mini", vec![]).unwrap();
+    let chat_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let chat_addr = chat_listener.local_addr().unwrap();
+    let chat_base = format!("http://{chat_addr}");
+    let ragents_client = RagentsClient::new("http://127.0.0.1:9".to_string());
+    let coordinator = RoomCoordinator::new(chat_store, ragents_client, chat_base.clone());
+    let chat_state = ChatServerState::new(coordinator, Some("tok-compress-test".to_string()));
+    serve_chat_tcp(chat_listener, chat_state, cancel.clone())
+        .await
+        .unwrap();
+
+    let http = reqwest::Client::new();
+
+    // 1. Index HTML returns ETag + gzip compression when Accept-Encoding: gzip is sent
+    let resp = http
+        .get(format!("{chat_base}/"))
+        .header("Accept-Encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(
+        resp.headers()
+            .get("content-encoding")
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    assert_eq!(
+        resp.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
+    let etag = resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .expect("etag header on /")
+        .to_string();
+    let compressed_bytes = resp.bytes().await.unwrap();
+    assert!(
+        compressed_bytes.len() < 400_000,
+        "expected gzipped index.html < 400KB, got {}B",
+        compressed_bytes.len()
+    );
+
+    // 2. Conditional GET with matching If-None-Match returns 304 Not Modified
+    let not_modified = http
+        .get(format!("{chat_base}/"))
+        .header("If-None-Match", &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(not_modified.status().as_u16(), 304);
+
+    // 3. SSE endpoint must NOT be compressed even when Accept-Encoding: gzip is sent
+    let sse_resp = http
+        .get(format!("{chat_base}/api/v1/events/stream"))
+        .bearer_auth("tok-compress-test")
+        .header("Accept-Encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status().as_u16(), 200);
+    assert!(
+        sse_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("text/event-stream")),
+        "expected text/event-stream content-type"
+    );
+    assert!(
+        sse_resp.headers().get("content-encoding").is_none(),
+        "SSE stream must never have Content-Encoding compression"
+    );
+
+    cancel.cancel();
+}

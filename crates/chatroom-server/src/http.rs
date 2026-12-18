@@ -6,7 +6,7 @@ use crate::types::*;
 use axum::{
     body::Bytes,
     extract::{Path, Query, State},
-    http::{header, HeaderMap, Method, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{
         sse::{Event as SseEvent, KeepAlive, Sse},
         Html, IntoResponse, Response,
@@ -18,10 +18,19 @@ use futures::stream::Stream;
 use ragents_protocol::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{collections::HashMap, convert::Infallible, net::SocketAddr, sync::Arc};
+use std::{
+    collections::HashMap,
+    convert::Infallible,
+    net::SocketAddr,
+    sync::{Arc, OnceLock},
+};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use tower_http::compression::{
+    predicate::{DefaultPredicate, NotForContentType, Predicate},
+    CompressionLayer,
+};
 
 const WEB_INDEX_HTML: &str = include_str!("../../../web/dist/index.html");
 const AUTH_COOKIE_NAME: &str = "ragents_chat_token";
@@ -212,6 +221,13 @@ pub fn build_chat_router(state: ChatServerState) -> Router {
             post(handle_internal_manager_room_info),
         )
         .with_state(state)
+        .layer(
+            CompressionLayer::new().compress_when(
+                DefaultPredicate::new()
+                    .and(NotForContentType::new("text/event-stream"))
+                    .and(NotForContentType::IMAGES),
+            ),
+        )
 }
 
 pub async fn serve_chat_tcp(
@@ -336,8 +352,48 @@ fn extract_bearer_or_cookie_token(headers: &HeaderMap) -> Option<String> {
     extract_bearer_token(headers).or_else(|| extract_cookie_token(headers))
 }
 
-async fn handle_index_html() -> Html<&'static str> {
-    Html(WEB_INDEX_HTML)
+fn web_index_etag() -> &'static HeaderValue {
+    static ETAG: OnceLock<HeaderValue> = OnceLock::new();
+    ETAG.get_or_init(|| {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in WEB_INDEX_HTML.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        HeaderValue::from_str(&format!("\"{h:016x}-{}\"", WEB_INDEX_HTML.len()))
+            .expect("valid etag header value")
+    })
+}
+
+async fn handle_index_html(headers: HeaderMap) -> Response {
+    let etag = web_index_etag();
+    if let Some(inm) = headers.get(header::IF_NONE_MATCH) {
+        if let Ok(inm_str) = inm.to_str() {
+            let etag_str = etag.to_str().unwrap_or("");
+            if inm_str
+                .split(',')
+                .any(|tag| tag.trim().trim_start_matches("W/") == etag_str)
+            {
+                return (
+                    StatusCode::NOT_MODIFIED,
+                    [
+                        (header::ETAG, etag.clone()),
+                        (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+                    ],
+                )
+                    .into_response();
+            }
+        }
+    }
+    (
+        StatusCode::OK,
+        [
+            (header::ETAG, etag.clone()),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+        ],
+        Html(WEB_INDEX_HTML),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -592,20 +648,16 @@ async fn handle_get_manager_settings(
 ) -> Result<Json<ManagerSettingsWithClusterResponse>, ChatApiError> {
     let principal = verify_user_auth(&state, &headers)?;
     let settings = state.coordinator.store.get_manager_settings()?;
-    let cluster_nodes = state
-        .coordinator
-        .ragents_client
-        .list_nodes()
-        .await
+    let (nodes_res, models_res) = tokio::join!(
+        state.coordinator.ragents_client.list_nodes(),
+        state.coordinator.ragents_client.list_models(),
+    );
+    let cluster_nodes = nodes_res
         .unwrap_or_default()
         .into_iter()
         .filter(|n| principal.can_access_node(Some(n.metadata.id.as_str())))
         .collect();
-    let cluster_models = state
-        .coordinator
-        .ragents_client
-        .list_models()
-        .await
+    let cluster_models = models_res
         .map(|c| filter_cluster_models_for_principal(c, &principal))
         .unwrap_or_default();
     Ok(Json(ManagerSettingsWithClusterResponse {
@@ -638,6 +690,7 @@ async fn handle_list_rooms(
     let principal = verify_user_auth(&state, &headers)?;
     let rooms = state.coordinator.store.list_rooms()?;
     let mut summaries = Vec::with_capacity(rooms.len());
+    let mut hydrate_agents = Vec::new();
     for room in rooms {
         let raw_agents = state.coordinator.store.list_room_agents(&room.room_id)?;
         if !principal.can_access_room(&room, &raw_agents) {
@@ -645,7 +698,8 @@ async fn handle_list_rooms(
         }
         let mut agents = Vec::with_capacity(raw_agents.len());
         for a in raw_agents {
-            agents.push(state.coordinator.to_agent_public_hydrated(a).await);
+            hydrate_agents.push(a.clone());
+            agents.push(state.coordinator.to_agent_public(a));
         }
         let msgs = state
             .coordinator
@@ -657,6 +711,9 @@ async fn handle_list_rooms(
             last_message: msgs.into_iter().last(),
         });
     }
+    state
+        .coordinator
+        .trigger_background_usage_hydration(hydrate_agents);
     Ok(Json(summaries))
 }
 
@@ -699,15 +756,23 @@ async fn handle_get_room(
         .limit
         .unwrap_or(mgr_settings.default_room_page_size)
         .clamp(1, 200);
+    let mut hydrate_agents = Vec::new();
     let manager_agent = match state.coordinator.store.get_room_manager_agent(&room_id) {
-        Ok(Some(m)) => Some(state.coordinator.to_agent_public_hydrated(m).await),
+        Ok(Some(m)) => {
+            hydrate_agents.push(m.clone());
+            Some(state.coordinator.to_agent_public(m))
+        }
         _ => None,
     };
     let raw_agents = state.coordinator.store.list_room_agents(&room_id)?;
     let mut agents = Vec::with_capacity(raw_agents.len());
     for a in raw_agents {
-        agents.push(state.coordinator.to_agent_public_hydrated(a).await);
+        hydrate_agents.push(a.clone());
+        agents.push(state.coordinator.to_agent_public(a));
     }
+    state
+        .coordinator
+        .trigger_background_usage_hydration(hydrate_agents);
     let page =
         state
             .coordinator
@@ -1114,9 +1179,11 @@ async fn handle_list_global_agents(
 ) -> Result<Json<Vec<RoomAgentPublic>>, ChatApiError> {
     let principal = verify_user_auth(&state, &headers)?;
     let raw_agents = state.coordinator.store.list_all_standard_agents()?;
+    let mut hydrate_agents = Vec::with_capacity(raw_agents.len());
     let mut out = Vec::new();
     for ag in raw_agents {
-        let pub_ag = state.coordinator.to_agent_public_hydrated(ag).await;
+        hydrate_agents.push(ag.clone());
+        let pub_ag = state.coordinator.to_agent_public(ag);
         if principal.is_admin
             || pub_ag.joined_rooms.iter().all(|jr| {
                 principal.can_access_workspace(jr.node_id.as_deref(), jr.workspace_path.as_deref())
@@ -1125,6 +1192,9 @@ async fn handle_list_global_agents(
             out.push(pub_ag);
         }
     }
+    state
+        .coordinator
+        .trigger_background_usage_hydration(hydrate_agents);
     Ok(Json(out))
 }
 
