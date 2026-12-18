@@ -3080,6 +3080,7 @@ impl RoomCoordinator {
                     extensions,
                     permissions,
                     extra_tmp_dirs,
+                    tolerations: vec![],
                 },
                 initial_message: None,
             })
@@ -3377,6 +3378,7 @@ impl RoomCoordinator {
                     extensions,
                     permissions,
                     extra_tmp_dirs,
+                    tolerations: vec![],
                 },
                 initial_message: None,
             })
@@ -4279,6 +4281,7 @@ impl RoomCoordinator {
                     extensions: base_extensions,
                     permissions: restored_permissions,
                     extra_tmp_dirs,
+                    tolerations: vec![],
                 },
                 initial_message: None,
             })

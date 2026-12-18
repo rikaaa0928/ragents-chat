@@ -395,14 +395,17 @@ async fn test_end_to_end_chatroom_single_and_group_chat_peek_interject_and_inspe
         default_model: Some("gpt-4.1-mini".to_string()),
         temp_root_dir: tmp.path().join("daemon_tmp"),
         extensions_dir: chatroom_wasm_path().parent().unwrap().to_path_buf(),
+        strict_extensions_dir: false,
         allowed_workspace_dirs: parse_workspace_dirs_csv("/a/b/c,/a/b/d"),
         labels: BTreeMap::new(),
+        taints: vec![],
         auto_discover_models: false,
         use_cluster_models: true,
         models,
         extensions: vec![],
         interceptors: vec![],
         default_permissions: PermissionPolicyLayer::default(),
+        parallel: Default::default(),
     };
     let daemon = AgentDaemon::new(daemon_cfg).with_model_backend(model_backend);
     daemon.start(cancel.clone()).await.unwrap();
@@ -1645,14 +1648,17 @@ async fn test_live_multi_agent_chatroom_when_env_present() {
         default_model: Some(model_name.clone()),
         temp_root_dir: tmp.path().join("daemon_tmp"),
         extensions_dir: chatroom_wasm_path().parent().unwrap().to_path_buf(),
+        strict_extensions_dir: false,
         allowed_workspace_dirs: default_allowed_workspace_dirs(),
         labels: BTreeMap::new(),
+        taints: vec![],
         auto_discover_models: true,
         use_cluster_models: true,
         models,
         extensions: vec![],
         interceptors: vec![],
         default_permissions: PermissionPolicyLayer::default(),
+        parallel: Default::default(),
     };
     let daemon = AgentDaemon::new(daemon_cfg);
     daemon.start(cancel.clone()).await.unwrap();
@@ -2655,14 +2661,17 @@ async fn test_muted_peek_isolation_and_post_peek_continuation_speak() {
         default_model: Some("gpt-4.1-mini".to_string()),
         temp_root_dir: tmp.path().join("daemon_tmp"),
         extensions_dir: chatroom_wasm_path().parent().unwrap().to_path_buf(),
+        strict_extensions_dir: false,
         allowed_workspace_dirs: default_allowed_workspace_dirs(),
         labels: BTreeMap::new(),
+        taints: vec![],
         auto_discover_models: false,
         use_cluster_models: true,
         models,
         extensions: vec![],
         interceptors: vec![],
         default_permissions: PermissionPolicyLayer::default(),
+        parallel: Default::default(),
     };
     let daemon = AgentDaemon::new(daemon_cfg).with_model_backend(model_backend);
     daemon.start(cancel.clone()).await.unwrap();
@@ -3110,8 +3119,10 @@ async fn test_agent_inspector_background_processes_list_and_manual_stop() {
         default_model: Some("gpt-4.1-mini".to_string()),
         temp_root_dir: tmp.path().join("daemon_tmp"),
         extensions_dir: chatroom_wasm_path().parent().unwrap().to_path_buf(),
+        strict_extensions_dir: false,
         allowed_workspace_dirs: allowed_dirs,
         labels: BTreeMap::new(),
+        taints: vec![],
         auto_discover_models: false,
         use_cluster_models: true,
         models,
@@ -3125,6 +3136,7 @@ async fn test_agent_inspector_background_processes_list_and_manual_stop() {
         }],
         interceptors: vec![],
         default_permissions: PermissionPolicyLayer::default(),
+        parallel: Default::default(),
     };
     let daemon =
         AgentDaemon::new(daemon_cfg).with_model_backend(Arc::new(BgInspectorModelBackend {
@@ -3344,7 +3356,7 @@ impl ModelBackend for DenyMessageModelBackend {
                 vec![Item::FunctionCall {
                     id: Some("fc_read_ext".into()),
                     call_id: "call_read_ext".into(),
-                    name: "read_file".into(),
+                    name: "read".into(),
                     arguments: json!({
                         "path": self.target_path,
                     })
@@ -3436,8 +3448,10 @@ async fn test_approve_permission_deny_with_optional_message_e2e() {
         default_model: Some("gpt-4.1-mini".to_string()),
         temp_root_dir: tmp.path().join("daemon_tmp"),
         extensions_dir: chatroom_wasm_path().parent().unwrap().to_path_buf(),
+        strict_extensions_dir: false,
         allowed_workspace_dirs: allowed_dirs,
         labels: BTreeMap::new(),
+        taints: vec![],
         auto_discover_models: false,
         use_cluster_models: true,
         models,
@@ -3451,6 +3465,7 @@ async fn test_approve_permission_deny_with_optional_message_e2e() {
         }],
         interceptors: vec![],
         default_permissions: PermissionPolicyLayer::default(),
+        parallel: Default::default(),
     };
     let daemon =
         AgentDaemon::new(daemon_cfg).with_model_backend(Arc::new(DenyMessageModelBackend {
@@ -3872,14 +3887,17 @@ async fn test_agent_to_agent_speak_delivery_mode_pending_and_realtime_e2e() {
         default_model: Some("gpt-4.1-mini".to_string()),
         temp_root_dir: tmp.path().join("daemon_tmp"),
         extensions_dir: chatroom_wasm_path().parent().unwrap().to_path_buf(),
+        strict_extensions_dir: false,
         allowed_workspace_dirs: allowed_dirs,
         labels: BTreeMap::new(),
+        taints: vec![],
         auto_discover_models: false,
         use_cluster_models: true,
         models,
         extensions: vec![],
         interceptors: vec![],
         default_permissions: PermissionPolicyLayer::default(),
+        parallel: Default::default(),
     };
     let daemon =
         AgentDaemon::new(daemon_cfg).with_model_backend(Arc::new(AgentDeliveryModeBackend {
@@ -4361,14 +4379,17 @@ async fn test_decoupled_multi_room_lock_free_switch_permissions_and_pagination_e
         default_model: Some("gpt-4.1-mini".to_string()),
         temp_root_dir: tmp_dir.path().join("daemon-tmp"),
         extensions_dir: chatroom_wasm_path().parent().unwrap().to_path_buf(),
+        strict_extensions_dir: false,
         allowed_workspace_dirs: allowed_dirs,
         labels: BTreeMap::new(),
+        taints: vec![],
         auto_discover_models: false,
         use_cluster_models: true,
         models,
         extensions: vec![],
         interceptors: vec![],
         default_permissions: PermissionPolicyLayer::default(),
+        parallel: Default::default(),
     };
 
     let daemon = AgentDaemon::new(daemon_cfg).with_model_backend(backend);
@@ -5227,14 +5248,17 @@ async fn test_free_agent_create_private_room_e2e() {
         default_model: Some("gpt-4.1-mini".to_string()),
         temp_root_dir: tmp_dir.path().join("daemon-tmp"),
         extensions_dir: chatroom_wasm_path().parent().unwrap().to_path_buf(),
+        strict_extensions_dir: false,
         allowed_workspace_dirs: allowed_dirs,
         labels: BTreeMap::new(),
+        taints: vec![],
         auto_discover_models: false,
         use_cluster_models: true,
         models,
         extensions: vec![],
         interceptors: vec![],
         default_permissions: PermissionPolicyLayer::default(),
+        parallel: Default::default(),
     };
 
     let daemon = AgentDaemon::new(daemon_cfg).with_model_backend(backend);
@@ -5628,14 +5652,17 @@ async fn test_room_pending_pool_withdraw_human_and_unconsumed_only_e2e() {
         default_model: Some("gpt-4.1-mini".to_string()),
         temp_root_dir: tmp_dir.path().join("daemon-tmp"),
         extensions_dir: chatroom_wasm.parent().unwrap().to_path_buf(),
+        strict_extensions_dir: false,
         allowed_workspace_dirs: allowed_dirs,
         labels: BTreeMap::new(),
+        taints: vec![],
         auto_discover_models: false,
         use_cluster_models: true,
         models,
         extensions: vec![],
         interceptors: vec![],
         default_permissions: PermissionPolicyLayer::default(),
+        parallel: Default::default(),
     };
 
     let daemon = AgentDaemon::new(daemon_cfg).with_model_backend(backend);
@@ -6162,8 +6189,10 @@ async fn test_free_state_blocks_during_silent_peek_and_background_processes_and_
         default_model: Some("gpt-4.1-mini".to_string()),
         temp_root_dir: tmp.path().join("daemon_tmp"),
         extensions_dir: chatroom_wasm_path().parent().unwrap().to_path_buf(),
+        strict_extensions_dir: false,
         allowed_workspace_dirs: allowed_dirs,
         labels: BTreeMap::new(),
+        taints: vec![],
         auto_discover_models: false,
         use_cluster_models: true,
         models,
@@ -6177,6 +6206,7 @@ async fn test_free_state_blocks_during_silent_peek_and_background_processes_and_
         }],
         interceptors: vec![],
         default_permissions: PermissionPolicyLayer::default(),
+        parallel: Default::default(),
     };
     let daemon =
         AgentDaemon::new(daemon_cfg).with_model_backend(Arc::new(FreeStateRegressionBackend {
