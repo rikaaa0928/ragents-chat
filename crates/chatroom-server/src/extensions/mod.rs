@@ -1,10 +1,13 @@
+pub mod browser_bridge;
 pub mod token_acl;
 pub mod workspace_fs;
 
 use crate::coordinator::RoomCoordinator;
 use crate::types::{Room, RoomAgent};
+use axum::extract::ws::WebSocketUpgrade;
 use axum::http::{Method, StatusCode};
 use axum::response::Response;
+use browser_bridge::BrowserBridgeExtension;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -167,6 +170,7 @@ pub struct ChatExtensionHost {
     pub auth_required: bool,
     pub token_acl: Arc<TokenAclExtension>,
     pub workspace_fs: Arc<WorkspaceFsExtension>,
+    pub browser_bridge: Arc<BrowserBridgeExtension>,
 }
 
 impl ChatExtensionHost {
@@ -181,11 +185,13 @@ impl ChatExtensionHost {
             &seed_token,
         ));
         let workspace_fs = Arc::new(WorkspaceFsExtension::new(coordinator.clone()));
+        let browser_bridge = Arc::new(BrowserBridgeExtension::new(coordinator.clone()));
         Self {
             coordinator,
             auth_required,
             token_acl,
             workspace_fs,
+            browser_bridge,
         }
     }
 
@@ -206,6 +212,7 @@ impl ChatExtensionHost {
         let mut contributions = Vec::new();
         contributions.extend(self.token_acl.ui_contributions());
         contributions.extend(self.workspace_fs.ui_contributions());
+        contributions.extend(self.browser_bridge.ui_contributions());
         ExtensionManifestResponse {
             auth_required: self.auth_required,
             auth_mode: if self.auth_required {
@@ -215,6 +222,28 @@ impl ChatExtensionHost {
             },
             auth_plugin_id: Some("token_acl".to_string()),
             contributions,
+        }
+    }
+
+    pub async fn dispatch_ws(
+        &self,
+        plugin_id: &str,
+        subpath: &str,
+        query: &HashMap<String, String>,
+        headers: &axum::http::HeaderMap,
+        _principal: Option<&ChatPrincipal>,
+        ws: WebSocketUpgrade,
+    ) -> Result<Response, (StatusCode, String)> {
+        match plugin_id {
+            "browser_bridge" => {
+                self.browser_bridge
+                    .handle_ws(subpath, query, headers, ws)
+                    .await
+            }
+            other => Err((
+                StatusCode::NOT_FOUND,
+                format!("extension '{other}' does not support WebSocket upgrades"),
+            )),
         }
     }
 
@@ -234,19 +263,20 @@ impl ChatExtensionHost {
                     .await
                     .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
                 self.token_acl
-                    .handle_http(
-                        &self.coordinator,
-                        method,
-                        subpath,
-                        query,
-                        principal,
-                        bytes,
-                    )
+                    .handle_http(&self.coordinator, method, subpath, query, principal, bytes)
                     .await
             }
             "workspace_fs" => {
                 self.workspace_fs
                     .handle_http(method, subpath, query, headers, principal, body)
+                    .await
+            }
+            "browser_bridge" => {
+                let bytes = axum::body::to_bytes(body, 8 * 1024 * 1024)
+                    .await
+                    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+                self.browser_bridge
+                    .handle_http(method, subpath, query, headers, principal, bytes)
                     .await
             }
             other => Err((

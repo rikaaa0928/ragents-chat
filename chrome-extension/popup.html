@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ragents-chat Browser Bridge</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div id="app" class="app">
+    <header class="header">
+      <div class="title-row">
+        <span class="logo">🌐</span>
+        <div>
+          <div class="title">ragents-chat Browser</div>
+          <div id="sub-status" class="subtitle">未配对</div>
+        </div>
+      </div>
+      <span id="status-dot" class="dot dot-off"></span>
+    </header>
+
+    <!-- Unpaired Section -->
+    <section id="pair-view" class="card hidden">
+      <label class="label">快捷粘贴配置 JSON（Web UI 一键复制的内容）</label>
+      <textarea id="paste-json" rows="2" placeholder='{"server_url":"https://...","code":"XXXX-XXXX"}'></textarea>
+
+      <div class="divider">或手动填写</div>
+
+      <label class="label">ragents-chat 服务地址</label>
+      <input id="server-url" type="url" placeholder="https://ragents-chat.ip.rikaaa0928.moe" />
+
+      <label class="label">一次性配对码</label>
+      <input id="pair-code" type="text" placeholder="XXXX-XXXX" />
+
+      <label class="label">本机设备名称</label>
+      <input id="device-name" type="text" value="Chrome Browser" />
+
+      <div id="pair-error" class="error hidden"></div>
+      <button id="pair-btn" class="btn btn-primary" type="button">配对并连接</button>
+    </section>
+
+    <!-- Connected Section -->
+    <section id="main-view" class="hidden stack">
+      <div class="card stack-sm">
+        <div class="row-between">
+          <div>
+            <div id="dev-name-label" class="strong">Chrome Browser</div>
+            <div id="dev-id-label" class="mono muted"></div>
+          </div>
+          <button id="reconnect-btn" class="btn btn-ghost btn-sm" type="button">重连</button>
+        </div>
+        <div id="conn-error" class="error hidden"></div>
+        <div class="row-gap">
+          <button id="pause-btn" class="btn btn-warn flex-1" type="button">⏸ 暂停接管</button>
+          <button id="unpair-btn" class="btn btn-danger-outline" type="button">解绑</button>
+        </div>
+      </div>
+
+      <div class="card stack-sm">
+        <div class="section-title">执行内核与本地安全策略</div>
+
+        <label class="label">执行模式</label>
+        <select id="engine-mode">
+          <option value="dom">轻量 DOM 模式（无顶部调试横幅，推荐）</option>
+          <option value="cdp">CDP 调试器模式（真实硬件点击 + 整页截图）</option>
+        </select>
+
+        <label class="label">域名访问控制</label>
+        <select id="policy-mode">
+          <option value="blacklist">允许常规网站（拦截黑名单域名）</option>
+          <option value="whitelist">仅允许白名单域名（高安全）</option>
+        </select>
+
+        <label id="domain-list-label" class="label">黑名单域名（每行一条，支持 *.example.com）</label>
+        <textarea id="domain-list" rows="3"></textarea>
+
+        <label class="check-row">
+          <input id="allow-localhost" type="checkbox" />
+          <span>允许访问 localhost / 127.0.0.1（本地开发调试）</span>
+        </label>
+
+        <label class="check-row">
+          <input id="allow-eval" type="checkbox" />
+          <span>允许 Agent 执行页面 JS (browser_eval)</span>
+        </label>
+
+        <button id="save-policy-btn" class="btn btn-secondary" type="button">保存本地策略</button>
+      </div>
+
+      <div class="card stack-sm">
+        <div class="section-title">最近操作记录</div>
+        <div id="logs-list" class="logs"></div>
+      </div>
+    </section>
+  </div>
+  <script src="popup.js" type="module"></script>
+</body>
+</html>

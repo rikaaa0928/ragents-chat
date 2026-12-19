@@ -1,5 +1,5 @@
-use clap::Parser;
 use chatroom_server::{serve_chat_tcp, ChatServerState, ChatroomStore, RoomCoordinator};
+use clap::Parser;
 use ragents_client::RagentsClient;
 use ragents_protocol::ExtensionSpec;
 use std::path::PathBuf;
@@ -10,7 +10,10 @@ use tokio_util::sync::CancellationToken;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[derive(Debug, Parser)]
-#[command(name = "ragents-chat", about = "Multi-Agent AI Chatroom Server & Web UI powered by ragents")]
+#[command(
+    name = "ragents-chat",
+    about = "Multi-Agent AI Chatroom Server & Web UI powered by ragents"
+)]
 struct Cli {
     /// Listen address for the Chatroom HTTP & Web UI server
     #[arg(long, default_value = "127.0.0.1:8090")]
@@ -29,7 +32,11 @@ struct Cli {
     auth_token: Option<String>,
 
     /// Upstream `ragents-apiserver` URL
-    #[arg(long, env = "RAGENTS_SERVER_URL", default_value = "http://127.0.0.1:8080")]
+    #[arg(
+        long,
+        env = "RAGENTS_SERVER_URL",
+        default_value = "http://127.0.0.1:8080"
+    )]
     ragents_url: String,
 
     /// Auth token for upstream `ragents-apiserver`
@@ -125,6 +132,14 @@ async fn main() -> anyhow::Result<()> {
             allowed_dirs: vec![],
             filter_env: vec![],
         },
+        ExtensionSpec {
+            name: "browser".to_string(),
+            path: String::new(),
+            enabled: true,
+            config: serde_json::json!({}),
+            allowed_dirs: vec![],
+            filter_env: vec!["RAGENTS_CHAT_AUTH_TOKEN".to_string()],
+        },
     ];
 
     let store = ChatroomStore::open(&cli.db, &default_model, default_extensions.clone())?;
@@ -145,7 +160,10 @@ async fn main() -> anyhow::Result<()> {
 
     let cancel = CancellationToken::new();
     let bound = serve_chat_tcp(listener, state, cancel.clone()).await?;
-    println!("ragents-chat listening on http://{bound} (upstream ragents: {})", cli.ragents_url);
+    println!(
+        "ragents-chat listening on http://{bound} (upstream ragents: {})",
+        cli.ragents_url
+    );
 
     tokio::signal::ctrl_c().await?;
     cancel.cancel();

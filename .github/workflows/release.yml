@@ -53,22 +53,29 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: wasm32-wasip2
-          workspaces: extensions/chatroom
+          workspaces: |
+            extensions/chatroom
+            extensions/browser
+            extensions/browser_interceptor
 
-      - name: Build chatroom WASM & package bundles
+      - name: Build chatroom & browser WASM & package bundles
         run: |
           ./scripts/build-chatroom-wasm.sh
           mkdir -p dist wasm-stage
           cp extensions/chatroom/target/wasm32-wasip2/release/ragent_chatroom_extension.wasm bundle/wasm/
-          cp extensions/chatroom/target/wasm32-wasip2/release/ragent_chatroom_extension.wasm wasm-stage/
+          cp extensions/browser/target/wasm32-wasip2/release/ragent_browser_extension.wasm bundle/wasm/
+          cp extensions/browser_interceptor/target/wasm32-wasip2/release/ragent_browser_interceptor.wasm bundle/wasm/
+          cp bundle/wasm/*.wasm wasm-stage/
           chmod 0644 wasm-stage/*.wasm bundle/wasm/*.wasm
 
           tar -czf dist/ragents-chat-wasm.tar.gz -C wasm-stage .
           tar -czf dist/ragents-chat-bundle.tar.gz -C bundle .
+          (cd chrome-extension && zip -r ../dist/ragents-chat-chrome-extension.zip .)
           (
             cd dist
             sha256sum ragents-chat-wasm.tar.gz > ragents-chat-wasm.tar.gz.sha256
             sha256sum ragents-chat-bundle.tar.gz > ragents-chat-bundle.tar.gz.sha256
+            sha256sum ragents-chat-chrome-extension.zip > ragents-chat-chrome-extension.zip.sha256
           )
 
       - name: Upload WASM & bundle artifacts

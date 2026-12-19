@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "ragents-chat Browser Bridge",
+  "version": "0.1.0",
+  "description": "Allow ragents-chat AI agents to safely inspect and operate your Chrome tabs under local security controls.",
+  "permissions": [
+    "tabs",
+    "scripting",
+    "storage",
+    "alarms",
+    "debugger"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "ragents-chat Browser Bridge"
+  }
+}

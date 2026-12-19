@@ -5,6 +5,8 @@ members = [
 ]
 exclude = [
     "extensions/chatroom",
+    "extensions/browser",
+    "extensions/browser_interceptor",
 ]
 
 [workspace.package]

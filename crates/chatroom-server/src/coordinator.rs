@@ -1948,6 +1948,17 @@ impl RoomCoordinator {
                 ext_changed = true;
             }
         }
+        if !ag.is_manager()
+            && self.apply_browser_extension_spec(
+                &mut exts,
+                &room.room_id,
+                &ag.agent_id,
+                &ag.name,
+                &ag.agent_secret_token,
+            )
+        {
+            ext_changed = true;
+        }
         if sess.spec.extra_tmp_dirs != extra_tmp || ext_changed {
             let _ = self
                 .ragents_client
@@ -2912,6 +2923,130 @@ impl RoomCoordinator {
         })
     }
 
+    fn build_browser_extension_config(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+        agent_name: &str,
+        agent_token: &str,
+    ) -> serde_json::Value {
+        let base = self.callback_base_url.trim_end_matches('/');
+        let bridge_url = format!("{base}/api/v1/ext/browser_bridge/agent/exec");
+        let bindings = self
+            .store
+            .list_room_browser_bindings(room_id)
+            .unwrap_or_default();
+        let attached_browsers: Vec<serde_json::Value> = bindings
+            .into_iter()
+            .filter(|b| {
+                b.mode == "active"
+                    && (b.allowed_agent_ids.is_empty()
+                        || b.allowed_agent_ids.iter().any(|id| id == agent_id))
+            })
+            .map(|b| {
+                serde_json::json!({
+                    "browser_id": b.browser_id,
+                    "device_name": b.device_name,
+                    "driver_type": b.driver_type,
+                    "owner_user_id": b.owner_user_id,
+                    "owner_display_name": b.owner_display_name,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "bridge_url": bridge_url,
+            "room_id": room_id,
+            "agent_id": agent_id,
+            "agent_name": agent_name,
+            "agent_token": agent_token,
+            "browser_attached": !attached_browsers.is_empty(),
+            "attached_browsers": attached_browsers,
+        })
+    }
+
+    fn apply_browser_extension_spec(
+        &self,
+        extensions: &mut Vec<ExtensionSpec>,
+        room_id: &str,
+        agent_id: &str,
+        agent_name: &str,
+        agent_token: &str,
+    ) -> bool {
+        let desired_cfg =
+            self.build_browser_extension_config(room_id, agent_id, agent_name, agent_token);
+        if let Some(ext) = extensions.iter_mut().find(|e| e.name == "browser") {
+            let mut changed = false;
+            if !ext.enabled {
+                ext.enabled = true;
+                changed = true;
+            }
+            if !ext.path.is_empty() {
+                ext.path = String::new();
+                changed = true;
+            }
+            if ext.config != desired_cfg {
+                ext.config = desired_cfg;
+                changed = true;
+            }
+            if !ext
+                .filter_env
+                .iter()
+                .any(|v| v == "RAGENTS_CHAT_AUTH_TOKEN")
+            {
+                ext.filter_env.push("RAGENTS_CHAT_AUTH_TOKEN".to_string());
+                changed = true;
+            }
+            return changed;
+        }
+        extensions.push(ExtensionSpec {
+            name: "browser".to_string(),
+            path: String::new(),
+            enabled: true,
+            config: desired_cfg,
+            allowed_dirs: vec![],
+            filter_env: vec!["RAGENTS_CHAT_AUTH_TOKEN".to_string()],
+        });
+        true
+    }
+
+    pub async fn sync_room_browser_context(&self, room_id: &str) {
+        let Ok(agents) = self.store.list_room_agents(room_id) else {
+            return;
+        };
+        let targets: Vec<RoomAgent> = agents
+            .into_iter()
+            .filter(|a| !a.is_manager() && a.active_room_id.as_deref() == Some(room_id))
+            .collect();
+        let futs = targets.into_iter().map(|agent| {
+            let client = self.ragents_client.clone();
+            let room_id = room_id.to_string();
+            async move {
+                let Ok(Some(sess)) = client.get_session(&agent.active_session_id).await else {
+                    return;
+                };
+                let mut exts = sess.spec.extensions.clone();
+                if self.apply_browser_extension_spec(
+                    &mut exts,
+                    &room_id,
+                    &agent.agent_id,
+                    &agent.name,
+                    &agent.agent_secret_token,
+                ) {
+                    let _ = client
+                        .patch_session(
+                            &agent.active_session_id,
+                            PatchSessionSpecRequest {
+                                extensions: Some(exts),
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                }
+            }
+        });
+        futures::future::join_all(futs).await;
+    }
+
     pub async fn sync_agent_chatroom_context(&self, agent_id: &str) {
         let Ok(Some(agent)) = self.store.get_agent(agent_id) else {
             return;
@@ -2941,6 +3076,17 @@ impl RoomCoordinator {
                 ext.config = desired_cfg.clone();
                 changed = true;
             }
+        }
+        if !agent.is_manager()
+            && self.apply_browser_extension_spec(
+                &mut exts,
+                &room.room_id,
+                &agent.agent_id,
+                &agent.name,
+                &agent.agent_secret_token,
+            )
+        {
+            changed = true;
         }
         if changed {
             let _ = self
@@ -3347,10 +3493,17 @@ impl RoomCoordinator {
 
         let updated_room_snapshot = self.store.get_room(room_id)?.unwrap_or(room);
         let mut extensions = mgr.default_extensions;
-        extensions.retain(|e| e.name != "chatroom");
+        extensions.retain(|e| e.name != "chatroom" && e.name != "browser");
         for ext in &mut extensions {
             ext.path = String::new();
         }
+        self.apply_browser_extension_spec(
+            &mut extensions,
+            &updated_room_snapshot.room_id,
+            &agent_id,
+            &clean_name,
+            &agent_secret_token,
+        );
 
         let base = self.callback_base_url.trim_end_matches('/');
         let callback_url = format!("{base}/api/v1/internal/agent-speak");
@@ -4266,10 +4419,17 @@ impl RoomCoordinator {
             .as_ref()
             .map(|s| s.spec.extensions.clone())
             .unwrap_or_else(|| mgr.default_extensions.clone());
-        base_extensions.retain(|e| e.name != "chatroom");
+        base_extensions.retain(|e| e.name != "chatroom" && e.name != "browser");
         for ext in &mut base_extensions {
             ext.path = String::new();
         }
+        self.apply_browser_extension_spec(
+            &mut base_extensions,
+            &target_room.room_id,
+            &agent.agent_id,
+            &agent.name,
+            &agent.agent_secret_token,
+        );
         if !base_extensions.iter().any(|e| e.name == "session_history") {
             base_extensions.push(ExtensionSpec {
                 name: "session_history".to_string(),

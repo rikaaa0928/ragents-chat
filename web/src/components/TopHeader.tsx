@@ -438,7 +438,11 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
                     className="h-7 px-1.5 sm:px-2 rounded-[9px] text-xs font-medium flex items-center gap-1 transition-all cursor-pointer whitespace-nowrap text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                     title={`打开 ${contrib.title}`}
                   >
-                    <FolderOpen className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                    {contrib.icon === 'Globe' ? (
+                      <Globe className="w-3.5 h-3.5 text-sky-500 shrink-0" />
+                    ) : (
+                      <FolderOpen className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                    )}
                     <span className="hidden lg:inline">{contrib.title}</span>
                   </button>
                 );

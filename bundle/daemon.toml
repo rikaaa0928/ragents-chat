@@ -61,6 +61,21 @@ name = "permissions"
 enabled = true
 config = {}
 
+[[extensions]]
+name = "browser"
+enabled = true
+config = {}
+
+# 可选：放行 browser WASM 扩展直连 chatroom-server browser_bridge 网关（无需对其他插件放宽 http_hosts）
+# [[interceptors]]
+# id = "browser_interceptor"
+# driver = "wasm"
+# path = "/etc/ragents/wasm/ragent_browser_interceptor.wasm"
+# hooks = ["evaluate_permission"]
+# priority = 50
+# fail_policy = "fail_closed"
+# config = { allowed_hosts = ["ragents-chat.ip.rikaaa0928.moe"], allowed_path_prefixes = ["/api/v1/ext/browser_bridge/agent/"] }
+
 [default_permissions.file_read]
 allow = ["."]
 default = "ask"

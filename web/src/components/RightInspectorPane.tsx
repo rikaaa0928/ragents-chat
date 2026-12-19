@@ -42,6 +42,7 @@ import {
   RefreshCw,
   Code2,
   FolderOpen,
+  Globe,
   Layers,
 } from 'lucide-react';
 import { MarkdownRenderer } from './MarkdownRenderer';
@@ -1373,7 +1374,11 @@ export const RightInspectorPane: React.FC<RightInspectorPaneProps> = React.memo(
                     : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                 }`}
               >
-                <FolderOpen className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                {contrib.icon === 'Globe' ? (
+                  <Globe className="w-3.5 h-3.5 text-sky-500 shrink-0" />
+                ) : (
+                  <FolderOpen className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                )}
                 <span>{contrib.title}</span>
               </button>
             );

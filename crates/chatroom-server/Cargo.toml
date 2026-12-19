@@ -26,6 +26,7 @@ chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1.11", features = ["v4", "v7", "serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 rand = "0.8"
+sha2 = "0.10"
 base64 = "0.22"
 mimalloc = "0.1"
 
@@ -36,3 +37,4 @@ ragents-core = { git = "https://github.com/rikaaa0928/ragents.git", branch = "ma
 async-trait = "0.1"
 tempfile = "3.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio-tungstenite = "0.29"

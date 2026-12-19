@@ -5,7 +5,7 @@ use crate::schedule::*;
 use crate::types::*;
 use axum::{
     body::Bytes,
-    extract::{Path, Query, State},
+    extract::{ws::WebSocketUpgrade, Path, Query, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{
         sse::{Event as SseEvent, KeepAlive, Sse},
@@ -479,13 +479,38 @@ async fn handle_extensions_manifest(
 
 async fn handle_extension_gateway(
     State(state): State<ChatServerState>,
-    method: Method,
-    headers: HeaderMap,
     Path((plugin_id, subpath)): Path<(String, String)>,
     Query(query): Query<HashMap<String, String>>,
-    body: axum::body::Body,
+    req: axum::extract::Request,
 ) -> Result<Response, ChatApiError> {
+    use axum::extract::FromRequestParts;
+    let (mut parts, body) = req.into_parts();
+    let method = parts.method.clone();
+    let headers = parts.headers.clone();
     let principal = verify_user_auth(&state, &headers).ok();
+    if method == Method::GET
+        && headers
+            .get(header::UPGRADE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+    {
+        let ws_upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &state)
+            .await
+            .map_err(|rej| ChatApiError::Http(StatusCode::BAD_REQUEST, rej.to_string()))?;
+        return state
+            .extensions
+            .dispatch_ws(
+                &plugin_id,
+                &subpath,
+                &query,
+                &headers,
+                principal.as_ref(),
+                ws_upgrade,
+            )
+            .await
+            .map_err(|(code, msg)| ChatApiError::Http(code, msg));
+    }
+
     let mut resp = state
         .extensions
         .dispatch_http(
