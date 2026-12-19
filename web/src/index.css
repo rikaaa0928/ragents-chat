@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@source "../../crates/chatroom-server/src/extensions/*_ui.js";
 
 :root {
   --bg-sidebar: #f7f7f8;

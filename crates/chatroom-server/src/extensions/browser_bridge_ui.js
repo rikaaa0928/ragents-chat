@@ -21,6 +21,16 @@ export async function mount(container, ctx) {
   let selectedAllowedAgents = null;
 
   container.innerHTML = `
+    <style>
+      .brw-btn-sky { background-color: #0284c7; color: #ffffff; }
+      .brw-btn-sky:hover { background-color: #0ea5e9; }
+      .brw-pair-card { background-color: rgba(14, 165, 233, 0.10); border: 1px solid rgba(14, 165, 233, 0.30); }
+      .brw-scope-active { background-color: rgba(14, 165, 233, 0.15); border-color: rgba(14, 165, 233, 0.45); color: #0284c7; font-weight: 600; }
+      [data-theme="dark"] .brw-scope-active { color: #38bdf8; }
+      .brw-dot-offline { background-color: #94a3b8; }
+      .brw-danger-btn:hover { background-color: rgba(244, 63, 94, 0.10); }
+      .brw-audit-scroll { max-height: 18rem; }
+    </style>
     <div class="flex flex-col h-full text-xs text-[var(--text-primary)] select-text">
       ${
         ctx.embedded
@@ -249,7 +259,7 @@ export async function mount(container, ctx) {
               <div class="flex items-center gap-2 min-w-0">
                 <span class="w-2 h-2 rounded-full shrink-0 ${
                   !myBinding.online
-                    ? 'bg-slate-400'
+                    ? 'brw-dot-offline'
                     : myBinding.mode === 'paused' || myBinding.paused
                     ? 'bg-amber-500'
                     : 'bg-emerald-500'
@@ -297,7 +307,7 @@ export async function mount(container, ctx) {
               <div class="flex flex-wrap gap-1.5">
                 <button type="button" data-scope-all="1" class="px-2 py-1 rounded-md text-[10.5px] border cursor-pointer ${
                   currentAllowed.length === 0
-                    ? 'bg-sky-500/15 border-sky-500/40 text-sky-600 dark:text-sky-400 font-semibold'
+                    ? 'brw-scope-active'
                     : 'border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
                 }">
                   全部成员
@@ -309,7 +319,7 @@ export async function mount(container, ctx) {
                       a.agent_id
                     )}" class="px-2 py-1 rounded-md text-[10.5px] border cursor-pointer ${
                       checked
-                        ? 'bg-sky-500/15 border-sky-500/40 text-sky-600 dark:text-sky-400 font-semibold'
+                        ? 'brw-scope-active'
                         : 'border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
                     }">@${escapeHtml(a.name)}</button>`;
                   })
@@ -328,7 +338,7 @@ export async function mount(container, ctx) {
                       ▶ 恢复接管
                     </button>`
               }
-              <button id="brw-unbind-btn" type="button" class="py-1.5 px-2.5 rounded-lg border border-rose-500/30 text-rose-500 hover:bg-rose-500/10 font-medium cursor-pointer">
+              <button id="brw-unbind-btn" type="button" class="brw-danger-btn py-1.5 px-2.5 rounded-lg border border-rose-500/30 text-rose-500 font-medium cursor-pointer">
                 解绑
               </button>
             </div>
@@ -363,7 +373,7 @@ export async function mount(container, ctx) {
       <section class="rounded-xl bg-[var(--bg-main)] border border-[var(--border-subtle)] p-3 space-y-2.5">
         <div class="flex items-center justify-between gap-2">
           <span class="font-semibold text-[12px]">配对 Chrome 扩展</span>
-          <button id="brw-gen-code-btn" type="button" class="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold text-[11px] cursor-pointer ${
+          <button id="brw-gen-code-btn" type="button" class="brw-btn-sky px-2.5 py-1 rounded-lg font-semibold text-[11px] cursor-pointer ${
             busy ? 'opacity-60 pointer-events-none' : ''
           }">
             ${pairingInfo ? '重新生成' : '+ 生成配对码'}
@@ -372,7 +382,7 @@ export async function mount(container, ctx) {
 
         ${
           pairingInfo
-            ? `<div class="p-2.5 rounded-lg bg-sky-500/10 border border-sky-500/30 space-y-2">
+            ? `<div class="brw-pair-card p-2.5 rounded-lg space-y-2">
                 <div class="flex items-center justify-between">
                   <span class="text-[10.5px] text-[var(--text-secondary)]">一次性配对码（配对后自动挂载到当前房间）</span>
                   <span id="brw-pair-ttl" class="font-mono-code text-[10.5px] text-sky-600 dark:text-sky-400">${pairTtlLeft}s</span>
@@ -381,7 +391,7 @@ export async function mount(container, ctx) {
                   <code class="font-mono-code text-sm font-bold tracking-wider text-[var(--text-primary)]">${escapeHtml(
                     pairingInfo.code
                   )}</code>
-                  <button id="brw-copy-bundle-btn" type="button" class="px-2 py-0.5 rounded bg-sky-600 hover:bg-sky-500 text-white text-[10.5px] font-medium cursor-pointer">
+                  <button id="brw-copy-bundle-btn" type="button" class="brw-btn-sky px-2 py-0.5 rounded text-[10.5px] font-medium cursor-pointer">
                     复制配置 JSON
                   </button>
                 </div>
@@ -412,7 +422,7 @@ export async function mount(container, ctx) {
                       <div class="min-w-0 space-y-0.5">
                         <div class="flex items-center gap-1.5">
                           <span class="w-1.5 h-1.5 rounded-full shrink-0 ${
-                            d.online ? (d.paused ? 'bg-amber-500' : 'bg-emerald-500') : 'bg-slate-400'
+                            d.online ? (d.paused ? 'bg-amber-500' : 'bg-emerald-500') : 'brw-dot-offline'
                           }"></span>
                           <span class="font-medium truncate">${escapeHtml(d.device_name)}</span>
                           <span class="text-[10px] font-mono-code text-[var(--text-muted)]">${
@@ -433,7 +443,7 @@ export async function mount(container, ctx) {
                         }
                         <button type="button" data-delete-device="${escapeHtml(
                           d.browser_id
-                        )}" class="px-1.5 py-1 rounded-md text-rose-500 hover:bg-rose-500/10 text-[10.5px] cursor-pointer" title="吊销设备">🗑</button>
+                        )}" class="brw-danger-btn px-1.5 py-1 rounded-md text-rose-500 text-[10.5px] cursor-pointer" title="吊销设备">🗑</button>
                       </div>
                     </div>`;
                   })
@@ -448,7 +458,7 @@ export async function mount(container, ctx) {
         ${
           state.audit_logs.length === 0
             ? `<div class="text-[11px] text-[var(--text-muted)]">尚无 Agent 浏览器操作记录</div>`
-            : `<div class="space-y-1.5 max-h-72 overflow-y-auto pr-0.5">
+            : `<div class="brw-audit-scroll space-y-1.5 overflow-y-auto pr-0.5">
                 ${state.audit_logs
                   .map(
                     (log) => `
