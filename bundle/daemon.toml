@@ -2,6 +2,7 @@ node_id = "node-docker-01"
 server_url = "http://ragents-apiserver:8080"
 executor_mode = "subprocess"
 max_concurrent_runners = 8
+max_tool_calls_per_turn = 10
 default_system_prompt = "You are a helpful AI assistant running inside the ragents container cluster."
 # 集群模型与 Provider 凭据由 ragents-apiserver 集中管理并通过 DaemonTunnel 下发（默认 use_cluster_models = true）
 use_cluster_models = true
