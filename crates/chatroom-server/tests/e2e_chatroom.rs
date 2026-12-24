@@ -8011,7 +8011,7 @@ async fn test_publish_ext_registry_ragent_ext_toml_and_manager_tool_isolation_e2
                     &store,
                     InstallClusterExtensionRequest {
                         id: CanonicalExtensionId::parse(ext_name).unwrap(),
-                        version_req: Some("0.1.0".to_string()),
+                        version_req: Some("0.x".to_string()),
                         wasm_url: None,
                         mirrors: vec![],
                         sha256: None,

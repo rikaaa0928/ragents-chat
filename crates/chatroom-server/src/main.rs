@@ -94,7 +94,7 @@ async fn main() -> anyhow::Result<()> {
             enabled: Some(true),
             config_patch: Some(serde_json::json!({
                 "enabled": true,
-                "trigger_tokens": 400000,
+                "trigger_tokens": 510000,
                 "keep_recent_tokens": 64000
             })),
         },

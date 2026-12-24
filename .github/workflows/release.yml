@@ -84,26 +84,19 @@ jobs:
           name: ragents-chat-bundle
           path: dist/*
 
-  build-binaries:
+  build-linux:
     name: Build (${{ matrix.archive }})
     needs: [build-web-and-wasm]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
+          - target: x86_64-unknown-linux-musl
             archive: ragents-chat-linux-x86_64-musl
-            use_zigbuild: true
-          - os: ubuntu-24.04
-            target: aarch64-unknown-linux-musl
+          - target: aarch64-unknown-linux-musl
             archive: ragents-chat-linux-aarch64-musl
-            use_zigbuild: true
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            archive: ragents-chat-darwin-aarch64
-            use_zigbuild: false
 
     steps:
       - name: Checkout repository
@@ -126,38 +119,24 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Setup Zig & cargo-zigbuild
-        if: matrix.use_zigbuild
         uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
 
       - name: Install cargo-zigbuild
-        if: matrix.use_zigbuild
         uses: taiki-e/install-action@cargo-zigbuild
 
       - name: Build static musl release binary
-        if: matrix.use_zigbuild
         run: |
           cargo zigbuild --release --target "${{ matrix.target }}" -p chatroom-server --bin ragents-chat
-
-      - name: Build native macOS release binary
-        if: ${{ !matrix.use_zigbuild }}
-        run: |
-          cargo build --release --target "${{ matrix.target }}" -p chatroom-server --bin ragents-chat
-          strip "target/${{ matrix.target }}/release/ragents-chat"
 
       - name: Package release archive
         run: |
           mkdir -p dist stage
           cp "target/${{ matrix.target }}/release/ragents-chat" stage/ragents-chat
           chmod 0755 stage/ragents-chat
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs -czf "dist/${{ matrix.archive }}.tar.gz" -C stage .
-            (cd dist && shasum -a 256 "${{ matrix.archive }}.tar.gz" > "${{ matrix.archive }}.tar.gz.sha256")
-          else
-            tar -czf "dist/${{ matrix.archive }}.tar.gz" -C stage .
-            (cd dist && sha256sum "${{ matrix.archive }}.tar.gz" > "${{ matrix.archive }}.tar.gz.sha256")
-          fi
+          tar -czf "dist/${{ matrix.archive }}.tar.gz" -C stage .
+          (cd dist && sha256sum "${{ matrix.archive }}.tar.gz" > "${{ matrix.archive }}.tar.gz.sha256")
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v4
@@ -165,9 +144,56 @@ jobs:
           name: ${{ matrix.archive }}
           path: dist/*
 
+  build-darwin:
+    name: Build (ragents-chat-darwin-aarch64)
+    needs: [build-web-and-wasm]
+    runs-on: macos-latest
+    timeout-minutes: 25
+    continue-on-error: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built Web UI
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: aarch64-apple-darwin
+
+      - name: Build native macOS release binary
+        run: |
+          cargo build --release --target aarch64-apple-darwin -p chatroom-server --bin ragents-chat
+          strip target/aarch64-apple-darwin/release/ragents-chat
+
+      - name: Package release archive
+        run: |
+          mkdir -p dist stage
+          cp target/aarch64-apple-darwin/release/ragents-chat stage/ragents-chat
+          chmod 0755 stage/ragents-chat
+          COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs -czf dist/ragents-chat-darwin-aarch64.tar.gz -C stage .
+          (cd dist && shasum -a 256 ragents-chat-darwin-aarch64.tar.gz > ragents-chat-darwin-aarch64.tar.gz.sha256)
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ragents-chat-darwin-aarch64
+          path: dist/*
+
   release:
     name: Publish GitHub Release
-    needs: [build-web-and-wasm, build-binaries]
+    needs: [build-web-and-wasm, build-linux, build-darwin]
+    if: ${{ always() && needs.build-web-and-wasm.result == 'success' && needs.build-linux.result == 'success' }}
     runs-on: ubuntu-24.04
 
     steps:

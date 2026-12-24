@@ -44,9 +44,9 @@ config = { include_workspace = true, include_global = false }
 
 [[extensions.install]]
 id = "compaction"
-version = "0.1.0"
+version = "0.1.1"
 enabled = true
-config = { enabled = true, trigger_tokens = 400000, keep_recent_tokens = 64000 }
+config = { enabled = true, trigger_tokens = 510000, keep_recent_tokens = 64000 }
 
 [[extensions.install]]
 id = "session_history"
