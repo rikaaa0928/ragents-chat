@@ -50,6 +50,7 @@ services:
     volumes:
       - ./bundle:/etc/ragents:ro
       - ./data/daemon-tmp:/tmp/ragents
+      - ./data/daemon-extensions:/var/lib/ragents/extensions
     restart: unless-stopped
 
   ragents-chat:

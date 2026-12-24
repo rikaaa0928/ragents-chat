@@ -4,10 +4,11 @@ executor_mode = "subprocess"
 max_concurrent_runners = 8
 max_tool_calls_per_turn = 10
 default_system_prompt = "You are a helpful AI assistant running inside the ragents container cluster."
-# 集群模型与 Provider 凭据由 ragents-apiserver 集中管理并通过 DaemonTunnel 下发（默认 use_cluster_models = true）
+# 集群模型、Provider 凭据及扩展仓库/安装声明均由 ragents-apiserver 集中下发
 use_cluster_models = true
 temp_root_dir = "/var/lib/ragents/tmp"
-extensions_dir = "/etc/ragents/wasm"
+extensions_dir = "/var/lib/ragents/extensions"
+max_cached_extension_versions = 3
 # 允许创建 Agent 工作目录 (workspace_path) 的父目录白名单（默认总是包含 /tmp）
 allowed_workspace_dirs = ["/tmp", "/var/lib/ragents/workspaces"]
 # 仅针对节点本地专属 `[models]` 自动探测 `/v1/models`（默认开启）
@@ -21,61 +22,6 @@ role = "worker"
 # [models."qwen3-local"]
 # base_url = "http://127.0.0.1:8000/v1"
 # api_key = "local-key"
-
-[[extensions]]
-name = "shell"
-enabled = true
-config = { default_timeout_seconds = 600, max_output_lines = 2000, max_output_bytes = 51200 }
-
-[[extensions]]
-name = "file_editor"
-enabled = true
-config = {}
-
-[[extensions]]
-name = "image_viewer"
-enabled = true
-config = {}
-
-[[extensions]]
-name = "agents_md"
-enabled = true
-config = {}
-
-[[extensions]]
-name = "skills"
-enabled = true
-config = { include_workspace = true, include_global = false }
-
-[[extensions]]
-name = "compaction"
-enabled = true
-config = { enabled = true, trigger_tokens = 400000, keep_recent_tokens = 64000 }
-
-[[extensions]]
-name = "session_history"
-enabled = true
-config = {}
-
-[[extensions]]
-name = "permissions"
-enabled = true
-config = {}
-
-[[extensions]]
-name = "browser"
-enabled = true
-config = {}
-
-# 可选：放行 browser WASM 扩展直连 chatroom-server browser_bridge 网关（无需对其他插件放宽 http_hosts）
-# [[interceptors]]
-# id = "browser_interceptor"
-# driver = "wasm"
-# path = "/etc/ragents/wasm/ragent_browser_interceptor.wasm"
-# hooks = ["evaluate_permission"]
-# priority = 50
-# fail_policy = "fail_closed"
-# config = { allowed_hosts = ["ragents-chat.ip.rikaaa0928.moe"], allowed_path_prefixes = ["/api/v1/ext/browser_bridge/agent/"] }
 
 [default_permissions.file_read]
 allow = ["."]

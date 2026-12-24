@@ -114,7 +114,7 @@ fn extract_url_path(raw_url: &str) -> &str {
 fn evaluate(cfg: &BrowserInterceptorConfig, input: &PermissionInterceptInput) -> Value {
     let ext_id = input.extension_id.as_deref().unwrap_or("");
     let ext_match = if cfg.extension_ids.is_empty() {
-        ext_id == "browser"
+        ext_id == "browser" || ext_id == "chatroom:browser"
     } else {
         cfg.extension_ids.iter().any(|x| x == ext_id)
     };

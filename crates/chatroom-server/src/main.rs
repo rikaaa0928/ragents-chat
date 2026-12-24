@@ -1,7 +1,7 @@
 use chatroom_server::{serve_chat_tcp, ChatServerState, ChatroomStore, RoomCoordinator};
 use clap::Parser;
 use ragents_client::RagentsClient;
-use ragents_protocol::ExtensionSpec;
+use ragents_protocol::{CanonicalExtensionId, SessionExtensionOverride};
 use std::path::PathBuf;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -64,81 +64,54 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|| "gpt-4.1-mini".to_string());
 
     let default_extensions = vec![
-        ExtensionSpec {
-            name: "agents_md".to_string(),
-            path: String::new(),
-            enabled: true,
-            config: serde_json::json!({}),
-            allowed_dirs: vec![],
-            filter_env: vec![],
+        SessionExtensionOverride {
+            id: CanonicalExtensionId::parse("agents_md")?,
+            enabled: Some(true),
+            config_patch: None,
         },
-        ExtensionSpec {
-            name: "skills".to_string(),
-            path: String::new(),
-            enabled: true,
-            config: serde_json::json!({}),
-            allowed_dirs: vec![],
-            filter_env: vec![],
+        SessionExtensionOverride {
+            id: CanonicalExtensionId::parse("skills")?,
+            enabled: Some(true),
+            config_patch: None,
         },
-        ExtensionSpec {
-            name: "shell".to_string(),
-            path: String::new(),
-            enabled: true,
-            config: serde_json::json!({}),
-            allowed_dirs: vec![],
-            filter_env: vec![],
+        SessionExtensionOverride {
+            id: CanonicalExtensionId::parse("shell")?,
+            enabled: Some(true),
+            config_patch: None,
         },
-        ExtensionSpec {
-            name: "file_editor".to_string(),
-            path: String::new(),
-            enabled: true,
-            config: serde_json::json!({}),
-            allowed_dirs: vec![],
-            filter_env: vec![],
+        SessionExtensionOverride {
+            id: CanonicalExtensionId::parse("file_editor")?,
+            enabled: Some(true),
+            config_patch: None,
         },
-        ExtensionSpec {
-            name: "image_viewer".to_string(),
-            path: String::new(),
-            enabled: true,
-            config: serde_json::json!({}),
-            allowed_dirs: vec![],
-            filter_env: vec![],
+        SessionExtensionOverride {
+            id: CanonicalExtensionId::parse("image_viewer")?,
+            enabled: Some(true),
+            config_patch: None,
         },
-        ExtensionSpec {
-            name: "compaction".to_string(),
-            path: String::new(),
-            enabled: true,
-            config: serde_json::json!({
+        SessionExtensionOverride {
+            id: CanonicalExtensionId::parse("compaction")?,
+            enabled: Some(true),
+            config_patch: Some(serde_json::json!({
                 "enabled": true,
                 "trigger_tokens": 400000,
                 "keep_recent_tokens": 64000
-            }),
-            allowed_dirs: vec![],
-            filter_env: vec![],
+            })),
         },
-        ExtensionSpec {
-            name: "session_history".to_string(),
-            path: String::new(),
-            enabled: true,
-            config: serde_json::json!({}),
-            allowed_dirs: vec![],
-            filter_env: vec![],
+        SessionExtensionOverride {
+            id: CanonicalExtensionId::parse("session_history")?,
+            enabled: Some(true),
+            config_patch: None,
         },
-        ExtensionSpec {
-            name: "permissions".to_string(),
-            path: String::new(),
-            enabled: true,
-            config: serde_json::json!({}),
-            allowed_dirs: vec![],
-            filter_env: vec![],
+        SessionExtensionOverride {
+            id: CanonicalExtensionId::parse("permissions")?,
+            enabled: Some(true),
+            config_patch: None,
         },
-        ExtensionSpec {
-            name: "browser".to_string(),
-            path: String::new(),
-            enabled: true,
-            config: serde_json::json!({}),
-            allowed_dirs: vec![],
-            filter_env: vec!["RAGENTS_CHAT_AUTH_TOKEN".to_string()],
+        SessionExtensionOverride {
+            id: CanonicalExtensionId::parse("chatroom:browser")?,
+            enabled: Some(true),
+            config_patch: None,
         },
     ];
 

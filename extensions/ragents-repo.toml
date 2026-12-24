@@ -1,0 +1,6 @@
+schema_version = 1
+
+[repo]
+name = "chatroom"
+description = "Official chatroom and browser extensions for ragents-chat"
+homepage = "https://github.com/rikaaa0928/ragents-chat"

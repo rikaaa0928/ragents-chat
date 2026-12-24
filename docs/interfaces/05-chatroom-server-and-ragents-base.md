@@ -13,7 +13,8 @@
 | `agent_workspace_permissions` | `SessionSpec.permissions` | 按 `(agent_id, node_id, workspace_path)`（`Floating` 按 `(agent_id, "__floating__", room_id)`）持久化保存与按目标房间还原授权策略；移除关联同一工作区键的最后一个房间时清理规则 |
 | `Pinned` 房间 (`node:workspace_path`) | `SchedulingMode::Pinned` | 群内处于该活跃房间的 Agent 绑定同一 `node_id`、`workspace_path`，并将 `/tmp/ragents/rooms/<room_id>` 注入 `extra_tmp_dirs` |
 | `Floating` 房间 | `SchedulingMode::Floating` | 房间动态黏性绑定在线节点并将 `/tmp/ragents/rooms/<room_id>` 作为首条 `extra_tmp_dirs`（成为所有 Agent 的共享 `cwd`）；支持手动或故障时通过 `PATCH /api/v1/sessions/{id}` 迁移 `bound_node_id` |
-| 公共 Prompt (`room_prompts`) & 跨房视图 (`joined_rooms`) | `SessionSpec.extensions["chatroom"].config` | 变更 `room_prompts` 或成员/锁定状态时，同步 `PATCH /api/v1/sessions/{id}` 更新插件配置，在下一轮 Turn/Activation 的 Prompt 第 4 段只读拼入 `<joined_rooms>` 与 `<room_prompt>` |
+| 公共 Prompt (`room_prompts`) & 跨房视图 (`joined_rooms`) | `SessionSpec.extensions["chatroom:chatroom"].config` | 变更 `room_prompts` 或成员/锁定状态时，同步 `PATCH /api/v1/sessions/{id}` 更新插件配置，在下一轮 Turn/Activation 的 Prompt 第 4 段只读拼入 `<joined_rooms>` 与 `<room_prompt>` |
+| `@Manager` 权限裁剪 & 浏览器插件挂载 | `SessionSpec.extensions` (`SessionExtensionOverride`) | 创建 `@Manager` 时遍历 `GET /api/v1/extensions` 将除 `compaction` 与 `chatroom:chatroom` 外的全部扩展显式置 `enabled: false`；房间绑定浏览器时动态注入 `chatroom:browser` 配置与凭据，并由集群拦截器 `chatroom:browser_interceptor` 放行至 `browser_bridge` 内部网关 |
 
 ---
 
@@ -48,6 +49,6 @@ Coordinator 在读取 `SessionQueuesResponse`（`GET /api/v1/sessions/{id}/queue
 5. **`SessionCompacted`**：自动将 `RoomAgent.active_session_id` 切换至 `continued_session_id` 并记录谱系。
 
 ### 3.2 透明设备能力透传
-- **无状态文件操作**：`workspace_fs` 扩展通过 `ragents_client.node_extension_call(node_id, { extension: "chatroom", config, payload })` 唤醒节点插件，**`ragents-apiserver` 不触碰任何目录内容或文件二进制流**。
+- **无状态文件操作**：`workspace_fs` 扩展通过 `ragents_client.node_extension_call(node_id, { extension: "chatroom:chatroom", config, payload })` 唤醒节点已缓存的插件（节点侧由 `ExtensionCacheManager` 解析本地内容寻址 `.wasm`），**`ragents-apiserver` 不触碰任何目录内容或文件二进制流**。
 - **后台进程运维**：`chatroom-server` 通过 `list_session_processes` 与 `stop_session_process` 直连 `ragents-apiserver` 查询/停止指定 Session 关联的节点进程，并将结果连同 `Inspector` 事件同步呈现给用户。
 - **集群节点与模型目录**：定期或按请求通过 `list_nodes`、`list_models`、`refresh_models` 与 `delete_node` 同步集群物理算力拓扑与模型目录。

@@ -5,8 +5,8 @@ use openresponses_rust::{
     ResponseResource,
 };
 use ragents_apiserver::{
-    serve_tcp, ApiServerExtensions, ApiServerState, SqliteStore, StaticTokenAuthnPlugin,
-    DEFAULT_LEASE_TTL_MS,
+    serve_tcp, ApiServerExtensions, ApiServerState, ClusterExtensionCatalog, SqliteStore,
+    StaticTokenAuthnPlugin, DEFAULT_LEASE_TTL_MS,
 };
 use ragents_client::RagentsClient;
 use ragents_core::{make_openresponses_resource, CoreError, ModelBackend, ModelEndpointConfig};
@@ -344,6 +344,71 @@ fn chatroom_wasm_path() -> PathBuf {
         .expect("ragent_chatroom_extension.wasm must be built")
 }
 
+fn install_test_cluster_wasm(store: &SqliteStore, id: &str, wasm_path: &std::path::Path) {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(wasm_path).expect("read wasm file");
+    let mut h = Sha256::new();
+    h.update(&bytes);
+    let sha256 = format!("{:x}", h.finalize());
+    let filter_env = if id.starts_with("chatroom:") {
+        vec!["RAGENTS_CHAT_AUTH_TOKEN".to_string()]
+    } else {
+        vec![]
+    };
+    store
+        .upsert_cluster_extension(ClusterExtensionSpec {
+            id: CanonicalExtensionId::parse(id).expect("valid extension id"),
+            kind: ExtensionKind::SessionWasm,
+            version: SemVer::parse("0.1.0").unwrap(),
+            version_track: None,
+            wasm_url: format!("file://{}", wasm_path.display()),
+            mirrors: vec![],
+            sha256,
+            wit_version: "^1.0.0".to_string(),
+            enabled: true,
+            config: json!({}),
+            allowed_dirs: vec![],
+            filter_env,
+        })
+        .expect("install test cluster wasm");
+}
+
+fn install_test_cluster_interceptor(
+    store: &SqliteStore,
+    id: &str,
+    ext_id: &str,
+    wasm_path: &std::path::Path,
+    hooks: Vec<DaemonHookKind>,
+    priority: i32,
+    fail_policy: ExtensionFailPolicy,
+    config: serde_json::Value,
+) {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(wasm_path).expect("read interceptor wasm file");
+    let mut h = Sha256::new();
+    h.update(&bytes);
+    let sha256 = format!("{:x}", h.finalize());
+    store
+        .upsert_cluster_interceptor(ClusterInterceptorSpec {
+            id: id.to_string(),
+            driver: ClusterInterceptorDriver::Wasm {
+                extension_id: CanonicalExtensionId::parse(ext_id).expect("valid interceptor id"),
+                version: SemVer::parse("0.1.0").unwrap(),
+                wasm_url: format!("file://{}", wasm_path.display()),
+                mirrors: vec![],
+                sha256,
+                allowed_dirs: vec![],
+            },
+            hooks,
+            priority,
+            timeout_ms: 2000,
+            fail_policy,
+            enabled: true,
+            config,
+        })
+        .expect("install test cluster interceptor");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_end_to_end_chatroom_single_and_group_chat_peek_interject_and_inspector() {
     let cancel = CancellationToken::new();
@@ -355,6 +420,7 @@ async fn test_end_to_end_chatroom_single_and_group_chat_peek_interject_and_inspe
     exts.add_authn(Arc::new(StaticTokenAuthnPlugin::new(ragents_token)));
 
     let store = SqliteStore::open_in_memory().expect("in-memory ragents store");
+    install_test_cluster_wasm(&store, "chatroom:chatroom", &chatroom_wasm_path());
     let apiserver_state =
         ApiServerState::new(store.clone(), DEFAULT_LEASE_TTL_MS).with_extensions(exts);
     let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -395,16 +461,14 @@ async fn test_end_to_end_chatroom_single_and_group_chat_peek_interject_and_inspe
         default_system_prompt: "You are a helpful agent.".to_string(),
         default_model: Some("gpt-4.1-mini".to_string()),
         temp_root_dir: tmp.path().join("daemon_tmp"),
-        extensions_dir: chatroom_wasm_path().parent().unwrap().to_path_buf(),
-        strict_extensions_dir: false,
+        extensions_dir: tmp.path().join("daemon_extensions"),
+        max_cached_extension_versions: 3,
         allowed_workspace_dirs: parse_workspace_dirs_csv("/a/b/c,/a/b/d"),
         labels: BTreeMap::new(),
         taints: vec![],
         auto_discover_models: false,
         use_cluster_models: true,
         models,
-        extensions: vec![],
-        interceptors: vec![],
         default_permissions: PermissionPolicyLayer::default(),
         parallel: Default::default(),
     };
@@ -1617,6 +1681,7 @@ async fn test_live_multi_agent_chatroom_when_env_present() {
     exts.add_authn(Arc::new(StaticTokenAuthnPlugin::new(ragents_token)));
 
     let store = SqliteStore::open_in_memory().expect("in-memory ragents store");
+    install_test_cluster_wasm(&store, "chatroom:chatroom", &chatroom_wasm_path());
     let apiserver_state = ApiServerState::new(store, DEFAULT_LEASE_TTL_MS).with_extensions(exts);
     let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api_addr = serve_tcp(api_listener, apiserver_state, cancel.clone())
@@ -1649,16 +1714,14 @@ async fn test_live_multi_agent_chatroom_when_env_present() {
         default_system_prompt: "You are a helpful AI agent.".to_string(),
         default_model: Some(model_name.clone()),
         temp_root_dir: tmp.path().join("daemon_tmp"),
-        extensions_dir: chatroom_wasm_path().parent().unwrap().to_path_buf(),
-        strict_extensions_dir: false,
+        extensions_dir: tmp.path().join("daemon_extensions"),
+        max_cached_extension_versions: 3,
         allowed_workspace_dirs: default_allowed_workspace_dirs(),
         labels: BTreeMap::new(),
         taints: vec![],
         auto_discover_models: true,
         use_cluster_models: true,
         models,
-        extensions: vec![],
-        interceptors: vec![],
         default_permissions: PermissionPolicyLayer::default(),
         parallel: Default::default(),
     };
@@ -2100,6 +2163,7 @@ async fn test_room_prompts_lifecycle_permissions_and_session_sync() {
     let mut api_exts = ApiServerExtensions::new();
     api_exts.add_authn(Arc::new(StaticTokenAuthnPlugin::new("api-tok")));
     let api_store = SqliteStore::open_in_memory().unwrap();
+    install_test_cluster_wasm(&api_store, "chatroom:chatroom", &chatroom_wasm);
     let api_state = ApiServerState::new(api_store, DEFAULT_LEASE_TTL_MS).with_extensions(api_exts);
     let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let cancel = CancellationToken::new();
@@ -2116,13 +2180,10 @@ async fn test_room_prompts_lifecycle_permissions_and_session_sync() {
     let ragents_client = RagentsClient::new(&api_base).with_auth_token(Some("api-tok".to_string()));
     let chat_store = ChatroomStore::open_in_memory(
         "gpt-4.1-mini",
-        vec![ExtensionSpec {
-            name: "chatroom".to_string(),
-            path: String::new(),
-            enabled: true,
-            config: json!({}),
-            allowed_dirs: vec![],
-            filter_env: vec![],
+        vec![SessionExtensionOverride {
+            id: CanonicalExtensionId::parse("chatroom:chatroom").unwrap(),
+            enabled: Some(true),
+            config_patch: None,
         }],
     )
     .unwrap();
@@ -2431,6 +2492,7 @@ async fn test_room_prompts_lifecycle_permissions_and_session_sync() {
     );
 
     // Verify ALL agent sessions in ragents-apiserver (Lead, Worker, and Manager) received synced config
+    let chatroom_id = CanonicalExtensionId::parse("chatroom:chatroom").unwrap();
     for sid in [
         &lead_internal.active_session_id,
         &worker_internal.active_session_id,
@@ -2441,10 +2503,13 @@ async fn test_room_prompts_lifecycle_permissions_and_session_sync() {
             .spec
             .extensions
             .iter()
-            .find(|e| e.name == "chatroom")
+            .find(|e| e.id == chatroom_id)
             .expect("chatroom extension");
         assert_eq!(
-            chat_ext.config.get("room_prompts"),
+            chat_ext
+                .config_patch
+                .as_ref()
+                .and_then(|v| v.get("room_prompts")),
             Some(&json!(room_after_remove.room_prompts))
         );
     }
@@ -2622,6 +2687,7 @@ async fn test_muted_peek_isolation_and_post_peek_continuation_speak() {
     exts.add_authn(Arc::new(StaticTokenAuthnPlugin::new(ragents_token)));
 
     let api_store = SqliteStore::open_in_memory().unwrap();
+    install_test_cluster_wasm(&api_store, "chatroom:chatroom", &chatroom_wasm_path());
     let apiserver_state =
         ApiServerState::new(api_store, DEFAULT_LEASE_TTL_MS).with_extensions(exts);
     let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2663,16 +2729,14 @@ async fn test_muted_peek_isolation_and_post_peek_continuation_speak() {
         default_system_prompt: "You are a helpful agent.".to_string(),
         default_model: Some("gpt-4.1-mini".to_string()),
         temp_root_dir: tmp.path().join("daemon_tmp"),
-        extensions_dir: chatroom_wasm_path().parent().unwrap().to_path_buf(),
-        strict_extensions_dir: false,
+        extensions_dir: tmp.path().join("daemon_extensions"),
+        max_cached_extension_versions: 3,
         allowed_workspace_dirs: default_allowed_workspace_dirs(),
         labels: BTreeMap::new(),
         taints: vec![],
         auto_discover_models: false,
         use_cluster_models: true,
         models,
-        extensions: vec![],
-        interceptors: vec![],
         default_permissions: PermissionPolicyLayer::default(),
         parallel: Default::default(),
     };
@@ -3087,6 +3151,8 @@ async fn test_agent_inspector_background_processes_list_and_manual_stop() {
     exts.add_authn(Arc::new(StaticTokenAuthnPlugin::new(ragents_token)));
 
     let api_store = SqliteStore::open_in_memory().unwrap();
+    install_test_cluster_wasm(&api_store, "chatroom:chatroom", &chatroom_wasm_path());
+    install_test_cluster_wasm(&api_store, "shell", &shell_wasm_path);
     let apiserver_state =
         ApiServerState::new(api_store, DEFAULT_LEASE_TTL_MS).with_extensions(exts);
     let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3122,23 +3188,14 @@ async fn test_agent_inspector_background_processes_list_and_manual_stop() {
         default_system_prompt: "You are a helpful agent.".to_string(),
         default_model: Some("gpt-4.1-mini".to_string()),
         temp_root_dir: tmp.path().join("daemon_tmp"),
-        extensions_dir: chatroom_wasm_path().parent().unwrap().to_path_buf(),
-        strict_extensions_dir: false,
+        extensions_dir: tmp.path().join("daemon_extensions"),
+        max_cached_extension_versions: 3,
         allowed_workspace_dirs: allowed_dirs,
         labels: BTreeMap::new(),
         taints: vec![],
         auto_discover_models: false,
         use_cluster_models: true,
         models,
-        extensions: vec![ExtensionSpec {
-            name: "shell".to_string(),
-            path: shell_wasm_path.to_string_lossy().to_string(),
-            enabled: true,
-            config: json!({}),
-            allowed_dirs: vec![],
-            filter_env: vec![],
-        }],
-        interceptors: vec![],
         default_permissions: PermissionPolicyLayer::default(),
         parallel: Default::default(),
     };
@@ -3416,6 +3473,8 @@ async fn test_approve_permission_deny_with_optional_message_e2e() {
     exts.add_authn(Arc::new(StaticTokenAuthnPlugin::new(ragents_token)));
 
     let api_store = SqliteStore::open_in_memory().unwrap();
+    install_test_cluster_wasm(&api_store, "chatroom:chatroom", &chatroom_wasm_path());
+    install_test_cluster_wasm(&api_store, "file_editor", &file_editor_wasm_path);
     let apiserver_state =
         ApiServerState::new(api_store, DEFAULT_LEASE_TTL_MS).with_extensions(exts);
     let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3452,23 +3511,14 @@ async fn test_approve_permission_deny_with_optional_message_e2e() {
         default_system_prompt: "You are a helpful agent.".to_string(),
         default_model: Some("gpt-4.1-mini".to_string()),
         temp_root_dir: tmp.path().join("daemon_tmp"),
-        extensions_dir: chatroom_wasm_path().parent().unwrap().to_path_buf(),
-        strict_extensions_dir: false,
+        extensions_dir: tmp.path().join("daemon_extensions"),
+        max_cached_extension_versions: 3,
         allowed_workspace_dirs: allowed_dirs,
         labels: BTreeMap::new(),
         taints: vec![],
         auto_discover_models: false,
         use_cluster_models: true,
         models,
-        extensions: vec![ExtensionSpec {
-            name: "file_editor".to_string(),
-            path: file_editor_wasm_path.to_string_lossy().to_string(),
-            enabled: true,
-            config: json!({}),
-            allowed_dirs: vec![],
-            filter_env: vec![],
-        }],
-        interceptors: vec![],
         default_permissions: PermissionPolicyLayer::default(),
         parallel: Default::default(),
     };
@@ -3852,6 +3902,7 @@ async fn test_agent_to_agent_speak_delivery_mode_pending_and_realtime_e2e() {
     exts.add_authn(Arc::new(StaticTokenAuthnPlugin::new(ragents_token)));
 
     let api_store = SqliteStore::open_in_memory().unwrap();
+    install_test_cluster_wasm(&api_store, "chatroom:chatroom", &chatroom_wasm_path());
     let apiserver_state =
         ApiServerState::new(api_store, DEFAULT_LEASE_TTL_MS).with_extensions(exts);
     let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3892,16 +3943,14 @@ async fn test_agent_to_agent_speak_delivery_mode_pending_and_realtime_e2e() {
         default_system_prompt: "You are a helpful agent.".to_string(),
         default_model: Some("gpt-4.1-mini".to_string()),
         temp_root_dir: tmp.path().join("daemon_tmp"),
-        extensions_dir: chatroom_wasm_path().parent().unwrap().to_path_buf(),
-        strict_extensions_dir: false,
+        extensions_dir: tmp.path().join("daemon_extensions"),
+        max_cached_extension_versions: 3,
         allowed_workspace_dirs: allowed_dirs,
         labels: BTreeMap::new(),
         taints: vec![],
         auto_discover_models: false,
         use_cluster_models: true,
         models,
-        extensions: vec![],
-        interceptors: vec![],
         default_permissions: PermissionPolicyLayer::default(),
         parallel: Default::default(),
     };
@@ -4343,6 +4392,7 @@ async fn test_decoupled_multi_room_lock_free_switch_permissions_and_pagination_e
 
     let tmp_dir = tempfile::tempdir().unwrap();
     let api_store = SqliteStore::open_in_memory().unwrap();
+    install_test_cluster_wasm(&api_store, "chatroom:chatroom", &chatroom_wasm);
     let mut api_exts = ApiServerExtensions::new();
     api_exts.add_authn(Arc::new(StaticTokenAuthnPlugin::new("api-tok")));
     let api_state = ApiServerState::new(api_store, DEFAULT_LEASE_TTL_MS).with_extensions(api_exts);
@@ -4385,16 +4435,14 @@ async fn test_decoupled_multi_room_lock_free_switch_permissions_and_pagination_e
         default_system_prompt: "You are a helpful agent.".to_string(),
         default_model: Some("gpt-4.1-mini".to_string()),
         temp_root_dir: tmp_dir.path().join("daemon-tmp"),
-        extensions_dir: chatroom_wasm_path().parent().unwrap().to_path_buf(),
-        strict_extensions_dir: false,
+        extensions_dir: tmp_dir.path().join("daemon-extensions"),
+        max_cached_extension_versions: 3,
         allowed_workspace_dirs: allowed_dirs,
         labels: BTreeMap::new(),
         taints: vec![],
         auto_discover_models: false,
         use_cluster_models: true,
         models,
-        extensions: vec![],
-        interceptors: vec![],
         default_permissions: PermissionPolicyLayer::default(),
         parallel: Default::default(),
     };
@@ -4408,13 +4456,10 @@ async fn test_decoupled_multi_room_lock_free_switch_permissions_and_pagination_e
     let chat_auth_token = "chat-decoupled-tok";
 
     let ragents_client = RagentsClient::new(&api_base).with_auth_token(Some("api-tok".to_string()));
-    let default_extensions = vec![ExtensionSpec {
-        name: "chatroom".to_string(),
-        path: chatroom_wasm.to_string_lossy().to_string(),
-        enabled: true,
-        config: json!({}),
-        allowed_dirs: vec![],
-        filter_env: vec![],
+    let default_extensions = vec![SessionExtensionOverride {
+        id: CanonicalExtensionId::parse("chatroom:chatroom").unwrap(),
+        enabled: Some(true),
+        config_patch: None,
     }];
 
     let chat_store = ChatroomStore::open_in_memory("gpt-4.1-mini", default_extensions).unwrap();
@@ -4956,6 +5001,7 @@ async fn test_decoupled_multi_room_lock_free_switch_permissions_and_pagination_e
 #[tokio::test]
 async fn test_free_agent_cross_room_priority_order_e2e() {
     let api_store = SqliteStore::open_in_memory().unwrap();
+    install_test_cluster_wasm(&api_store, "chatroom:chatroom", &chatroom_wasm_path());
     let mut api_exts = ApiServerExtensions::new();
     api_exts.add_authn(Arc::new(StaticTokenAuthnPlugin::new("api-tok")));
     let api_state = ApiServerState::new(api_store, DEFAULT_LEASE_TTL_MS).with_extensions(api_exts);
@@ -4972,13 +5018,10 @@ async fn test_free_agent_cross_room_priority_order_e2e() {
     let ragents_client = RagentsClient::new(&api_base).with_auth_token(Some("api-tok".to_string()));
     let chat_store = ChatroomStore::open_in_memory(
         "gpt-4.1-mini",
-        vec![ExtensionSpec {
-            name: "chatroom".to_string(),
-            path: String::new(),
-            enabled: true,
-            config: json!({}),
-            allowed_dirs: vec![],
-            filter_env: vec![],
+        vec![SessionExtensionOverride {
+            id: CanonicalExtensionId::parse("chatroom:chatroom").unwrap(),
+            enabled: Some(true),
+            config_patch: None,
         }],
     )
     .unwrap();
@@ -5213,6 +5256,7 @@ async fn test_free_agent_create_private_room_e2e() {
 
     let tmp_dir = tempfile::tempdir().unwrap();
     let api_store = SqliteStore::open_in_memory().unwrap();
+    install_test_cluster_wasm(&api_store, "chatroom:chatroom", &chatroom_wasm);
     let mut api_exts = ApiServerExtensions::new();
     api_exts.add_authn(Arc::new(StaticTokenAuthnPlugin::new("api-tok")));
     let api_state = ApiServerState::new(api_store, DEFAULT_LEASE_TTL_MS).with_extensions(api_exts);
@@ -5255,16 +5299,14 @@ async fn test_free_agent_create_private_room_e2e() {
         default_system_prompt: "You are a helpful agent.".to_string(),
         default_model: Some("gpt-4.1-mini".to_string()),
         temp_root_dir: tmp_dir.path().join("daemon-tmp"),
-        extensions_dir: chatroom_wasm_path().parent().unwrap().to_path_buf(),
-        strict_extensions_dir: false,
+        extensions_dir: tmp_dir.path().join("daemon-extensions"),
+        max_cached_extension_versions: 3,
         allowed_workspace_dirs: allowed_dirs,
         labels: BTreeMap::new(),
         taints: vec![],
         auto_discover_models: false,
         use_cluster_models: true,
         models,
-        extensions: vec![],
-        interceptors: vec![],
         default_permissions: PermissionPolicyLayer::default(),
         parallel: Default::default(),
     };
@@ -5278,13 +5320,10 @@ async fn test_free_agent_create_private_room_e2e() {
     let chat_auth_token = "chat-private-tok";
 
     let ragents_client = RagentsClient::new(&api_base).with_auth_token(Some("api-tok".to_string()));
-    let default_extensions = vec![ExtensionSpec {
-        name: "chatroom".to_string(),
-        path: chatroom_wasm.to_string_lossy().to_string(),
-        enabled: true,
-        config: json!({}),
-        allowed_dirs: vec![],
-        filter_env: vec![],
+    let default_extensions = vec![SessionExtensionOverride {
+        id: CanonicalExtensionId::parse("chatroom:chatroom").unwrap(),
+        enabled: Some(true),
+        config_patch: None,
     }];
 
     let chat_store = ChatroomStore::open_in_memory("gpt-4.1-mini", default_extensions).unwrap();
@@ -5621,6 +5660,7 @@ async fn test_room_pending_pool_withdraw_human_and_unconsumed_only_e2e() {
 
     let tmp_dir = tempfile::tempdir().unwrap();
     let api_store = SqliteStore::open_in_memory().unwrap();
+    install_test_cluster_wasm(&api_store, "chatroom:chatroom", &chatroom_wasm);
     let mut api_exts = ApiServerExtensions::new();
     api_exts.add_authn(Arc::new(StaticTokenAuthnPlugin::new("api-tok")));
     let api_state = ApiServerState::new(api_store, DEFAULT_LEASE_TTL_MS).with_extensions(api_exts);
@@ -5660,16 +5700,14 @@ async fn test_room_pending_pool_withdraw_human_and_unconsumed_only_e2e() {
         default_system_prompt: "You are a helpful agent.".to_string(),
         default_model: Some("gpt-4.1-mini".to_string()),
         temp_root_dir: tmp_dir.path().join("daemon-tmp"),
-        extensions_dir: chatroom_wasm.parent().unwrap().to_path_buf(),
-        strict_extensions_dir: false,
+        extensions_dir: tmp_dir.path().join("daemon-extensions"),
+        max_cached_extension_versions: 3,
         allowed_workspace_dirs: allowed_dirs,
         labels: BTreeMap::new(),
         taints: vec![],
         auto_discover_models: false,
         use_cluster_models: true,
         models,
-        extensions: vec![],
-        interceptors: vec![],
         default_permissions: PermissionPolicyLayer::default(),
         parallel: Default::default(),
     };
@@ -5683,13 +5721,10 @@ async fn test_room_pending_pool_withdraw_human_and_unconsumed_only_e2e() {
     let chat_auth_token = "chat-pool-tok";
 
     let ragents_client = RagentsClient::new(&api_base).with_auth_token(Some("api-tok".to_string()));
-    let default_extensions = vec![ExtensionSpec {
-        name: "chatroom".to_string(),
-        path: chatroom_wasm.to_string_lossy().to_string(),
-        enabled: true,
-        config: json!({}),
-        allowed_dirs: vec![],
-        filter_env: vec![],
+    let default_extensions = vec![SessionExtensionOverride {
+        id: CanonicalExtensionId::parse("chatroom:chatroom").unwrap(),
+        enabled: Some(true),
+        config_patch: None,
     }];
 
     let chat_store = ChatroomStore::open_in_memory("gpt-4.1-mini", default_extensions).unwrap();
@@ -6160,6 +6195,8 @@ async fn test_free_state_blocks_during_silent_peek_and_background_processes_and_
     exts.add_authn(Arc::new(StaticTokenAuthnPlugin::new(ragents_token)));
 
     let api_store = SqliteStore::open_in_memory().unwrap();
+    install_test_cluster_wasm(&api_store, "chatroom:chatroom", &chatroom_wasm_path());
+    install_test_cluster_wasm(&api_store, "shell", &shell_wasm_path);
     let apiserver_state =
         ApiServerState::new(api_store, DEFAULT_LEASE_TTL_MS).with_extensions(exts);
     let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6198,23 +6235,14 @@ async fn test_free_state_blocks_during_silent_peek_and_background_processes_and_
         default_system_prompt: "You are a helpful agent.".to_string(),
         default_model: Some("gpt-4.1-mini".to_string()),
         temp_root_dir: tmp.path().join("daemon_tmp"),
-        extensions_dir: chatroom_wasm_path().parent().unwrap().to_path_buf(),
-        strict_extensions_dir: false,
+        extensions_dir: tmp.path().join("daemon_extensions"),
+        max_cached_extension_versions: 3,
         allowed_workspace_dirs: allowed_dirs,
         labels: BTreeMap::new(),
         taints: vec![],
         auto_discover_models: false,
         use_cluster_models: true,
         models,
-        extensions: vec![ExtensionSpec {
-            name: "shell".to_string(),
-            path: shell_wasm_path.to_string_lossy().to_string(),
-            enabled: true,
-            config: json!({}),
-            allowed_dirs: vec![],
-            filter_env: vec![],
-        }],
-        interceptors: vec![],
         default_permissions: PermissionPolicyLayer::default(),
         parallel: Default::default(),
     };
@@ -7563,6 +7591,21 @@ async fn test_browser_wasm_interceptor_and_multimodal_screenshot_full_e2e() {
     let mut exts = ApiServerExtensions::new();
     exts.add_authn(Arc::new(StaticTokenAuthnPlugin::new(ragents_token)));
     let store = SqliteStore::open_in_memory().unwrap();
+    install_test_cluster_wasm(&store, "chatroom:chatroom", &chatroom_wasm_path());
+    install_test_cluster_wasm(&store, "chatroom:browser", &browser_wasm);
+    install_test_cluster_interceptor(
+        &store,
+        "browser_interceptor",
+        "chatroom:browser_interceptor",
+        &interceptor_wasm,
+        vec![DaemonHookKind::EvaluatePermission],
+        50,
+        ExtensionFailPolicy::FailClosed,
+        json!({
+            "allowed_hosts": ["127.0.0.1"],
+            "allowed_path_prefixes": ["/api/v1/ext/browser_bridge/agent/"]
+        }),
+    );
     let apiserver_state = ApiServerState::new(store, DEFAULT_LEASE_TTL_MS).with_extensions(exts);
     let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api_addr = serve_tcp(api_listener, apiserver_state, cancel.clone())
@@ -7570,7 +7613,7 @@ async fn test_browser_wasm_interceptor_and_multimodal_screenshot_full_e2e() {
         .unwrap();
     let ragents_url = format!("http://{api_addr}");
 
-    // 2. Start `ragents-daemon` with `ragent_browser_interceptor.wasm`
+    // 2. Start `ragents-daemon` with cluster-synced `browser_interceptor`
     let seen_tools = Arc::new(Mutex::new(Vec::new()));
     let seen_image_urls = Arc::new(Mutex::new(Vec::new()));
     let model_backend = Arc::new(BrowserWasmTestModelBackend {
@@ -7601,29 +7644,13 @@ async fn test_browser_wasm_interceptor_and_multimodal_screenshot_full_e2e() {
         default_model: Some("gpt-4.1-mini".to_string()),
         temp_root_dir: tmp.path().join("daemon_tmp"),
         extensions_dir: ext_dir,
-        strict_extensions_dir: true,
+        max_cached_extension_versions: 3,
         allowed_workspace_dirs: vec![],
         labels: BTreeMap::new(),
         taints: vec![],
         auto_discover_models: false,
         use_cluster_models: true,
         models,
-        extensions: vec![],
-        interceptors: vec![DaemonInterceptorSpec {
-            id: "browser_interceptor".to_string(),
-            driver: ExtensionDriverConfig::Wasm {
-                path: interceptor_wasm,
-                allowed_dirs: vec![],
-            },
-            hooks: vec![DaemonHookKind::EvaluatePermission],
-            priority: 50,
-            timeout_ms: 2000,
-            fail_policy: ExtensionFailPolicy::FailClosed,
-            config: json!({
-                "allowed_hosts": ["127.0.0.1"],
-                "allowed_path_prefixes": ["/api/v1/ext/browser_bridge/agent/"]
-            }),
-        }],
         default_permissions: PermissionPolicyLayer::default(),
         parallel: Default::default(),
     };
@@ -7690,6 +7717,7 @@ async fn test_browser_wasm_interceptor_and_multimodal_screenshot_full_e2e() {
         .unwrap();
 
     let mut no_brw_ok = false;
+    let mut last_debug = String::new();
     for _ in 0..100 {
         let d: RoomDetailResponse = http
             .get(format!("{chat_base}/api/v1/rooms/{room_id}"))
@@ -7700,6 +7728,15 @@ async fn test_browser_wasm_interceptor_and_multimodal_screenshot_full_e2e() {
             .json()
             .await
             .unwrap();
+        last_debug = format!(
+            "msgs={:?}, agents={:?}, seen_tools={:?}",
+            d.messages.iter().map(|m| &m.content).collect::<Vec<_>>(),
+            d.agents
+                .iter()
+                .map(|a| (&a.name, &a.runtime_state))
+                .collect::<Vec<_>>(),
+            seen_tools.lock().unwrap().clone(),
+        );
         if d.messages
             .iter()
             .any(|m| m.content == "HAS_BROWSER_TOOLS=false")
@@ -7714,7 +7751,7 @@ async fn test_browser_wasm_interceptor_and_multimodal_screenshot_full_e2e() {
     }
     assert!(
         no_brw_ok,
-        "browser_* tools must remain hidden when room has no browser bound"
+        "browser_* tools must remain hidden when room has no browser bound; {last_debug}"
     );
 
     // 5. Pair & connect mock Chrome extension over WebSocket (auto-mounts to room)
@@ -7884,6 +7921,374 @@ async fn test_browser_wasm_interceptor_and_multimodal_screenshot_full_e2e() {
         .collect();
     assert!(actions.contains(&"navigate"));
     assert!(actions.contains(&"screenshot"));
+
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn test_publish_ext_registry_ragent_ext_toml_and_manager_tool_isolation_e2e() {
+    let cancel = CancellationToken::new();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let chatroom_repo_root = manifest_dir.join("../..").canonicalize().unwrap();
+
+    // 1. Run `scripts/publish-ext-registry.py` on `ragents-chat/extensions` (`chatroom` repo)
+    let chatroom_reg_dir = tmp.path().join("reg-chatroom");
+    let py_status = std::process::Command::new("python3")
+        .arg(chatroom_repo_root.join("scripts/publish-ext-registry.py"))
+        .arg("--extensions-root")
+        .arg(chatroom_repo_root.join("extensions"))
+        .arg("--out-dir")
+        .arg(&chatroom_reg_dir)
+        .arg("--relative-urls")
+        .status()
+        .expect("run ragents-chat publish-ext-registry.py");
+    assert!(
+        py_status.success(),
+        "ragents-chat publish-ext-registry.py must succeed"
+    );
+    assert!(chatroom_reg_dir.join("index.json").is_file());
+    assert!(chatroom_reg_dir.join("packages/chatroom.json").is_file());
+    assert!(chatroom_reg_dir.join("packages/browser.json").is_file());
+    assert!(chatroom_reg_dir
+        .join("packages/browser_interceptor.json")
+        .is_file());
+
+    // Verify packages/browser.json has relative `blobs/...` URL and NO legacy lock keys
+    let browser_pkg_raw =
+        std::fs::read_to_string(chatroom_reg_dir.join("packages/browser.json")).unwrap();
+    let browser_pkg: serde_json::Value = serde_json::from_str(&browser_pkg_raw).unwrap();
+    let browser_ver = &browser_pkg["versions"]["0.1.0"];
+    assert_eq!(browser_ver["wasm_url"], "blobs/browser-0.1.0.wasm");
+    assert!(browser_ver["security"].get("allow_agent_toggle").is_none());
+    assert!(browser_ver["security"].get("allow_agent_config").is_none());
+    assert!(browser_ver["security"].get("locked_config_keys").is_none());
+
+    // 2. Also publish `ragents/extensions` (`default` repo) if sibling workspace exists
+    let store = SqliteStore::open_in_memory().unwrap();
+    let catalog = ClusterExtensionCatalog::new();
+    store
+        .upsert_extension_repo(ExtensionRepoEntry {
+            name: "chatroom".to_string(),
+            index_url: format!("file://{}/index.json", chatroom_reg_dir.display()),
+            enabled: true,
+        })
+        .unwrap();
+
+    let sibling_ragents = chatroom_repo_root.join("../ragents");
+    let sibling_shell_wasm = sibling_ragents
+        .join("extensions/shell/target/wasm32-wasip2/release/ragent_shell_extension.wasm");
+    let has_sibling_default_reg = sibling_shell_wasm.is_file()
+        && sibling_ragents
+            .join("scripts/publish-ext-registry.py")
+            .is_file();
+    if has_sibling_default_reg {
+        let default_reg_dir = tmp.path().join("reg-default");
+        let st = std::process::Command::new("python3")
+            .arg(sibling_ragents.join("scripts/publish-ext-registry.py"))
+            .arg("--extensions-root")
+            .arg(sibling_ragents.join("extensions"))
+            .arg("--out-dir")
+            .arg(&default_reg_dir)
+            .arg("--relative-urls")
+            .status()
+            .expect("run ragents publish-ext-registry.py");
+        assert!(st.success(), "ragents publish-ext-registry.py must succeed");
+        store
+            .upsert_extension_repo(ExtensionRepoEntry {
+                name: "default".to_string(),
+                index_url: format!("file://{}/index.json", default_reg_dir.display()),
+                enabled: true,
+            })
+            .unwrap();
+        for ext_name in ["shell", "compaction", "permissions", "file_editor"] {
+            catalog
+                .install_extension(
+                    &store,
+                    InstallClusterExtensionRequest {
+                        id: CanonicalExtensionId::parse(ext_name).unwrap(),
+                        version_req: Some("0.1.0".to_string()),
+                        wasm_url: None,
+                        mirrors: vec![],
+                        sha256: None,
+                        version: None,
+                        wit_version: None,
+                        enabled: None,
+                        config: None,
+                        allowed_dirs: None,
+                        filter_env: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    // Install chatroom extensions + browser_interceptor via ClusterExtensionCatalog
+    for ext_name in ["chatroom:chatroom", "chatroom:browser"] {
+        catalog
+            .install_extension(
+                &store,
+                InstallClusterExtensionRequest {
+                    id: CanonicalExtensionId::parse(ext_name).unwrap(),
+                    version_req: Some("0.1.0".to_string()),
+                    wasm_url: None,
+                    mirrors: vec![],
+                    sha256: None,
+                    version: None,
+                    wit_version: None,
+                    enabled: None,
+                    config: None,
+                    allowed_dirs: None,
+                    filter_env: if ext_name == "chatroom:chatroom" {
+                        Some(vec!["RAGENTS_CHAT_AUTH_TOKEN".to_string()])
+                    } else {
+                        None
+                    },
+                },
+            )
+            .await
+            .unwrap();
+    }
+    catalog
+        .upsert_interceptor(
+            &store,
+            UpsertClusterInterceptorRequest {
+                id: "browser_interceptor".to_string(),
+                extension_id: Some(
+                    CanonicalExtensionId::parse("chatroom:browser_interceptor").unwrap(),
+                ),
+                version_req: Some("0.1.0".to_string()),
+                hooks: vec![DaemonHookKind::EvaluatePermission],
+                priority: Some(50),
+                fail_policy: Some(ExtensionFailPolicy::FailClosed),
+                enabled: Some(true),
+                config: Some(json!({
+                    "allowed_hosts": ["127.0.0.1"],
+                    "allowed_path_prefixes": ["/api/v1/ext/browser_bridge/agent/"]
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // 3. Start apiserver + daemon + chatroom-server
+    let ragents_token = "reg-e2e-token";
+    let mut exts = ApiServerExtensions::new();
+    exts.add_authn(Arc::new(StaticTokenAuthnPlugin::new(ragents_token)));
+    let apiserver_state = ApiServerState::new(store, DEFAULT_LEASE_TTL_MS).with_extensions(exts);
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = serve_tcp(api_listener, apiserver_state, cancel.clone())
+        .await
+        .unwrap();
+    let ragents_url = format!("http://{api_addr}");
+
+    struct RegistryE2eBackend {
+        tools_by_role: Arc<Mutex<Vec<(String, Vec<String>)>>>,
+    }
+    #[async_trait]
+    impl ModelBackend for RegistryE2eBackend {
+        async fn create_response(
+            &self,
+            _endpoint: &ModelEndpointConfig,
+            request: CreateResponseBody,
+        ) -> Result<ResponseResource, CoreError> {
+            let instructions = request.instructions.clone().unwrap_or_default();
+            let role = if instructions.contains("You are @Manager") {
+                "manager"
+            } else {
+                "worker"
+            };
+            let tool_names: Vec<String> = request
+                .tools
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|t| match t {
+                    openresponses_rust::Tool::Function { name, .. } => Some(name.clone()),
+                    _ => None,
+                })
+                .collect();
+            self.tools_by_role
+                .lock()
+                .unwrap()
+                .push((role.to_string(), tool_names));
+
+            let has_tool_output = matches!(
+                request.input,
+                Some(Input::Items(ref items)) if matches!(items.last(), Some(Item::FunctionCallOutput { .. }))
+            );
+            let out = if has_tool_output {
+                vec![Item::assistant_message("Done.")]
+            } else {
+                let text = if role == "manager" {
+                    "MANAGER_REGISTRY_OK"
+                } else {
+                    "WORKER_REGISTRY_OK"
+                };
+                vec![Item::FunctionCall {
+                    id: None,
+                    call_id: format!("call_{role}_speak"),
+                    name: "chatroom_speak".to_string(),
+                    arguments: json!({
+                        "content": text,
+                        "mentions": ["Human"]
+                    })
+                    .to_string(),
+                    status: None,
+                }]
+            };
+            Ok(make_openresponses_resource(
+                &format!("resp_reg_{role}"),
+                "gpt-4.1-mini",
+                out,
+                None,
+            ))
+        }
+    }
+
+    let tools_by_role = Arc::new(Mutex::new(Vec::new()));
+    let mut models = BTreeMap::new();
+    models.insert(
+        "gpt-4.1-mini".to_string(),
+        LocalModelConfig {
+            base_url: "http://127.0.0.1:9/v1".to_string(),
+            api_key: Some("sk-test".to_string()),
+            api_key_env: None,
+            extra_headers: BTreeMap::new(),
+            default_temperature: Some(0.0),
+            default_max_output_tokens: Some(1024),
+        },
+    );
+    let daemon_cfg = DaemonConfig {
+        node_id: NodeId::new("node-reg-e2e"),
+        server_url: ragents_url.clone(),
+        auth_token: Some(ragents_token.to_string()),
+        executor_mode: ExecutorMode::InProcess,
+        max_concurrent_runners: 4,
+        max_turns: None,
+        max_tool_calls_per_turn: ragents_daemon::DEFAULT_MAX_TOOL_CALLS_PER_TURN,
+        default_system_prompt: "You are a helpful agent.".to_string(),
+        default_model: Some("gpt-4.1-mini".to_string()),
+        temp_root_dir: tmp.path().join("daemon_tmp"),
+        extensions_dir: tmp.path().join("daemon_extensions"),
+        max_cached_extension_versions: 3,
+        allowed_workspace_dirs: vec![],
+        labels: BTreeMap::new(),
+        taints: vec![],
+        auto_discover_models: false,
+        use_cluster_models: true,
+        models,
+        default_permissions: PermissionPolicyLayer::default(),
+        parallel: Default::default(),
+    };
+    let daemon = AgentDaemon::new(daemon_cfg).with_model_backend(Arc::new(RegistryE2eBackend {
+        tools_by_role: tools_by_role.clone(),
+    }));
+    daemon.start(cancel.clone()).await.unwrap();
+
+    let chat_token = "chat-reg-e2e-secret";
+    let chat_store = ChatroomStore::open_in_memory("gpt-4.1-mini", vec![]).unwrap();
+    let chat_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let chat_base = format!("http://{}", chat_listener.local_addr().unwrap());
+    let ragents_client =
+        RagentsClient::new(ragents_url).with_auth_token(Some(ragents_token.to_string()));
+    let coordinator = RoomCoordinator::new(chat_store, ragents_client, chat_base.clone());
+    let chat_state = ChatServerState::new(coordinator, Some(chat_token.to_string()));
+    serve_chat_tcp(chat_listener, chat_state, cancel.clone())
+        .await
+        .unwrap();
+
+    let http = reqwest::Client::new();
+    let created_room: RoomDetailResponse = http
+        .post(format!("{chat_base}/api/v1/rooms"))
+        .bearer_auth(chat_token)
+        .json(&CreateRoomRequest {
+            name: "静态仓库联调室".to_string(),
+            description: "Registry E2E".to_string(),
+            default_agent_name: Some("Worker".to_string()),
+            default_agent_role: Some("研发助手".to_string()),
+            default_agent_persona: Some("You are @Worker.".to_string()),
+            default_agent_model: Some("gpt-4.1-mini".to_string()),
+            reasoning_effort: None,
+            reasoning_summary: None,
+            web_search: Some(false),
+            prompt_hint: None,
+            node_id: None,
+            workspace_path: None,
+            room_prompts: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let room_id = created_room.room.room_id.clone();
+
+    // 4. Mention @Manager AND @Worker -> verify Manager has ONLY chatroom_* tools (no shell/editor/permissions/browser)
+    for (mention, expected_msg) in [
+        ("Manager", "MANAGER_REGISTRY_OK"),
+        ("Worker", "WORKER_REGISTRY_OK"),
+    ] {
+        let _ = http
+            .post(format!("{chat_base}/api/v1/rooms/{room_id}/messages"))
+            .bearer_auth(chat_token)
+            .json(&PostMessageRequest {
+                sender_name: "Human".to_string(),
+                content: format!("Ping {mention}"),
+                mentions: vec![mention.to_string()],
+                visible_to: vec![],
+                reply_to_seq: None,
+                is_realtime: false,
+            })
+            .send()
+            .await
+            .unwrap();
+
+        let mut ok = false;
+        for _ in 0..120 {
+            let d: RoomDetailResponse = http
+                .get(format!("{chat_base}/api/v1/rooms/{room_id}"))
+                .bearer_auth(chat_token)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if d.messages.iter().any(|m| m.content == expected_msg) {
+                ok = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        assert!(ok, "expected {expected_msg} from {mention}");
+    }
+
+    let recorded = tools_by_role.lock().unwrap();
+    let mgr_tools = recorded
+        .iter()
+        .find(|(role, _)| role == "manager")
+        .map(|(_, t)| t.clone())
+        .expect("manager must be invoked");
+    assert!(mgr_tools.iter().any(|t| t == "chatroom_speak"));
+    assert!(!mgr_tools.iter().any(|t| t == "shell"));
+    assert!(!mgr_tools.iter().any(|t| t == "read"));
+    assert!(!mgr_tools.iter().any(|t| t == "request_permission"));
+    assert!(!mgr_tools.iter().any(|t| t.starts_with("browser_")));
+
+    let worker_tools = recorded
+        .iter()
+        .find(|(role, _)| role == "worker")
+        .map(|(_, t)| t.clone())
+        .expect("worker must be invoked");
+    assert!(worker_tools.iter().any(|t| t == "chatroom_speak"));
+    if has_sibling_default_reg {
+        assert!(worker_tools.iter().any(|t| t == "shell"));
+        assert!(worker_tools.iter().any(|t| t == "read"));
+    }
 
     cancel.cancel();
 }

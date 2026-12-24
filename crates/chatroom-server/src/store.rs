@@ -177,7 +177,7 @@ impl ChatroomStore {
     pub fn open(
         path: impl AsRef<Path>,
         default_model: &str,
-        default_extensions: Vec<ExtensionSpec>,
+        default_extensions: Vec<SessionExtensionOverride>,
     ) -> Result<Self, ChatStoreError> {
         if let Some(parent) = path.as_ref().parent() {
             if !parent.as_os_str().is_empty() {
@@ -190,7 +190,7 @@ impl ChatroomStore {
 
     pub fn open_in_memory(
         default_model: &str,
-        default_extensions: Vec<ExtensionSpec>,
+        default_extensions: Vec<SessionExtensionOverride>,
     ) -> Result<Self, ChatStoreError> {
         let conn = Connection::open_in_memory()?;
         Self::from_connection(conn, default_model, default_extensions)
@@ -199,7 +199,7 @@ impl ChatroomStore {
     fn from_connection(
         conn: Connection,
         default_model: &str,
-        default_extensions: Vec<ExtensionSpec>,
+        default_extensions: Vec<SessionExtensionOverride>,
     ) -> Result<Self, ChatStoreError> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -599,7 +599,7 @@ You hold full visibility over the current room's configuration, workspace/node b
     pub fn sync_startup_defaults(
         &self,
         fallback_model: &str,
-        default_extensions: Vec<ExtensionSpec>,
+        default_extensions: Vec<SessionExtensionOverride>,
     ) -> Result<ManagerSettings, ChatStoreError> {
         let current = self.get_manager_settings()?;
         let fallback = fallback_model.trim();

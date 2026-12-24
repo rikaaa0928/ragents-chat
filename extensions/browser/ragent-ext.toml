@@ -1,0 +1,14 @@
+[package]
+name = "browser"
+version = "0.1.0"
+kind = "session_wasm"
+wit_version = "^1.0.0"
+description = "Managed browser tab control, snapshots, and vision automation for chatroom agents"
+wasm_file = "target/wasm32-wasip2/release/ragent_browser_extension.wasm"
+
+[defaults]
+enabled = true
+config = {}
+
+[security.permissions_hint]
+filter_env = ["RAGENTS_CHAT_AUTH_TOKEN"]

@@ -305,7 +305,7 @@ impl WorkspaceFsExtension {
             .node_extension_call(
                 node_id,
                 &NodeExtensionCallRequest {
-                    extension: "chatroom".to_string(),
+                    extension: "chatroom:chatroom".to_string(),
                     config: json!({
                         "primary_root": primary_root,
                         "preopen_dirs": preopen_dirs,
@@ -452,7 +452,7 @@ impl WorkspaceFsExtension {
                 .node_extension_call(
                     &nid,
                     &NodeExtensionCallRequest {
-                        extension: "chatroom".to_string(),
+                        extension: "chatroom:chatroom".to_string(),
                         config: json!({
                             "primary_root": primary_root,
                             "preopen_dirs": preopen_dirs,
@@ -570,7 +570,7 @@ impl WorkspaceFsExtension {
                 .node_extension_call(
                     &entry_bg.node_id,
                     &NodeExtensionCallRequest {
-                        extension: "chatroom".to_string(),
+                        extension: "chatroom:chatroom".to_string(),
                         config: json!({
                             "primary_root": primary_root,
                             "preopen_dirs": [primary_root],

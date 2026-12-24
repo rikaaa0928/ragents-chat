@@ -58,7 +58,7 @@ pub struct ManagerSettings {
     pub default_web_search: bool,
     #[serde(default)]
     pub default_prompt_hint: bool,
-    pub default_extensions: Vec<ExtensionSpec>,
+    pub default_extensions: Vec<SessionExtensionOverride>,
     pub idle_peek_debounce_ms: u64,
     pub max_agent_relay_depth: u32,
     #[serde(default = "default_room_lock_secs")]
@@ -99,7 +99,7 @@ pub struct UpdateManagerSettingsRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_prompt_hint: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub default_extensions: Option<Vec<ExtensionSpec>>,
+    pub default_extensions: Option<Vec<SessionExtensionOverride>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idle_peek_debounce_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]

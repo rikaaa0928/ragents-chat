@@ -1,0 +1,82 @@
+auto_discover_models = true
+
+# 在线仓库配置（默认从 GitHub Pages 静态仓库拉取）；
+# 若部署为离线/内网 Docker Compose 环境，运行 `./scripts/prepare-bundle.sh` 生成本地仓库后，
+# 可将下方两条 `index_url` 替换为容器挂载目录：
+#   index_url = "/etc/ragents/registry/default/index.json"
+#   index_url = "/etc/ragents/registry/chatroom/index.json"
+[[extensions.repositories]]
+name = "default"
+index_url = "https://rikaaa0928.github.io/ragents/index.json"
+enabled = true
+
+[[extensions.repositories]]
+name = "chatroom"
+index_url = "https://rikaaa0928.github.io/ragents-chat/index.json"
+enabled = true
+
+[[extensions.install]]
+id = "shell"
+version = "0.1.0"
+enabled = true
+config = { default_timeout_seconds = 600, max_output_lines = 2000, max_output_bytes = 51200 }
+
+[[extensions.install]]
+id = "file_editor"
+version = "0.1.0"
+enabled = true
+
+[[extensions.install]]
+id = "image_viewer"
+version = "0.1.0"
+enabled = true
+
+[[extensions.install]]
+id = "agents_md"
+version = "0.1.0"
+enabled = true
+
+[[extensions.install]]
+id = "skills"
+version = "0.1.0"
+enabled = true
+config = { include_workspace = true, include_global = false }
+
+[[extensions.install]]
+id = "compaction"
+version = "0.1.0"
+enabled = true
+config = { enabled = true, trigger_tokens = 400000, keep_recent_tokens = 64000 }
+
+[[extensions.install]]
+id = "session_history"
+version = "0.1.0"
+enabled = true
+
+[[extensions.install]]
+id = "permissions"
+version = "0.1.0"
+enabled = true
+
+[[extensions.install]]
+id = "chatroom:chatroom"
+version = "0.1.0"
+enabled = true
+filter_env = ["RAGENTS_CHAT_AUTH_TOKEN"]
+
+[[extensions.install]]
+id = "chatroom:browser"
+version = "0.1.0"
+enabled = true
+filter_env = ["RAGENTS_CHAT_AUTH_TOKEN"]
+
+# 可选：放行 browser WASM 扩展直连 chatroom-server browser_bridge 网关
+# [[extensions.interceptors]]
+# id = "browser_interceptor"
+# extension_id = "chatroom:browser_interceptor"
+# version = "0.1.0"
+# hooks = ["evaluate_permission"]
+# priority = 50
+# fail_policy = "fail_closed"
+# enabled = true
+# config = { allowed_hosts = ["ragents-chat.ip.rikaaa0928.moe"], allowed_path_prefixes = ["/api/v1/ext/browser_bridge/agent/"] }

@@ -1,0 +1,11 @@
+[package]
+name = "browser_interceptor"
+version = "0.1.0"
+kind = "daemon_interceptor"
+wit_version = "^1.0.0"
+description = "Daemon permission interceptor allowing browser extension requests to chatroom browser_bridge gateway"
+wasm_file = "target/wasm32-wasip2/release/ragent_browser_interceptor.wasm"
+
+[defaults]
+enabled = true
+config = {}

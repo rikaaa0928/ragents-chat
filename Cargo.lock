@@ -1969,7 +1969,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 [[package]]
 name = "ragents-apiserver"
 version = "0.1.0"
-source = "git+https://github.com/rikaaa0928/ragents.git?branch=main#4b0636880bca57f090f91279828f028e8a034c14"
+source = "git+https://github.com/rikaaa0928/ragents.git?branch=main#b4607f36de5a858cfd4e8cc913d288c6708fc39f"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1982,18 +1982,20 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "toml 0.8.23",
  "tower-http",
+ "url",
  "uuid",
 ]
 
 [[package]]
 name = "ragents-client"
 version = "0.1.0"
-source = "git+https://github.com/rikaaa0928/ragents.git?branch=main#4b0636880bca57f090f91279828f028e8a034c14"
+source = "git+https://github.com/rikaaa0928/ragents.git?branch=main#b4607f36de5a858cfd4e8cc913d288c6708fc39f"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2018,7 +2020,7 @@ dependencies = [
 [[package]]
 name = "ragents-core"
 version = "0.1.0"
-source = "git+https://github.com/rikaaa0928/ragents.git?branch=main#4b0636880bca57f090f91279828f028e8a034c14"
+source = "git+https://github.com/rikaaa0928/ragents.git?branch=main#b4607f36de5a858cfd4e8cc913d288c6708fc39f"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2047,7 +2049,7 @@ dependencies = [
 [[package]]
 name = "ragents-daemon"
 version = "0.1.0"
-source = "git+https://github.com/rikaaa0928/ragents.git?branch=main#4b0636880bca57f090f91279828f028e8a034c14"
+source = "git+https://github.com/rikaaa0928/ragents.git?branch=main#b4607f36de5a858cfd4e8cc913d288c6708fc39f"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2062,17 +2064,19 @@ dependencies = [
  "reqwest 0.13.5",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "toml 0.8.23",
+ "url",
  "uuid",
 ]
 
 [[package]]
 name = "ragents-protocol"
 version = "0.1.0"
-source = "git+https://github.com/rikaaa0928/ragents.git?branch=main#4b0636880bca57f090f91279828f028e8a034c14"
+source = "git+https://github.com/rikaaa0928/ragents.git?branch=main#b4607f36de5a858cfd4e8cc913d288c6708fc39f"
 dependencies = [
  "chrono",
  "openresponses-rust",
