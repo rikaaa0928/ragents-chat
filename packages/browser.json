@@ -1,0 +1,27 @@
+{
+  "description": "Managed browser tab control, snapshots, and vision automation for chatroom agents",
+  "kind": "session_wasm",
+  "latest": "0.1.0",
+  "name": "browser",
+  "versions": {
+    "0.1.0": {
+      "defaults": {
+        "config": {},
+        "enabled": true
+      },
+      "mirrors": [],
+      "security": {
+        "permissions_hint": {
+          "filter_env": [
+            "RAGENTS_CHAT_AUTH_TOKEN"
+          ]
+        }
+      },
+      "sha256": "763f842d889a54d669674e4a84690db494a104e7c3cb3f2850e2ac7a5ec06547",
+      "size_bytes": 475757,
+      "wasm_url": "blobs/browser-0.1.0.wasm",
+      "wit_version": "^1.0.0",
+      "yanked": false
+    }
+  }
+}

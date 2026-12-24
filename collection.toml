@@ -1,0 +1,6 @@
+schema_version = 1
+
+[[repositories]]
+name = "chatroom"
+index_url = "https://rikaaa0928.github.io/ragents-chat/index.json"
+enabled = true

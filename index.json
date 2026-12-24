@@ -1,0 +1,29 @@
+{
+  "extensions": {
+    "browser": {
+      "description": "Managed browser tab control, snapshots, and vision automation for chatroom agents",
+      "kind": "session_wasm",
+      "latest": "0.1.0",
+      "package_path": "packages/browser.json"
+    },
+    "browser_interceptor": {
+      "description": "Daemon permission interceptor allowing browser extension requests to chatroom browser_bridge gateway",
+      "kind": "daemon_interceptor",
+      "latest": "0.1.0",
+      "package_path": "packages/browser_interceptor.json"
+    },
+    "chatroom": {
+      "description": "Multi-agent chatroom communication, schedules, room prompts, and room switching tools",
+      "kind": "session_wasm",
+      "latest": "0.1.0",
+      "package_path": "packages/chatroom.json"
+    }
+  },
+  "repo": {
+    "description": "Official chatroom and browser extensions for ragents-chat",
+    "homepage": "https://github.com/rikaaa0928/ragents-chat",
+    "name": "chatroom",
+    "updated_at": "2026-12-24T05:21:23Z"
+  },
+  "schema_version": 1
+}

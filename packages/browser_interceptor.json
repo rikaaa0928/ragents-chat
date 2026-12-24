@@ -1,0 +1,23 @@
+{
+  "description": "Daemon permission interceptor allowing browser extension requests to chatroom browser_bridge gateway",
+  "kind": "daemon_interceptor",
+  "latest": "0.1.0",
+  "name": "browser_interceptor",
+  "versions": {
+    "0.1.0": {
+      "defaults": {
+        "config": {},
+        "enabled": true
+      },
+      "mirrors": [],
+      "security": {
+        "permissions_hint": {}
+      },
+      "sha256": "084e93d079f578e26422620fe952a2ef698c9cac28d4fd19c73ba171c719a150",
+      "size_bytes": 299595,
+      "wasm_url": "blobs/browser_interceptor-0.1.0.wasm",
+      "wit_version": "^1.0.0",
+      "yanked": false
+    }
+  }
+}

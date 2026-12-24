@@ -1,0 +1,27 @@
+{
+  "description": "Multi-agent chatroom communication, schedules, room prompts, and room switching tools",
+  "kind": "session_wasm",
+  "latest": "0.1.0",
+  "name": "chatroom",
+  "versions": {
+    "0.1.0": {
+      "defaults": {
+        "config": {},
+        "enabled": true
+      },
+      "mirrors": [],
+      "security": {
+        "permissions_hint": {
+          "filter_env": [
+            "RAGENTS_CHAT_AUTH_TOKEN"
+          ]
+        }
+      },
+      "sha256": "0bd022cd37e41d49b04e56fb2c37ba1873566f39d12b9d7195b6c5f9455dcf60",
+      "size_bytes": 648284,
+      "wasm_url": "blobs/chatroom-0.1.0.wasm",
+      "wit_version": "^1.0.0",
+      "yanked": false
+    }
+  }
+}
