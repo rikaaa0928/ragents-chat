@@ -7972,6 +7972,8 @@ async fn test_publish_ext_registry_ragent_ext_toml_and_manager_tool_isolation_e2
             name: "chatroom".to_string(),
             index_url: format!("file://{}/index.json", chatroom_reg_dir.display()),
             enabled: true,
+            allow: vec![],
+            deny: vec![],
         })
         .unwrap();
 
@@ -7999,6 +8001,8 @@ async fn test_publish_ext_registry_ragent_ext_toml_and_manager_tool_isolation_e2
                 name: "default".to_string(),
                 index_url: format!("file://{}/index.json", default_reg_dir.display()),
                 enabled: true,
+                allow: vec![],
+                deny: vec![],
             })
             .unwrap();
         for ext_name in ["shell", "compaction", "permissions", "file_editor"] {
