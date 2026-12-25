@@ -870,7 +870,7 @@ async fn test_room_prompts_lifecycle_permissions_and_session_sync() {
     ] {
         let sess = ragents_client.get_session(sid).await.unwrap().unwrap();
         let chat_ext = sess
-            .spec
+            .mut_spec
             .extensions
             .iter()
             .find(|e| e.id == chatroom_id)

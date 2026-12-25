@@ -10,11 +10,11 @@
 | `ragents-chat` 领域实体 | `ragents-apiserver` 核心原语 | 绑定规则 |
 | :--- | :--- | :--- |
 | `RoomAgent` | `Session`（`active_session_id`） | 全局标准 Agent 可加入多个房间（`room_memberships`），但同一时刻最多锁定并活跃于 1 个 `active_room_id`。跨房切换或上下文压缩均通过 `SessionSourceKind::ContinuedFrom` 继承全量历史上下文生成新 `Session`（并关闭旧 `Session`），同步记录至 `session_chain` |
-| `agent_workspace_permissions` | `SessionSpec.permissions` | 按 `(agent_id, node_id, workspace_path)`（`Floating` 按 `(agent_id, "__floating__", room_id)`）持久化保存与按目标房间还原授权策略；移除关联同一工作区键的最后一个房间时清理规则 |
+| `agent_workspace_permissions` | `SessionMutSpec.permissions` | 按 `(agent_id, node_id, workspace_path)`（`Floating` 按 `(agent_id, "__floating__", room_id)`）持久化保存与按目标房间还原授权策略；移除关联同一工作区键的最后一个房间时清理规则 |
 | `Pinned` 房间 (`node:workspace_path`) | `SchedulingMode::Pinned` | 群内处于该活跃房间的 Agent 绑定同一 `node_id`、`workspace_path`，并将 `/tmp/ragents/rooms/<room_id>` 注入 `extra_tmp_dirs` |
-| `Floating` 房间 | `SchedulingMode::Floating` | 房间动态黏性绑定在线节点并将 `/tmp/ragents/rooms/<room_id>` 作为首条 `extra_tmp_dirs`（成为所有 Agent 的共享 `cwd`）；支持手动或故障时通过 `PATCH /api/v1/sessions/{id}` 迁移 `bound_node_id` |
-| 公共 Prompt (`room_prompts`) & 跨房视图 (`joined_rooms`) | `SessionSpec.extensions["chatroom:chatroom"].config` | 变更 `room_prompts` 或成员/锁定状态时，同步 `PATCH /api/v1/sessions/{id}` 更新插件配置，在下一轮 Turn/Activation 的 Prompt 第 4 段只读拼入 `<joined_rooms>` 与 `<room_prompt>` |
-| `@Manager` 权限裁剪 & 浏览器插件挂载 | `SessionSpec.extensions` (`SessionExtensionOverride`) | 创建 `@Manager` 时遍历 `GET /api/v1/extensions` 将除 `compaction` 与 `chatroom:chatroom` 外的全部扩展显式置 `enabled: false`；房间绑定浏览器时动态注入 `chatroom:browser` 配置与凭据，并由集群拦截器 `chatroom:browser_interceptor` 放行至 `browser_bridge` 内部网关 |
+| `Floating` 房间 | `SchedulingMode::Floating` | 房间动态黏性绑定在线节点并将 `/tmp/ragents/rooms/<room_id>` 作为首条 `extra_tmp_dirs`（成为所有 Agent 的共享 `cwd`）；支持通过 `mut_spec.bound_node_id`（`CreateSessionRequest` / `PATCH /api/v1/sessions/{id}`）设定或迁移黏性节点 |
+| 公共 Prompt (`room_prompts`) & 跨房视图 (`joined_rooms`) | `SessionMutSpec.extensions["chatroom:chatroom"].config` | 变更 `room_prompts` 或成员/锁定状态时，同步 `PATCH /api/v1/sessions/{id}` 更新插件配置，在下一轮 Turn/Activation 的 Prompt 第 4 段只读拼入 `<joined_rooms>` 与 `<room_prompt>` |
+| `@Manager` 权限裁剪 & 浏览器插件挂载 | `SessionMutSpec.extensions` (`SessionExtensionOverride`) | 创建 `@Manager` 时遍历 `GET /api/v1/extensions` 将除 `compaction` 与 `chatroom:chatroom` 外的全部扩展显式置 `enabled: false`；房间绑定浏览器时动态注入 `chatroom:browser` 配置与凭据，并由集群拦截器 `chatroom:browser_interceptor` 放行至 `browser_bridge` 内部网关 |
 
 ---
 

@@ -105,7 +105,7 @@ CRITICAL RULES FOR CHATROOM INTERACTION:\n\
    - ONLY put an Agent in `mentions` when you are explicitly asking that Agent to perform a task or answer a question.\n\
    - NEVER put other Agents in `mentions` when delivering a final summary to @Human, or when merely referencing, thanking, or agreeing with a teammate.\n\
    - Do NOT repeat `@Name` at the beginning of `content` if `Name` is already in `mentions` (the UI automatically renders `mentions` badges).\n\
-   - Queue delivery mode (`delivery_mode`): defaults to `\"pending\"` (waits in the target agent's blocking queue until their active turn finishes, then runs in a clean new turn). Pass `delivery_mode: \"realtime\"` ONLY when you urgently need to interject/update a busy teammate mid-turn at their next tool/turn boundary.\n\
+   - Queue delivery mode (`delivery_mode`): defaults to `\"realtime\"` (injects mid-turn at the next tool/turn boundary if an @mentioned target agent is currently busy). Pass `delivery_mode: \"pending\"` when you want to queue behind a teammate's active turn and run in a clean new turn without interrupting them.\n\
 3. NO MEANINGLESS ACKS, SIGN-OFFS, OR REPETITIVE SUMMARIES:\n\
    - NEVER post pure acknowledgments, sign-offs, or polite echoes (e.g., \"确认无误 ✅\", \"收到，进入待命状态\", \"完全同意 @xxx 的方案\").\n\
    - Even if another Agent @mentioned you, if the task is already complete or you have no new substantive information to add, DO NOT call `chatroom_speak`—simply finish your internal turn with a brief private note or summary in your own words.\n\
@@ -440,7 +440,7 @@ CRITICAL RULES FOR CHATROOM INTERACTION:\n\
                         "delivery_mode": {
                             "type": "string",
                             "enum": ["pending", "realtime"],
-                            "description": "Optional queue delivery mode when notifying @mentioned target agent(s) (default 'pending'): 'pending' queues behind any active turn and starts a fresh turn once finished; 'realtime' injects mid-turn at the next tool/turn boundary if the target agent is currently busy (applies only when explicitly mentioning target agent(s))."
+                            "description": "Optional queue delivery mode when notifying @mentioned target agent(s) (default 'realtime'): 'realtime' injects mid-turn at the next tool/turn boundary if the target agent is currently busy (applies only when explicitly mentioning target agent(s)); 'pending' queues behind any active turn and starts a fresh turn once finished."
                         }
                     },
                     "required": ["content"]

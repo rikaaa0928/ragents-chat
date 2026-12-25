@@ -540,7 +540,7 @@ async fn test_decoupled_multi_room_lock_free_switch_permissions_and_pagination_e
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(old_sess.spec.desired_phase, DesiredSessionPhase::Closed);
+    assert_eq!(old_sess.mut_spec.desired_phase, DesiredSessionPhase::Closed);
 
     let new_sess = ragents_client
         .get_session(&switched_ag.active_session_id)
@@ -556,7 +556,7 @@ async fn test_decoupled_multi_room_lock_free_switch_permissions_and_pagination_e
         new_sess.spec.sources
     );
     assert!(new_sess
-        .spec
+        .mut_spec
         .permissions
         .file_read
         .as_ref()

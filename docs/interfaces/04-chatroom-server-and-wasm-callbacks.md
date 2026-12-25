@@ -22,7 +22,7 @@
 
 | 工具名 | 目标内部端点 | 主要入参载荷 | 权限与行为约束 |
 | :--- | :--- | :--- | :--- |
-| `chatroom_speak` | `POST /api/v1/internal/agent-speak` | `{ agent_id, content, mentions?, visible_to?, reply_to_seq?, delivery_mode?: "pending"\|"realtime" }` | 向当前活跃房间投递公开发言并刷新当前房间锁定计时器；仅当显式 `@mention` 非 Human 目标时，`delivery_mode: "realtime"` 方生效 |
+| `chatroom_speak` | `POST /api/v1/internal/agent-speak` | `{ agent_id, content, mentions?, visible_to?, reply_to_seq?, delivery_mode?: "realtime"\|"pending" }` | 向当前活跃房间投递发言并刷新锁定计时器；默认 `delivery_mode = "realtime"`（仅当显式 `@mention` 非 Human 目标时生效，显式传 `"pending"` 则排队等对方当前回合完成后处理） |
 | `chatroom_search_messages` | `POST /api/v1/internal/search-messages` | `{ agent_id, query?, sender_name?, start_time?, end_time?, page?, page_size?, sort? }` | 在当前活跃房间内按关键词、发送者、UTC+8 时间范围分页检索历史消息（自动过滤暗语可见性） |
 | `chatroom_get_context` | `POST /api/v1/internal/room-context` | `{ agent_id, start_seq?, end_seq?, before_seq?, limit? }` | 在当前活跃房间内按序号区间或游标回溯拉取上下文切片（单次上限 100 条，自动过滤暗语可见性） |
 | `chatroom_enter_room` | `POST /api/v1/internal/enter-room` | `{ agent_id, room, reason? }` | 仅限标准智能体切往已加入的目标房间（`room_id` 或房间名）；写入 `pending_handoff_room_id`，待当前 Turn 完成后干净执行全量上下文 `ContinuedFrom` 切换 |

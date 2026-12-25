@@ -374,8 +374,16 @@ async fn test_chatroom_extension_speak_delivery_mode_validation_and_schema() {
     assert_eq!(delivery_schema["type"], "string");
     assert_eq!(delivery_schema["enum"], json!(["pending", "realtime"]));
     assert!(
-        prepared.system_prompt.contains("delivery_mode"),
-        "chatroom protocol prompt should document delivery_mode"
+        prepared
+            .system_prompt
+            .contains("defaults to `\"realtime\"`"),
+        "chatroom protocol prompt should document realtime default for delivery_mode"
+    );
+    let post_default: PostMessageRequest =
+        serde_json::from_value(json!({ "content": "hi" })).expect("PostMessageRequest default");
+    assert!(
+        post_default.is_realtime,
+        "PostMessageRequest must default is_realtime=true"
     );
 
     let invalid_res = manager
@@ -452,7 +460,8 @@ impl ModelBackend for AgentDeliveryModeBackend {
                             name: "chatroom_speak".into(),
                             arguments: json!({
                                 "content": "常规排队通知：请完成后按这个标准收尾",
-                                "mentions": ["Worker"]
+                                "mentions": ["Worker"],
+                                "delivery_mode": "pending"
                             })
                             .to_string(),
                             status: Some(FunctionCallStatus::Completed),
@@ -463,8 +472,7 @@ impl ModelBackend for AgentDeliveryModeBackend {
                             name: "chatroom_speak".into(),
                             arguments: json!({
                                 "content": "紧急实时插话：先别提交，马上改用方案 B",
-                                "mentions": ["Worker"],
-                                "delivery_mode": "realtime"
+                                "mentions": ["Worker"]
                             })
                             .to_string(),
                             status: Some(FunctionCallStatus::Completed),

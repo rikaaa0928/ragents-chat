@@ -202,7 +202,7 @@ impl RoomCoordinator {
                                     &agent.agent_id,
                                     &pk_node,
                                     &pk_ws,
-                                    &sess.spec.permissions,
+                                    &sess.mut_spec.permissions,
                                 );
                             }
                         }

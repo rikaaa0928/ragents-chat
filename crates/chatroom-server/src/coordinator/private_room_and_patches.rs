@@ -309,21 +309,24 @@ impl RoomCoordinator {
             .ragents_client
             .patch_session(
                 &updated.active_session_id,
-                PatchSessionSpecRequest {
-                    desired_phase: None,
-                    system_prompt: if prompt_changed {
-                        Some(updated.persona_prompt.clone())
-                    } else {
-                        None
-                    },
-                    model: Some(ModelRequestSpec {
-                        name: updated.model.clone(),
-                        temperature: None,
-                        max_output_tokens: None,
-                        reasoning: reasoning_cfg,
-                        built_in_tools: build_built_in_tools(updated.web_search),
+                PatchSessionRequest {
+                    metadata: None,
+                    mut_spec: Some(SessionMutSpecPatch {
+                        desired_phase: None,
+                        system_prompt: if prompt_changed {
+                            Some(Some(updated.persona_prompt.clone()))
+                        } else {
+                            None
+                        },
+                        model: Some(Some(ModelRequestSpec {
+                            name: updated.model.clone(),
+                            temperature: None,
+                            max_output_tokens: None,
+                            reasoning: reasoning_cfg,
+                            built_in_tools: build_built_in_tools(updated.web_search),
+                        })),
+                        ..Default::default()
                     }),
-                    ..Default::default()
                 },
             )
             .await;
@@ -397,7 +400,7 @@ impl RoomCoordinator {
                         agent_id,
                         &pk_node,
                         &pk_ws,
-                        &sess.spec.permissions,
+                        &sess.mut_spec.permissions,
                     );
                 }
             }
@@ -409,9 +412,12 @@ impl RoomCoordinator {
                 .ragents_client
                 .patch_session(
                     &res.removed_agent.active_session_id,
-                    PatchSessionSpecRequest {
-                        desired_phase: Some(DesiredSessionPhase::Closed),
-                        ..Default::default()
+                    PatchSessionRequest {
+                        metadata: None,
+                        mut_spec: Some(SessionMutSpecPatch {
+                            desired_phase: Some(DesiredSessionPhase::Closed),
+                            ..Default::default()
+                        }),
                     },
                 )
                 .await;
@@ -487,7 +493,7 @@ impl RoomCoordinator {
                                 &ag.agent_id,
                                 &pk_node,
                                 &pk_ws,
-                                &sess.spec.permissions,
+                                &sess.mut_spec.permissions,
                             );
                         }
                     }
@@ -501,9 +507,12 @@ impl RoomCoordinator {
                 .ragents_client
                 .patch_session(
                     &mgr.active_session_id,
-                    PatchSessionSpecRequest {
-                        desired_phase: Some(DesiredSessionPhase::Closed),
-                        ..Default::default()
+                    PatchSessionRequest {
+                        metadata: None,
+                        mut_spec: Some(SessionMutSpecPatch {
+                            desired_phase: Some(DesiredSessionPhase::Closed),
+                            ..Default::default()
+                        }),
                     },
                 )
                 .await;
@@ -515,9 +524,12 @@ impl RoomCoordinator {
                     .ragents_client
                     .patch_session(
                         &ag.active_session_id,
-                        PatchSessionSpecRequest {
-                            desired_phase: Some(DesiredSessionPhase::Closed),
-                            ..Default::default()
+                        PatchSessionRequest {
+                            metadata: None,
+                            mut_spec: Some(SessionMutSpecPatch {
+                                desired_phase: Some(DesiredSessionPhase::Closed),
+                                ..Default::default()
+                            }),
                         },
                     )
                     .await;

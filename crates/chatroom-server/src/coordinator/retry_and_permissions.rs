@@ -323,7 +323,7 @@ impl RoomCoordinator {
                 &mut rules,
             );
             collect_layer_rules(
-                &n.spec.granted_permissions,
+                &n.mut_spec.granted_permissions,
                 "node_grant",
                 "节点全局授权 (AllowNode)",
                 true,
@@ -339,7 +339,7 @@ impl RoomCoordinator {
                     matched_keys.push(ws_str.clone());
                 }
                 for key in matched_keys {
-                    if let Some(ws_layer) = n.spec.workspace_permissions.get(&key) {
+                    if let Some(ws_layer) = n.mut_spec.workspace_permissions.get(&key) {
                         collect_layer_rules(
                             ws_layer,
                             "workspace_grant",
@@ -355,7 +355,7 @@ impl RoomCoordinator {
 
         if let Some(s) = session {
             collect_layer_rules(
-                &s.spec.permissions,
+                &s.mut_spec.permissions,
                 "session_grant",
                 "本 Agent 会话授权 (AllowSession)",
                 true,
@@ -446,7 +446,7 @@ impl RoomCoordinator {
 
         match req.scope.as_str() {
             "session_grant" => {
-                let mut perms = session.spec.permissions.clone();
+                let mut perms = session.mut_spec.permissions.clone();
                 if !perms.revoke_rule(&req.category, &req.list_kind, &req.rule) {
                     anyhow::bail!("未在当前会话权限中找到规则: {}", req.rule);
                 }
@@ -454,9 +454,12 @@ impl RoomCoordinator {
                     .ragents_client
                     .patch_session(
                         &target_session_id,
-                        PatchSessionSpecRequest {
-                            permissions: Some(perms),
-                            ..Default::default()
+                        PatchSessionRequest {
+                            metadata: None,
+                            mut_spec: Some(SessionMutSpecPatch {
+                                permissions: Some(perms),
+                                ..Default::default()
+                            }),
                         },
                     )
                     .await?;
@@ -469,7 +472,7 @@ impl RoomCoordinator {
                                 &agent.agent_id,
                                 &pk_node,
                                 &pk_ws,
-                                &session.spec.permissions,
+                                &session.mut_spec.permissions,
                             );
                         }
                     }
@@ -484,7 +487,7 @@ impl RoomCoordinator {
                     .get_node(&nid)
                     .await?
                     .ok_or_else(|| anyhow::anyhow!("节点 {nid} 不存在"))?;
-                let mut ws_map = node.spec.workspace_permissions.clone();
+                let mut ws_map = node.mut_spec.workspace_permissions.clone();
                 let mut removed = false;
                 if let SchedulingMode::Pinned {
                     ref workspace_path, ..
@@ -508,9 +511,12 @@ impl RoomCoordinator {
                 self.ragents_client
                     .patch_node(
                         &nid,
-                        PatchNodeSpecRequest {
-                            workspace_permissions: Some(ws_map),
-                            ..Default::default()
+                        PatchNodeRequest {
+                            metadata: None,
+                            mut_spec: Some(NodeMutSpecPatch {
+                                workspace_permissions: Some(ws_map),
+                                ..Default::default()
+                            }),
                         },
                     )
                     .await?;
@@ -524,16 +530,19 @@ impl RoomCoordinator {
                     .get_node(&nid)
                     .await?
                     .ok_or_else(|| anyhow::anyhow!("节点 {nid} 不存在"))?;
-                let mut granted = node.spec.granted_permissions.clone();
+                let mut granted = node.mut_spec.granted_permissions.clone();
                 if !granted.revoke_rule(&req.category, &req.list_kind, &req.rule) {
                     anyhow::bail!("未在节点全局授权中找到规则: {}", req.rule);
                 }
                 self.ragents_client
                     .patch_node(
                         &nid,
-                        PatchNodeSpecRequest {
-                            granted_permissions: Some(granted),
-                            ..Default::default()
+                        PatchNodeRequest {
+                            metadata: None,
+                            mut_spec: Some(NodeMutSpecPatch {
+                                granted_permissions: Some(granted),
+                                ..Default::default()
+                            }),
                         },
                     )
                     .await?;

@@ -453,11 +453,12 @@ impl RoomCoordinator {
                 let Ok(Some(sess)) = client.get_session(&agent.active_session_id).await else {
                     return;
                 };
-                if !cluster_has_browser && !sess.spec.extensions.iter().any(|e| e.id == browser_id)
+                if !cluster_has_browser
+                    && !sess.mut_spec.extensions.iter().any(|e| e.id == browser_id)
                 {
                     return;
                 }
-                let mut exts = sess.spec.extensions.clone();
+                let mut exts = sess.mut_spec.extensions.clone();
                 if self.apply_browser_extension_spec(
                     &mut exts,
                     &room_id,
@@ -468,9 +469,12 @@ impl RoomCoordinator {
                     let _ = client
                         .patch_session(
                             &agent.active_session_id,
-                            PatchSessionSpecRequest {
-                                extensions: Some(exts),
-                                ..Default::default()
+                            PatchSessionRequest {
+                                metadata: None,
+                                mut_spec: Some(SessionMutSpecPatch {
+                                    extensions: Some(exts),
+                                    ..Default::default()
+                                }),
                             },
                         )
                         .await;
@@ -503,7 +507,7 @@ impl RoomCoordinator {
         };
         let chatroom_id = Self::chatroom_extension_id();
         let desired_cfg = self.build_chatroom_extension_config(&agent, &room);
-        let mut exts = sess.spec.extensions.clone();
+        let mut exts = sess.mut_spec.extensions.clone();
         let mut changed = false;
         for ext in &mut exts {
             if ext.id == chatroom_id && ext.config_patch.as_ref() != Some(&desired_cfg) {
@@ -536,9 +540,12 @@ impl RoomCoordinator {
                 .ragents_client
                 .patch_session(
                     &agent.active_session_id,
-                    PatchSessionSpecRequest {
-                        extensions: Some(exts),
-                        ..Default::default()
+                    PatchSessionRequest {
+                        metadata: None,
+                        mut_spec: Some(SessionMutSpecPatch {
+                            extensions: Some(exts),
+                            ..Default::default()
+                        }),
                     },
                 )
                 .await;

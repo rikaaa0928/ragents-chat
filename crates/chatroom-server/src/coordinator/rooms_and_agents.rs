@@ -201,9 +201,6 @@ impl RoomCoordinator {
             "ragents.chat.role_title".to_string(),
             "聊天室管家".to_string(),
         );
-        if let Some(ref sticky_nid) = room.node_id {
-            labels.insert("ragents.io/preferred-node".to_string(), sticky_nid.clone());
-        }
 
         let permissions = PermissionPolicyLayer::default();
 
@@ -215,12 +212,18 @@ impl RoomCoordinator {
             .ragents_client
             .create_session(CreateSessionRequest {
                 session_id: None,
-                labels,
+                metadata: CreateMetadata {
+                    labels,
+                    ..Default::default()
+                },
                 spec: SessionSpec {
                     scheduling: scheduling.clone(),
                     sources: vec![],
                     producer: None,
+                },
+                mut_spec: SessionMutSpec {
                     desired_phase: DesiredSessionPhase::Open,
+                    bound_node_id: room.node_id.clone().map(NodeId::new),
                     system_prompt: Some(mgr.manager_system_prompt.clone()),
                     model: Some(ModelRequestSpec {
                         name: model_name.clone(),
@@ -233,7 +236,6 @@ impl RoomCoordinator {
                     permissions,
                     extra_tmp_dirs,
                     tolerations: vec![],
-                    local_dev_extensions: vec![],
                 },
                 initial_message: None,
             })
@@ -523,9 +525,6 @@ impl RoomCoordinator {
             "ragents.chat.role_title".to_string(),
             req.role_title.clone(),
         );
-        if let Some(ref pref_nid) = preferred_floating_node {
-            labels.insert("ragents.io/preferred-node".to_string(), pref_nid.clone());
-        }
 
         let permissions = PermissionPolicyLayer::default();
 
@@ -533,12 +532,18 @@ impl RoomCoordinator {
             .ragents_client
             .create_session(CreateSessionRequest {
                 session_id: None,
-                labels,
+                metadata: CreateMetadata {
+                    labels,
+                    ..Default::default()
+                },
                 spec: SessionSpec {
                     scheduling: scheduling.clone(),
                     sources: vec![],
                     producer: None,
+                },
+                mut_spec: SessionMutSpec {
                     desired_phase: DesiredSessionPhase::Open,
+                    bound_node_id: preferred_floating_node.map(NodeId::new),
                     system_prompt: Some(req.persona_prompt.clone()),
                     model: Some(ModelRequestSpec {
                         name: model_name.clone(),
@@ -551,7 +556,6 @@ impl RoomCoordinator {
                     permissions,
                     extra_tmp_dirs,
                     tolerations: vec![],
-                    local_dev_extensions: vec![],
                 },
                 initial_message: None,
             })

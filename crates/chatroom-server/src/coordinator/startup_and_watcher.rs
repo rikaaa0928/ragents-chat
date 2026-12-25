@@ -109,10 +109,13 @@ impl RoomCoordinator {
                 .ragents_client
                 .patch_session(
                     &sid,
-                    PatchSessionSpecRequest {
-                        bound_node_id: Some(Some(target_nid.clone())),
-                        extra_tmp_dirs: Some(extra_tmp.clone()),
-                        ..Default::default()
+                    PatchSessionRequest {
+                        metadata: None,
+                        mut_spec: Some(SessionMutSpecPatch {
+                            bound_node_id: Some(Some(target_nid.clone())),
+                            extra_tmp_dirs: Some(extra_tmp.clone()),
+                            ..Default::default()
+                        }),
                     },
                 )
                 .await;
@@ -198,7 +201,7 @@ impl RoomCoordinator {
         let sess_hist_id = CanonicalExtensionId::parse("session_history").expect("valid id");
         let perms_id = CanonicalExtensionId::parse("permissions").expect("valid id");
         let chatroom_id = Self::chatroom_extension_id();
-        let mut exts = sess.spec.extensions.clone();
+        let mut exts = sess.mut_spec.extensions.clone();
         let mut ext_changed = false;
         if !ag.is_manager() && !exts.iter().any(|e| e.id == sess_hist_id) {
             exts.push(SessionExtensionOverride {
@@ -243,15 +246,18 @@ impl RoomCoordinator {
         {
             ext_changed = true;
         }
-        if sess.spec.extra_tmp_dirs != extra_tmp || ext_changed {
+        if sess.mut_spec.extra_tmp_dirs != extra_tmp || ext_changed {
             let _ = self
                 .ragents_client
                 .patch_session(
                     &ag.active_session_id,
-                    PatchSessionSpecRequest {
-                        extensions: if ext_changed { Some(exts) } else { None },
-                        extra_tmp_dirs: Some(extra_tmp),
-                        ..Default::default()
+                    PatchSessionRequest {
+                        metadata: None,
+                        mut_spec: Some(SessionMutSpecPatch {
+                            extensions: if ext_changed { Some(exts) } else { None },
+                            extra_tmp_dirs: Some(extra_tmp),
+                            ..Default::default()
+                        }),
                     },
                 )
                 .await;

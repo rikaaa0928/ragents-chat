@@ -101,7 +101,7 @@ impl RoomCoordinator {
                         agent_id,
                         &pk_node,
                         &pk_ws,
-                        &old_sess.spec.permissions,
+                        &old_sess.mut_spec.permissions,
                     );
                 }
             }
@@ -156,7 +156,7 @@ impl RoomCoordinator {
             .collect();
         let mut base_extensions = old_sess_opt
             .as_ref()
-            .map(|s| s.spec.extensions.clone())
+            .map(|s| s.mut_spec.extensions.clone())
             .unwrap_or_else(|| mgr.default_extensions.clone());
         base_extensions.retain(|e| {
             e.id != chatroom_id
@@ -221,11 +221,11 @@ impl RoomCoordinator {
             "ragents.chat.role_title".to_string(),
             agent.role_title.clone(),
         );
-        if target_room.workspace_path.is_none() {
-            if let Some(ref pref_nid) = target_room.node_id {
-                labels.insert("ragents.io/preferred-node".to_string(), pref_nid.clone());
-            }
-        }
+        let bound_node_id = if target_room.workspace_path.is_none() {
+            target_room.node_id.clone().map(NodeId::new)
+        } else {
+            None
+        };
 
         let reasoning_cfg = build_reasoning_config(
             agent.reasoning_effort.as_deref(),
@@ -235,12 +235,18 @@ impl RoomCoordinator {
             .ragents_client
             .create_session(CreateSessionRequest {
                 session_id: None,
-                labels,
+                metadata: CreateMetadata {
+                    labels,
+                    ..Default::default()
+                },
                 spec: SessionSpec {
                     scheduling: target_scheduling.clone(),
                     sources,
                     producer: None,
+                },
+                mut_spec: SessionMutSpec {
                     desired_phase: DesiredSessionPhase::Open,
+                    bound_node_id,
                     system_prompt: Some(agent.persona_prompt.clone()),
                     model: Some(ModelRequestSpec {
                         name: agent.model.clone(),
@@ -253,7 +259,6 @@ impl RoomCoordinator {
                     permissions: restored_permissions,
                     extra_tmp_dirs,
                     tolerations: vec![],
-                    local_dev_extensions: vec![],
                 },
                 initial_message: None,
             })
@@ -264,9 +269,12 @@ impl RoomCoordinator {
             .ragents_client
             .patch_session(
                 &old_sid,
-                PatchSessionSpecRequest {
-                    desired_phase: Some(DesiredSessionPhase::Closed),
-                    ..Default::default()
+                PatchSessionRequest {
+                    metadata: None,
+                    mut_spec: Some(SessionMutSpecPatch {
+                        desired_phase: Some(DesiredSessionPhase::Closed),
+                        ..Default::default()
+                    }),
                 },
             )
             .await;

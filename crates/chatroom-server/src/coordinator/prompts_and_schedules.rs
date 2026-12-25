@@ -37,7 +37,7 @@ impl RoomCoordinator {
                     return Ok::<(), anyhow::Error>(());
                 };
                 let chatroom_id = Self::chatroom_extension_id();
-                let mut exts = sess.spec.extensions.clone();
+                let mut exts = sess.mut_spec.extensions.clone();
                 let mut changed = false;
                 for ext in &mut exts {
                     if ext.id == chatroom_id {
@@ -65,9 +65,12 @@ impl RoomCoordinator {
                     client
                         .patch_session(
                             &sid,
-                            PatchSessionSpecRequest {
-                                extensions: Some(exts),
-                                ..Default::default()
+                            PatchSessionRequest {
+                                metadata: None,
+                                mut_spec: Some(SessionMutSpecPatch {
+                                    extensions: Some(exts),
+                                    ..Default::default()
+                                }),
                             },
                         )
                         .await?;

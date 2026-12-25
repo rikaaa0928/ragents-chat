@@ -224,7 +224,7 @@ pub(crate) fn handle_tools_call(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                None => "pending",
+                None => "realtime",
                 Some(mode) if mode.eq_ignore_ascii_case("pending") => "pending",
                 Some(mode) if mode.eq_ignore_ascii_case("realtime") => "realtime",
                 Some(other) => {

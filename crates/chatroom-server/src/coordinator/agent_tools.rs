@@ -81,7 +81,7 @@ impl RoomCoordinator {
         }
         let cleaned_content = strip_leading_redundant_mentions(&req.content, &mentions);
         let has_agent_mention = mentions.iter().any(|m| !m.eq_ignore_ascii_case("Human"));
-        let effective_is_realtime = req.delivery_mode.unwrap_or_default()
+        let effective_is_realtime = req.delivery_mode.unwrap_or(ScheduleDeliveryMode::Realtime)
             == ScheduleDeliveryMode::Realtime
             && has_agent_mention;
 

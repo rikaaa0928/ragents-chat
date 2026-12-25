@@ -323,7 +323,7 @@ impl ChatroomStore {
                  mentions_json           TEXT NOT NULL DEFAULT '[]',
                  visible_to_json         TEXT NOT NULL DEFAULT '[]',
                  reply_to_seq            INTEGER,
-                 is_realtime             INTEGER NOT NULL DEFAULT 0,
+                 is_realtime             INTEGER NOT NULL DEFAULT 1,
                  source_session_id       TEXT,
                  source_activation_id    TEXT,
                  created_at              TEXT NOT NULL,

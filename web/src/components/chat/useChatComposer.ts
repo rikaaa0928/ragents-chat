@@ -24,7 +24,7 @@ export function useChatComposer({
   restoredDraft,
 }: UseChatComposerArgs) {
     const [inputText, setInputText] = useState('');
-    const [isRealtimeMsg, setIsRealtimeMsg] = useState(false);
+    const [isRealtimeMsg, setIsRealtimeMsg] = useState(true);
     const [mentionBarOpen, setMentionBarOpen] = useState(false);
     const [pendingAttachments, setPendingAttachments] = useState<PendingAttachmentItem[]>([]);
     const [uploadingAttachments, setUploadingAttachments] = useState(false);

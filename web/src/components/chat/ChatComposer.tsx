@@ -369,8 +369,8 @@ export const ChatComposer: React.FC<ChatComposerProps> = React.memo(
                   }`}
                   title={
                     isRealtimeMsg
-                      ? '当前：实时消息（仅对本次 @点名 的成员实时注入，对其余未点名成员按非实时排队/窥屏处理）'
-                      : '当前：非实时消息（默认，点击切换为实时消息）。非实时消息会等待 Agent 当前回合结束后按序投递'
+                      ? '当前：实时消息（默认，点击切换为非实时消息；仅对本次 @点名 的成员实时注入，对其余未点名成员按非实时排队/窥屏处理）'
+                      : '当前：非实时消息（等待 Agent 当前回合结束后按序投递，点击切换为实时消息）'
                   }
                 >
                   {isRealtimeMsg ? (

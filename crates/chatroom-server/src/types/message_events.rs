@@ -67,8 +67,12 @@ pub struct PostMessageRequest {
     pub visible_to: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_to_seq: Option<u64>,
-    #[serde(default)]
+    #[serde(default = "default_is_realtime")]
     pub is_realtime: bool,
+}
+
+fn default_is_realtime() -> bool {
+    true
 }
 
 fn default_human_name() -> String {
