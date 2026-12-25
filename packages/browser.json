@@ -17,9 +17,9 @@
           ]
         }
       },
-      "sha256": "763f842d889a54d669674e4a84690db494a104e7c3cb3f2850e2ac7a5ec06547",
-      "size_bytes": 475757,
-      "wasm_url": "blobs/browser-0.1.0.wasm",
+      "sha256": "5ef2ae09f09b9fa8d38ea55269e071a141748c267c368f7c0b99c856bbce0187",
+      "size_bytes": 455656,
+      "wasm_url": "https://github.com/rikaaa0928/ragents-chat/releases/download/ext/all-r2/browser-0.1.0.wasm",
       "wit_version": "^1.0.0",
       "yanked": false
     }

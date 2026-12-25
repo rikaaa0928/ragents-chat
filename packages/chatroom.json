@@ -17,9 +17,9 @@
           ]
         }
       },
-      "sha256": "0bd022cd37e41d49b04e56fb2c37ba1873566f39d12b9d7195b6c5f9455dcf60",
-      "size_bytes": 648284,
-      "wasm_url": "blobs/chatroom-0.1.0.wasm",
+      "sha256": "3b1362460d423852a05074ec3fc7cfeff5b5f48e1d8777a6c6305e808bc7630e",
+      "size_bytes": 660975,
+      "wasm_url": "https://github.com/rikaaa0928/ragents-chat/releases/download/ext/all-r2/chatroom-0.1.0.wasm",
       "wit_version": "^1.0.0",
       "yanked": false
     }
