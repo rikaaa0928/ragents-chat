@@ -1,0 +1,41 @@
+# Hard and soft file line-count limits enforced by build.rs on compile/check/test.
+# Files default to "ordinary" unless matched by `test_paths` or `generated_paths`.
+
+extensions = [".rs", ".ts", ".tsx", ".js", ".jsx", ".css", ".py"]
+ignore_dirs = [
+  ".git",
+  ".backups",
+  ".ragents-chat",
+  "_gh_pages",
+  "target",
+  "target-linux",
+  "target-wasm",
+  "node_modules",
+  "dist",
+  "ui-demo",
+]
+
+test_paths = [
+  "crates/chatroom-server/src/schedule_tests.rs",
+  "crates/chatroom-server/src/store/tests.rs",
+  "crates/chatroom-server/tests",
+  "extensions/browser/src/tests.rs",
+]
+
+generated_paths = []
+
+[rust]
+warn = 600
+error = 900
+
+[rust_test]
+warn = 800
+error = 1200
+
+[frontend]
+warn = 400
+error = 600
+
+[frontend_test]
+warn = 600
+error = 1000

@@ -21,13 +21,9 @@ pub enum AgentScheduleSpec {
         timezone_offset_minutes: i32,
     },
     /// Fixed interval in seconds (>= 60s)
-    Interval {
-        interval_seconds: u64,
-    },
+    Interval { interval_seconds: u64 },
     /// One-shot trigger at Unix timestamp (ms)
-    Once {
-        run_at_ms: i64,
-    },
+    Once { run_at_ms: i64 },
     /// Standard 5-field cron expression (`min hour dom month dow`) in `timezone_offset_minutes`
     Cron {
         cron_expr: String,
@@ -466,11 +462,11 @@ fn parse_once_timestamp_ms(raw: &str, tz_offset_minutes: i32) -> Result<i64, Str
 }
 
 struct ParsedCron {
-    minutes: u64,      // 0..=59
-    hours: u32,        // 0..=23
+    minutes: u64,       // 0..=59
+    hours: u32,         // 0..=23
     days_of_month: u32, // 1..=31
-    months: u16,       // 1..=12
-    days_of_week: u8,  // 1..=7 (1=Mon .. 7=Sun)
+    months: u16,        // 1..=12
+    days_of_week: u8,   // 1..=7 (1=Mon .. 7=Sun)
 }
 
 impl ParsedCron {
@@ -579,48 +575,5 @@ fn parse_cron_field_u64(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_daily_and_cron_schedule_next_run() {
-        // 2026-11-10 08:30:00 UTC -> 16:30:00 UTC+8 (Tuesday, weekday=2)
-        let base_utc = DateTime::parse_from_rfc3339("2026-11-10T08:30:00Z")
-            .unwrap()
-            .timestamp_millis();
-
-        // 1. Daily at 17:00 UTC+8 should trigger same day at 09:00:00Z
-        let spec_same_day = AgentScheduleSpec::Daily {
-            daily_time: "17:00".to_string(),
-            weekdays: vec![],
-            timezone_offset_minutes: 480,
-        };
-        let next_ms = compute_next_run_at_ms(&spec_same_day, base_utc, 0, None)
-            .unwrap()
-            .unwrap();
-        let next_dt = DateTime::from_timestamp_millis(next_ms).unwrap();
-        assert_eq!(next_dt.to_rfc3339(), "2026-11-10T09:00:00+00:00");
-
-        // 2. Daily at 09:00 UTC+8 (already passed today at 16:30 UTC+8) should trigger tomorrow at 01:00:00Z
-        let spec_tomorrow = AgentScheduleSpec::Daily {
-            daily_time: "09:00".to_string(),
-            weekdays: vec![],
-            timezone_offset_minutes: 480,
-        };
-        let next_ms2 = compute_next_run_at_ms(&spec_tomorrow, base_utc, 0, None)
-            .unwrap()
-            .unwrap();
-        let next_dt2 = DateTime::from_timestamp_millis(next_ms2).unwrap();
-        assert_eq!(next_dt2.to_rfc3339(), "2026-11-11T01:00:00+00:00");
-
-        // 3. Cron "0 9 * * 1-5" at UTC+8 should also match 2026-11-11T01:00:00Z
-        let spec_cron = AgentScheduleSpec::Cron {
-            cron_expr: "0 9 * * 1-5".to_string(),
-            timezone_offset_minutes: 480,
-        };
-        let next_ms3 = compute_next_run_at_ms(&spec_cron, base_utc, 0, None)
-            .unwrap()
-            .unwrap();
-        assert_eq!(next_ms3, next_ms2);
-    }
-}
+#[path = "schedule_tests.rs"]
+mod tests;
