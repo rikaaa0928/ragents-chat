@@ -3,12 +3,25 @@ use super::*;
 impl RoomCoordinator {
     pub(super) async fn handle_ragents_event(&self, env: SessionEventEnvelope) {
         match env.event {
+            SessionEvent::ActivationSubmitted { ref items, .. } => {
+                if let Ok(Some(agent)) = self.store.get_agent_by_session(&env.session_id) {
+                    self.on_activation_submitted_for_supervision(
+                        &agent.agent_id,
+                        env.activation_id.as_ref(),
+                        items,
+                    );
+                }
+            }
             SessionEvent::ActivationScheduled { .. } | SessionEvent::ActivationStarted { .. } => {
                 let scheduled_node_id = match &env.event {
                     SessionEvent::ActivationScheduled { node_id, .. } => Some(node_id.clone()),
                     _ => None,
                 };
                 if let Ok(Some(agent)) = self.store.get_agent_by_session(&env.session_id) {
+                    self.on_activation_started_or_scheduled_for_supervision(
+                        &agent.agent_id,
+                        env.activation_id.as_ref(),
+                    );
                     let active_rid = agent.active_room_id.as_deref().unwrap_or(&agent.room_id);
                     if let Some(ref sched_nid) = scheduled_node_id {
                         if !active_rid.is_empty() {
@@ -81,9 +94,25 @@ impl RoomCoordinator {
             }
             SessionEvent::RealtimeMessagesDrained { count, .. } => {
                 if let Ok(Some(agent)) = self.store.get_agent_by_session(&env.session_id) {
+                    let upgraded_to_supervised = self.on_realtime_drained_for_supervision(
+                        &agent.agent_id,
+                        env.activation_id.as_ref(),
+                    );
+                    if upgraded_to_supervised {
+                        self.upgrade_activation_lock_to_real_task(&agent.agent_id);
+                    }
                     self.emit_agent_updated_everywhere(&agent);
                     let active_rid = agent.active_room_id.as_deref().unwrap_or(&agent.room_id);
                     if !active_rid.is_empty() {
+                        if upgraded_to_supervised {
+                            self.emit_flow_status(
+                                active_rid,
+                                format!(
+                                    "[⚡ 实时互动升级] @{} 运行中吸收实时对话消息 -> 本轮已纳入按需发言监督",
+                                    agent.display_name()
+                                ),
+                            );
+                        }
                         self.emit_room_event(ChatroomEvent::AgentActivity {
                             room_id: active_rid.to_string(),
                             agent_id: agent.agent_id,
@@ -250,6 +279,11 @@ impl RoomCoordinator {
                 ..
             } => {
                 if let Ok(Some(agent)) = self.store.get_agent_by_session(&from_session_id) {
+                    self.on_session_compacted_for_supervision(
+                        &agent.agent_id,
+                        env.activation_id.as_ref(),
+                        &continued_activation_id,
+                    );
                     if let Ok(updated) = self.store.update_agent_compaction(
                         &agent.agent_id,
                         compaction_session_id,
@@ -530,6 +564,7 @@ impl RoomCoordinator {
                         }
                         self.on_agent_activation_finished(
                             &updated,
+                            env.activation_id.as_ref(),
                             is_completed_ok,
                             lock_snapshot,
                             was_silent_peek,

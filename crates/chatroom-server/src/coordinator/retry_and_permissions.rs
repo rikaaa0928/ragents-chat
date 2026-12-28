@@ -47,21 +47,6 @@ impl RoomCoordinator {
             &agent,
         )?;
 
-        {
-            let mut dm_guard = self
-                .direct_mentions
-                .lock()
-                .expect("direct_mentions mutex poisoned");
-            dm_guard.insert(
-                agent.agent_id.clone(),
-                DirectMentionState {
-                    from_human: true,
-                    spoke: false,
-                    nudged: false,
-                },
-            );
-        }
-
         if !agent.is_manager() {
             let lock_secs = self.effective_lock_timeout_secs(&agent);
             let _ = self
@@ -84,8 +69,8 @@ impl RoomCoordinator {
                 .store
                 .mark_membership_synced(&room.room_id, &agent.agent_id, max_seq);
             let resp = self
-                .ragents_client
-                .enqueue_session_message(
+                .enqueue_agent_session_message(
+                    &upd.agent_id,
                     &upd.active_session_id,
                     QueueKind::Pending,
                     EnqueueSessionMessageRequest {
@@ -94,6 +79,7 @@ impl RoomCoordinator {
                         metadata,
                         model_override: None,
                     },
+                    SpeakTrackKind::Supervised,
                 )
                 .await?;
             let act = if let Some(act_id) = resp.spawned_activation_id {
@@ -124,8 +110,7 @@ impl RoomCoordinator {
                 agent.last_delivered_seq,
             )?;
             let resumed = self
-                .ragents_client
-                .resume_session(&upd.active_session_id)
+                .resume_supervised_agent_session(&upd.agent_id, &upd.active_session_id)
                 .await?;
             (upd, resumed.activation)
         };

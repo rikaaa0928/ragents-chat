@@ -287,6 +287,7 @@ impl RoomCoordinator {
             .lock()
             .expect("silent_peek_agents mutex poisoned")
             .remove(agent_id);
+        self.reset_agent_speak_supervision(agent_id);
 
         let switched_agent = self.store.record_agent_room_switch(
             agent_id,
@@ -334,12 +335,13 @@ impl RoomCoordinator {
             agent,
             mgr.default_agent_join_context_limit,
         )?;
-        let from_human = entry_msgs
-            .iter()
-            .any(|m| m.sender_kind == SenderKind::Human);
         let has_realtime = entry_msgs.iter().any(|m| m.is_realtime);
-        let has_mention = entry_msgs.iter().any(|m| {
-            m.mentions
+        let has_supervised_mention = entry_msgs.iter().any(|m| {
+            matches!(
+                m.sender_kind,
+                SenderKind::Human | SenderKind::Agent | SenderKind::Manager
+            ) && m
+                .mentions
                 .iter()
                 .any(|t| t.eq_ignore_ascii_case(&agent.name))
         });
@@ -377,21 +379,6 @@ impl RoomCoordinator {
         self.store
             .mark_membership_synced(&room.room_id, &agent.agent_id, max_seq)?;
 
-        if has_mention || reason == "chatroom_enter_room" {
-            let mut dm_guard = self
-                .direct_mentions
-                .lock()
-                .expect("direct_mentions mutex poisoned");
-            dm_guard.insert(
-                agent.agent_id.clone(),
-                DirectMentionState {
-                    from_human: from_human && has_mention,
-                    spoke: false,
-                    nudged: false,
-                },
-            );
-        }
-
         let mut metadata = build_chatroom_queue_metadata(&entry_msgs, "room_entry", true);
         if entry_msgs.is_empty() {
             metadata.insert(
@@ -407,9 +394,14 @@ impl RoomCoordinator {
             QueueKind::Pending
         };
         self.record_activation_started_lock_snapshot(agent, true);
+        let track_kind = if has_supervised_mention {
+            SpeakTrackKind::Supervised
+        } else {
+            SpeakTrackKind::Unsupervised
+        };
         let resp = self
-            .ragents_client
-            .enqueue_session_message(
+            .enqueue_agent_session_message(
+                &agent.agent_id,
                 &agent.active_session_id,
                 queue_kind,
                 EnqueueSessionMessageRequest {
@@ -418,6 +410,7 @@ impl RoomCoordinator {
                     metadata,
                     model_override: None,
                 },
+                track_kind,
             )
             .await?;
 

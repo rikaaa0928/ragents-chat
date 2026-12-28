@@ -36,11 +36,11 @@ pub(super) fn format_delivery_payload(
             if target_agent.prompt_hint {
                 if last_msg.sender_kind == SenderKind::Human {
                     out.push_str(
-                        "\n\n(Hint: Complete your tool actions, then call `chatroom_speak` to reply; only `mentions` agents who must act next.)",
+                        "\n\n(Hint: Complete any needed actions, then call `chatroom_speak` if a reply is expected; only `mentions` agents who must act next.)",
                     );
                 } else {
                     out.push_str(
-                        "\n\n(Hint: Call `chatroom_speak` only if you have new task output to add; otherwise finish silently.)",
+                        "\n\n(Hint: Call `chatroom_speak` if you need to report results, summarize back to @Human, or hand off next steps; otherwise finish silently.)",
                     );
                 }
             }

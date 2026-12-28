@@ -10,6 +10,8 @@ mod prompts_and_schedules;
 mod retry_and_permissions;
 mod room_switch_and_free_poll;
 mod rooms_and_agents;
+mod speak_nudge;
+mod speak_supervision;
 mod startup_and_watcher;
 mod views_and_queues;
 
@@ -23,6 +25,7 @@ use openresponses_rust::MessageContent;
 use ragents_client::RagentsClient;
 use ragents_protocol::*;
 use rand::Rng;
+use speak_supervision::*;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -30,13 +33,6 @@ use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-
-#[derive(Debug, Clone)]
-pub(super) struct DirectMentionState {
-    pub(super) from_human: bool,
-    pub(super) spoke: bool,
-    pub(super) nudged: bool,
-}
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ActivationLockSnapshot {
@@ -69,7 +65,8 @@ pub struct RoomCoordinator {
     pub started_at: chrono::DateTime<Utc>,
     pub room_event_tx: broadcast::Sender<ChatroomEvent>,
     pub inspector_event_tx: broadcast::Sender<SessionEventEnvelope>,
-    pub(super) direct_mentions: Arc<Mutex<HashMap<String, DirectMentionState>>>,
+    pub(super) speak_supervision: Arc<Mutex<HashMap<String, AgentSpeakSupervision>>>,
+    pub(super) agent_enqueue_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     pub(super) room_peek_states: Arc<Mutex<HashMap<String, RoomPeekState>>>,
     pub(super) room_flow_logs: Arc<Mutex<HashMap<String, VecDeque<RoomFlowLogEntry>>>>,
     pub(super) agent_token_usage: Arc<Mutex<HashMap<String, AgentTokenUsage>>>,
@@ -100,7 +97,8 @@ impl RoomCoordinator {
             started_at: Utc::now(),
             room_event_tx,
             inspector_event_tx,
-            direct_mentions: Arc::new(Mutex::new(HashMap::new())),
+            speak_supervision: Arc::new(Mutex::new(HashMap::new())),
+            agent_enqueue_locks: Arc::new(Mutex::new(HashMap::new())),
             room_peek_states: Arc::new(Mutex::new(HashMap::new())),
             room_flow_logs: Arc::new(Mutex::new(HashMap::new())),
             agent_token_usage: Arc::new(Mutex::new(HashMap::new())),
@@ -568,3 +566,4 @@ impl RoomCoordinator {
 pub use helpers::{
     constant_time_eq, parse_mentions, resolve_explicit_mentions, strip_leading_redundant_mentions,
 };
+pub use speak_nudge::is_auto_nudge_text;

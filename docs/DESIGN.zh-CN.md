@@ -44,8 +44,9 @@
    - Agent 调用 `chatroom_speak` 时，**严格只以工具参数 `mentions` 数组作为后台唤醒依据**（并过滤自我 `@`），正文中致谢或引用 `@队友` 仅作文本展示，彻底消除多重 `@` 与误唤醒。前后两端自动剥离正文开头重复的 `@Name` 前缀。
 2. **严格 `@` 纪律、静默签收（`Observed.`）与只发增量**
    - `<chatroom_protocol>` 明确约定：`mentions` 等同于派活指令，无任务不 `@`；严禁发送“收到/已签收/待命”等无增量客套话，无需补充时直接不调用 `chatroom_speak` 输出 `Observed.` 结束回合；历史记录全员可见，禁止反复复读全文总结。
-3. **区分「人类点名」与「Agent 间点名」的催促策略（`DirectMentionState.from_human`）**
-   - 仅当唤醒源来自人类（`from_human == true`）且 Agent 漏调 `chatroom_speak` 时，才触发最多 1 次轻量 Auto-Nudge 提醒；Agent 间互相 `@` 若判断无需发言允许静默结束。
+3. **按 Activation 与实时互动精确监督发言（`AgentSpeakSupervision` + 双语按需 Auto-Nudge）**
+   - 所有由人类、Agent 或 `@Manager` 直接点名触发的 `Activation`（及非互动 `Idle Peek`/`Schedule`/`BackgroundProcessExited` 运行中途通过 `RealtimeMessagesDrained` 吸收了用户/Agent 实时消息的 `Activation`），均按 `ActivationId` 独立绑定监督态并在会话压缩时无缝延续；纯旁观/定时/后台唤醒回合不纳入监督。
+   - 若本轮正常完成且未调用 `chatroom_speak`（也不包含 `chatroom_enter_room` 切换），系统从简短中英双语话术池随机抽取（避开连续同句）发送最多 1 次轻量按需 Auto-Nudge：明确提示按需调用，确实无需公开发言时可直接静默结束，绝不二次催促。
 4. **默认主导 Agent 与单点交接（`Default Room Lead`）**
    - 房间第一位成员（`agents[0]`）作为默认协调主导；`@Manager` 招募完团队后只交接给主导 Agent 统一拆解派活，消除群聊冷启动并发冲突。
 5. **私密暗语通道（`visible_to`）**

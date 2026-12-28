@@ -561,6 +561,7 @@ impl RoomCoordinator {
             .withdraw_session_queue_message(&agent.active_session_id, queue_msg_id)
             .await
             .map_err(|e| anyhow::anyhow!("该排队消息已被 Agent 读取或不存在，无法撤回: {e}"))?;
+        self.on_queued_message_withdrawn(agent_id, queue_msg_id);
 
         let meta = &removed.removed_message.metadata;
         let msg_seqs: Vec<u64> = meta

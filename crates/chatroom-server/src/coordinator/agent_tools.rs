@@ -86,15 +86,7 @@ impl RoomCoordinator {
             && has_agent_mention;
 
         // Mark that this agent has spoken in its current turn (and is not a silent peek)
-        {
-            let mut dm_guard = self
-                .direct_mentions
-                .lock()
-                .expect("direct_mentions mutex poisoned");
-            if let Some(st) = dm_guard.get_mut(&agent.agent_id) {
-                st.spoke = true;
-            }
-        }
+        self.mark_agent_activation_spoke(&agent.agent_id, agent.active_activation_id.as_ref());
         self.upgrade_activation_lock_to_real_task(&agent.agent_id);
 
         if !is_manager {

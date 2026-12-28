@@ -1,5 +1,6 @@
 #![allow(dead_code, unused_imports)]
 pub mod core_ext_checks;
+pub mod supervision_mock;
 
 use async_trait::async_trait;
 use chatroom_server::*;
@@ -250,10 +251,10 @@ impl ModelBackend for ChatroomTestModelBackend {
         }
 
         // 3. Test Direct-@ Forgotten-Speak Auto-Nudge:
-        //    If user message contains `TEST_FORGET_SPEAK` and it's not yet the `[System Reminder`,
+        //    If user message contains `TEST_FORGET_SPEAK` and it's not yet an Auto-Nudge reminder,
         //    finish without calling `chatroom_speak` the first time!
         if latest_user.contains("TEST_FORGET_SPEAK")
-            && !latest_user.contains("[System Reminder")
+            && !chatroom_server::coordinator::is_auto_nudge_text(&latest_user)
             && self.forgot_speak_once.fetch_add(1, Ordering::SeqCst) == 0
         {
             return Ok(make_openresponses_resource(
@@ -307,7 +308,7 @@ impl ModelBackend for ChatroomTestModelBackend {
         }
 
         // 6. Otherwise (Direct @ Mention or Auto-Nudge reminder): call `chatroom_speak`!
-        let reply_text = if latest_user.contains("[System Reminder") {
+        let reply_text = if chatroom_server::coordinator::is_auto_nudge_text(&latest_user) {
             "抱歉刚才忘了调用发言工具，现在补上我的群聊回复！".to_string()
         } else {
             format!(

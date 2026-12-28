@@ -373,8 +373,8 @@ impl RoomCoordinator {
         };
 
         match self
-            .ragents_client
-            .enqueue_session_message(
+            .enqueue_agent_session_message(
+                &updated_agent.agent_id,
                 &updated_agent.active_session_id,
                 QueueKind::Pending,
                 EnqueueSessionMessageRequest {
@@ -383,6 +383,7 @@ impl RoomCoordinator {
                     metadata,
                     model_override: None,
                 },
+                SpeakTrackKind::Unsupervised,
             )
             .await
         {

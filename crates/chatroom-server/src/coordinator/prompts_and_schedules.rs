@@ -548,8 +548,8 @@ Task Instructions:\n\
         }
 
         let resp = self
-            .ragents_client
-            .enqueue_session_message(
+            .enqueue_agent_session_message(
+                &updated_agent.agent_id,
                 &updated_agent.active_session_id,
                 queue_kind,
                 EnqueueSessionMessageRequest {
@@ -558,6 +558,7 @@ Task Instructions:\n\
                     metadata,
                     model_override: None,
                 },
+                SpeakTrackKind::Unsupervised,
             )
             .await?;
 

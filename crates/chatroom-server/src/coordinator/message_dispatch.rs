@@ -73,7 +73,10 @@ impl RoomCoordinator {
             let mut woken_names = Vec::new();
             let mut deferred_locked_notes = Vec::new();
             let mut free_switch_targets = Vec::new();
-            let from_human = msg.sender_kind == SenderKind::Human;
+            let supervised_trigger = matches!(
+                msg.sender_kind,
+                SenderKind::Human | SenderKind::Agent | SenderKind::Manager
+            );
             let now = Utc::now();
 
             for mention_name in &msg.mentions {
@@ -91,7 +94,7 @@ impl RoomCoordinator {
                             .deliver_direct_mention_to_agent(
                                 &room,
                                 target_agent,
-                                from_human,
+                                supervised_trigger,
                                 msg.is_realtime,
                             )
                             .await;
@@ -249,7 +252,7 @@ impl RoomCoordinator {
         &self,
         room: &Room,
         target_agent: &RoomAgent,
-        from_human: bool,
+        supervised: bool,
         is_realtime: bool,
     ) -> anyhow::Result<()> {
         let mgr = self.store.get_manager_settings()?;
@@ -306,29 +309,19 @@ impl RoomCoordinator {
             self.record_activation_started_lock_snapshot(&updated_agent, true);
         }
 
-        {
-            let mut dm_guard = self
-                .direct_mentions
-                .lock()
-                .expect("direct_mentions mutex poisoned");
-            dm_guard.insert(
-                target_agent.agent_id.clone(),
-                DirectMentionState {
-                    from_human,
-                    spoke: false,
-                    nudged: false,
-                },
-            );
-        }
-
         let queue_kind = if is_realtime {
             QueueKind::Realtime
         } else {
             QueueKind::Pending
         };
+        let track_kind = if supervised {
+            SpeakTrackKind::Supervised
+        } else {
+            SpeakTrackKind::Unsupervised
+        };
         let resp = self
-            .ragents_client
-            .enqueue_session_message(
+            .enqueue_agent_session_message(
+                &updated_agent.agent_id,
                 &updated_agent.active_session_id,
                 queue_kind,
                 EnqueueSessionMessageRequest {
@@ -337,6 +330,7 @@ impl RoomCoordinator {
                     metadata,
                     model_override: None,
                 },
+                track_kind,
             )
             .await?;
 
@@ -458,29 +452,22 @@ impl RoomCoordinator {
             max_seq,
         )?;
 
-        {
-            let mut dm_guard = self
-                .direct_mentions
-                .lock()
-                .expect("direct_mentions mutex poisoned");
-            dm_guard.insert(
-                mgr_agent.agent_id.clone(),
-                DirectMentionState {
-                    from_human: true,
-                    spoke: false,
-                    nudged: false,
-                },
-            );
-        }
-
         let queue_kind = if trigger_msg.is_realtime {
             QueueKind::Realtime
         } else {
             QueueKind::Pending
         };
+        let track_kind = if matches!(
+            trigger_msg.sender_kind,
+            SenderKind::Human | SenderKind::Agent
+        ) {
+            SpeakTrackKind::Supervised
+        } else {
+            SpeakTrackKind::Unsupervised
+        };
         let resp = self
-            .ragents_client
-            .enqueue_session_message(
+            .enqueue_agent_session_message(
+                &updated_mgr.agent_id,
                 &updated_mgr.active_session_id,
                 queue_kind,
                 EnqueueSessionMessageRequest {
@@ -489,6 +476,7 @@ impl RoomCoordinator {
                     metadata,
                     model_override: None,
                 },
+                track_kind,
             )
             .await?;
 

@@ -4,6 +4,7 @@ impl RoomCoordinator {
     pub(super) async fn on_agent_activation_finished(
         &self,
         agent: &RoomAgent,
+        finished_activation_id: Option<&ActivationId>,
         completed_ok: bool,
         lock_snapshot: Option<ActivationLockSnapshot>,
         was_silent_peek: bool,
@@ -23,100 +24,84 @@ impl RoomCoordinator {
             .unwrap_or_else(|| agent.clone());
         let has_pending_handoff = latest_agent.pending_handoff_room_id.is_some();
 
-        // 1. Check Direct-@ Auto-Nudge: if agent was explicitly @mentioned by a Human, completed without error,
-        //    did NOT request a room handoff (`chatroom_enter_room`), and forgot to call `chatroom_speak`,
-        //    send 1 lightweight reminder!
-        let (should_nudge, silent_agent_mention) = {
-            let mut dm_guard = self
-                .direct_mentions
-                .lock()
-                .expect("direct_mentions mutex poisoned");
-            if let Some(state) = dm_guard.get_mut(&agent.agent_id) {
-                if !has_pending_handoff
-                    && completed_ok
-                    && state.from_human
-                    && !state.spoke
-                    && !state.nudged
+        // 1. Check Speak Supervision Auto-Nudge: if this activation had chat interaction
+        //    (triggered by a user/agent or absorbed a user/agent realtime message mid-run),
+        //    completed normally without `chatroom_enter_room`, and did not call `chatroom_speak`,
+        //    send 1 concise on-demand reminder!
+        let finish_action = self.evaluate_supervision_on_activation_finished(
+            &agent.agent_id,
+            &agent.display_name(),
+            finished_activation_id,
+            has_pending_handoff,
+            completed_ok,
+        );
+
+        match finish_action {
+            SpeakFinishAction::SendNudge(nudge_text) if !active_rid.is_empty() => {
+                self.emit_flow_status(
+                    &active_rid,
+                    format!(
+                        "[🔔 按需发言提醒] @{} 本轮有互动触发但未调用 chatroom_speak -> 发送 1 次轻量按需提醒",
+                        agent.display_name()
+                    ),
+                );
+                let mut metadata = BTreeMap::new();
+                metadata.insert("source".to_string(), "auto_nudge".to_string());
+                metadata.insert("sender_name".to_string(), "🔔 系统按需提醒".to_string());
+                metadata.insert(
+                    "preview".to_string(),
+                    "本轮有互动但未调用 chatroom_speak 轻量提醒".to_string(),
+                );
+                self.record_activation_started_lock_snapshot(&latest_agent, true);
+                match self
+                    .enqueue_agent_session_message(
+                        &agent.agent_id,
+                        &agent.active_session_id,
+                        QueueKind::Realtime,
+                        EnqueueSessionMessageRequest {
+                            content: vec![MessageContent::InputText { text: nudge_text }],
+                            tool_policy: QueueToolPolicy::with_enabled([
+                                "chatroom_speak".to_string()
+                            ]),
+                            metadata,
+                            model_override: None,
+                        },
+                        SpeakTrackKind::AutoNudge,
+                    )
+                    .await
                 {
-                    state.nudged = true;
-                    (true, false)
-                } else {
-                    let was_silent = !has_pending_handoff && completed_ok && !state.spoke;
-                    dm_guard.remove(&agent.agent_id);
-                    (false, was_silent)
-                }
-            } else {
-                (false, false)
-            }
-        };
-
-        if should_nudge && !active_rid.is_empty() {
-            self.emit_flow_status(
-                &active_rid,
-                format!(
-                    "[🔔 漏调提醒] @{} 被人类点名后完成内部回合但未调用 chatroom_speak -> 系统发送 1 次 Auto-Nudge 提醒",
-                    agent.display_name()
-                ),
-            );
-            let nudge_text = format!(
-                "[System Reminder for @{}]: You were explicitly @mentioned in the chatroom and finished your internal turn, \
-                 but you did NOT call `chatroom_speak`. Nobody in the chatroom can see your internal output. \
-                 Please call `chatroom_speak` now to post your reply or status update to the chatroom.",
-                agent.display_name()
-            );
-            let mut metadata = BTreeMap::new();
-            metadata.insert("source".to_string(), "auto_nudge".to_string());
-            metadata.insert("sender_name".to_string(), "🔔 系统漏调提醒".to_string());
-            metadata.insert(
-                "preview".to_string(),
-                "被人类点名后未调用 chatroom_speak 提醒".to_string(),
-            );
-            self.record_activation_started_lock_snapshot(&latest_agent, true);
-            match self
-                .ragents_client
-                .enqueue_session_message(
-                    &agent.active_session_id,
-                    QueueKind::Realtime,
-                    EnqueueSessionMessageRequest {
-                        content: vec![MessageContent::InputText { text: nudge_text }],
-                        tool_policy: QueueToolPolicy::with_enabled(["chatroom_speak".to_string()]),
-                        metadata,
-                        model_override: None,
-                    },
-                )
-                .await
-            {
-                Ok(resp) => {
-                    if let Some(spawned_act_id) = resp.spawned_activation_id {
-                        if let Ok(thinking_agent) = self.store.update_agent_runtime_state(
-                            &agent.agent_id,
-                            AgentRuntimeState::Thinking,
-                            Some(spawned_act_id),
-                        ) {
-                            self.emit_agent_updated_everywhere(&thinking_agent);
-                            return;
+                    Ok(resp) => {
+                        if let Some(spawned_act_id) = resp.spawned_activation_id {
+                            if let Ok(thinking_agent) = self.store.update_agent_runtime_state(
+                                &agent.agent_id,
+                                AgentRuntimeState::Thinking,
+                                Some(spawned_act_id),
+                            ) {
+                                self.emit_agent_updated_everywhere(&thinking_agent);
+                                return;
+                            }
                         }
+                        self.emit_agent_updated_everywhere(&latest_agent);
+                        return;
                     }
-                    self.emit_agent_updated_everywhere(&latest_agent);
-                    return;
-                }
-                Err(_) => {
-                    self.activation_lock_snapshots
-                        .lock()
-                        .expect("activation_lock_snapshots mutex poisoned")
-                        .remove(&agent.agent_id);
+                    Err(_) => {
+                        self.activation_lock_snapshots
+                            .lock()
+                            .expect("activation_lock_snapshots mutex poisoned")
+                            .remove(&agent.agent_id);
+                    }
                 }
             }
-        }
-
-        if silent_agent_mention && !active_rid.is_empty() {
-            self.emit_flow_status(
-                &active_rid,
-                format!(
-                    "[🤫 静默已读] @{} 完成点名回合，判断无需公开发言，静默结束",
-                    agent.display_name()
-                ),
-            );
+            SpeakFinishAction::SilentEnd if !active_rid.is_empty() => {
+                self.emit_flow_status(
+                    &active_rid,
+                    format!(
+                        "[🤫 静默结束] @{} 提醒后判断无需公开发言，静默结束",
+                        agent.display_name()
+                    ),
+                );
+            }
+            _ => {}
         }
 
         // 2. Check if this agent was the active candidate in its room's sequential peek queue
