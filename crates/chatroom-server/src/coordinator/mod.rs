@@ -12,6 +12,8 @@ mod room_switch_and_free_poll;
 mod rooms_and_agents;
 mod speak_nudge;
 mod speak_supervision;
+#[cfg(test)]
+mod speak_supervision_tests;
 mod startup_and_watcher;
 mod views_and_queues;
 

@@ -94,25 +94,15 @@ impl RoomCoordinator {
             }
             SessionEvent::RealtimeMessagesDrained { count, .. } => {
                 if let Ok(Some(agent)) = self.store.get_agent_by_session(&env.session_id) {
-                    let upgraded_to_supervised = self.on_realtime_drained_for_supervision(
+                    if self.on_realtime_drained_for_supervision(
                         &agent.agent_id,
                         env.activation_id.as_ref(),
-                    );
-                    if upgraded_to_supervised {
-                        self.upgrade_activation_lock_to_real_task(&agent.agent_id);
+                    ) {
+                        self.on_realtime_supervision_upgraded(&agent);
                     }
                     self.emit_agent_updated_everywhere(&agent);
                     let active_rid = agent.active_room_id.as_deref().unwrap_or(&agent.room_id);
                     if !active_rid.is_empty() {
-                        if upgraded_to_supervised {
-                            self.emit_flow_status(
-                                active_rid,
-                                format!(
-                                    "[⚡ 实时互动升级] @{} 运行中吸收实时对话消息 -> 本轮已纳入按需发言监督",
-                                    agent.display_name()
-                                ),
-                            );
-                        }
                         self.emit_room_event(ChatroomEvent::AgentActivity {
                             room_id: active_rid.to_string(),
                             agent_id: agent.agent_id,

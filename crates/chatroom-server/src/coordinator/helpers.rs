@@ -406,3 +406,36 @@ pub(super) fn describe_room_prompt_action(action: &str, index: Option<usize>) ->
         other => format!("执行了 {other}"),
     }
 }
+
+pub(super) fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+pub(super) fn content_block_fingerprints(blocks: &[MessageContent]) -> Vec<u64> {
+    blocks
+        .iter()
+        .filter_map(|b| match b {
+            MessageContent::InputText { text }
+            | MessageContent::OutputText { text, .. }
+            | MessageContent::PlainText { text } => Some(fnv1a_64(text.as_bytes())),
+            _ => None,
+        })
+        .collect()
+}
+
+pub(super) fn items_text_fingerprints(items: &[openresponses_rust::Item]) -> HashSet<u64> {
+    let mut out = HashSet::new();
+    for item in items {
+        if let openresponses_rust::Item::Message { content, .. } = item {
+            for fp in content_block_fingerprints(content) {
+                out.insert(fp);
+            }
+        }
+    }
+    out
+}

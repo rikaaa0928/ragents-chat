@@ -68,45 +68,37 @@ impl AgentSpeakSupervision {
             nudged: false,
         });
     }
+
+    fn apply_realtime_supervised(
+        &mut self,
+        act_hint: Option<&ActivationId>,
+        skip_if_bound: bool,
+    ) -> bool {
+        if let Some(ref mut active) = self.active {
+            if act_hint
+                .map(|hint| hint == &active.activation_id)
+                .unwrap_or(true)
+            {
+                active.kind = SpeakTrackKind::Supervised;
+                active.spoke = false;
+                active.nudged = false;
+                return true;
+            }
+        }
+        if let Some(aid) = act_hint {
+            if !skip_if_bound || !self.is_bound(aid) {
+                self.activate(aid.clone(), SpeakTrackKind::Supervised);
+                return true;
+            }
+        }
+        false
+    }
 }
 
 pub(super) enum SpeakFinishAction {
     SendNudge(String),
     SilentEnd,
     None,
-}
-
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
-}
-
-fn content_block_fingerprints(blocks: &[MessageContent]) -> Vec<u64> {
-    blocks
-        .iter()
-        .filter_map(|b| match b {
-            MessageContent::InputText { text }
-            | MessageContent::OutputText { text, .. }
-            | MessageContent::PlainText { text } => Some(fnv1a_64(text.as_bytes())),
-            _ => None,
-        })
-        .collect()
-}
-
-fn items_text_fingerprints(items: &[openresponses_rust::Item]) -> HashSet<u64> {
-    let mut out = HashSet::new();
-    for item in items {
-        if let openresponses_rust::Item::Message { content, .. } = item {
-            for fp in content_block_fingerprints(content) {
-                out.insert(fp);
-            }
-        }
-    }
-    out
 }
 
 fn fold_realtime_kinds(kinds: impl IntoIterator<Item = SpeakTrackKind>) -> SpeakTrackKind {
@@ -300,18 +292,22 @@ impl RoomCoordinator {
             return false;
         }
 
-        if let Some(ref mut active) = st.active {
-            if activation_id.is_none() || activation_id == Some(&active.activation_id) {
-                active.kind = SpeakTrackKind::Supervised;
-                active.spoke = false;
-                active.nudged = false;
-                return true;
-            }
-        }
-        if let Some(aid) = activation_id {
-            st.activate(aid.clone(), SpeakTrackKind::Supervised);
-        }
+        let _ = st.apply_realtime_supervised(activation_id, false);
         true
+    }
+
+    pub(super) fn on_realtime_supervision_upgraded(&self, agent: &RoomAgent) {
+        self.upgrade_activation_lock_to_real_task(&agent.agent_id);
+        let active_rid = agent.active_room_id.as_deref().unwrap_or(&agent.room_id);
+        if !active_rid.is_empty() {
+            self.emit_flow_status(
+                active_rid,
+                format!(
+                    "[⚡ 实时互动升级] @{} 运行中吸收实时对话消息 -> 本轮已纳入按需发言监督",
+                    agent.display_name()
+                ),
+            );
+        }
     }
 
     pub(super) fn on_session_compacted_for_supervision(
@@ -508,30 +504,26 @@ impl RoomCoordinator {
         if let Some(msg_id) = check_drain_race_msg_id {
             if let Ok(queues) = self.ragents_client.list_session_queues(session_id).await {
                 if !queues.realtime.iter().any(|m| m.id == msg_id) {
-                    let mut guard = self
-                        .speak_supervision
-                        .lock()
-                        .expect("speak_supervision mutex poisoned");
-                    let st = guard.entry(agent_id.to_string()).or_default();
-                    let was_in_buf = st.realtime_buf.iter().any(|t| t.ticket_id == ticket_id);
-                    if was_in_buf {
-                        st.realtime_buf.retain(|t| t.ticket_id != ticket_id);
-                        if kind == SpeakTrackKind::Supervised {
-                            let matched_active = st.active.as_mut().filter(|active| {
-                                drain_act_hint
-                                    .as_ref()
-                                    .map(|da| da == &active.activation_id)
-                                    .unwrap_or(true)
-                            });
-                            if let Some(active) = matched_active {
-                                active.kind = SpeakTrackKind::Supervised;
-                                active.spoke = false;
-                                active.nudged = false;
-                            } else if let Some(da) = drain_act_hint {
-                                if !st.is_bound(&da) {
-                                    st.activate(da, SpeakTrackKind::Supervised);
-                                }
-                            }
+                    let upgraded = {
+                        let mut guard = self
+                            .speak_supervision
+                            .lock()
+                            .expect("speak_supervision mutex poisoned");
+                        let st = guard.entry(agent_id.to_string()).or_default();
+                        let was_in_buf = st.realtime_buf.iter().any(|t| t.ticket_id == ticket_id);
+                        if was_in_buf {
+                            st.realtime_buf.retain(|t| t.ticket_id != ticket_id);
+                            kind == SpeakTrackKind::Supervised
+                                && st.apply_realtime_supervised(drain_act_hint.as_ref(), true)
+                        } else {
+                            false
+                        }
+                    };
+                    if upgraded {
+                        if let Ok(Some(agent)) = self.store.get_agent(agent_id) {
+                            self.on_realtime_supervision_upgraded(&agent);
+                        } else {
+                            self.upgrade_activation_lock_to_real_task(agent_id);
                         }
                     }
                 }
