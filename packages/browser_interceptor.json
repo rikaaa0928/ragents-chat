@@ -15,7 +15,7 @@
       },
       "sha256": "074a0ce37872ad57c54f87beba406e9c337fb11e017a83301f1c4563a7f4986b",
       "size_bytes": 303254,
-      "wasm_url": "https://github.com/rikaaa0928/ragents-chat/releases/download/ext/all-r2/browser_interceptor-0.1.0.wasm",
+      "wasm_url": "https://github.com/rikaaa0928/ragents-chat/releases/download/ext/all-v0.1.1/browser_interceptor-0.1.0.wasm",
       "wit_version": "^1.0.0",
       "yanked": false
     }

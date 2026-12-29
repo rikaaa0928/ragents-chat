@@ -15,7 +15,7 @@
     "chatroom": {
       "description": "Multi-agent chatroom communication, schedules, room prompts, and room switching tools",
       "kind": "session_wasm",
-      "latest": "0.1.0",
+      "latest": "0.1.1",
       "package_path": "packages/chatroom.json"
     }
   },
@@ -23,7 +23,7 @@
     "description": "Official chatroom and browser extensions for ragents-chat",
     "homepage": "https://github.com/rikaaa0928/ragents-chat",
     "name": "chatroom",
-    "updated_at": "2026-12-25T03:30:34Z"
+    "updated_at": "2026-12-29T05:40:31Z"
   },
   "schema_version": 1
 }

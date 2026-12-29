@@ -1,7 +1,7 @@
 {
   "description": "Multi-agent chatroom communication, schedules, room prompts, and room switching tools",
   "kind": "session_wasm",
-  "latest": "0.1.0",
+  "latest": "0.1.1",
   "name": "chatroom",
   "versions": {
     "0.1.0": {
@@ -20,6 +20,25 @@
       "sha256": "3b1362460d423852a05074ec3fc7cfeff5b5f48e1d8777a6c6305e808bc7630e",
       "size_bytes": 660975,
       "wasm_url": "https://github.com/rikaaa0928/ragents-chat/releases/download/ext/all-r2/chatroom-0.1.0.wasm",
+      "wit_version": "^1.0.0",
+      "yanked": false
+    },
+    "0.1.1": {
+      "defaults": {
+        "config": {},
+        "enabled": false
+      },
+      "mirrors": [],
+      "security": {
+        "permissions_hint": {
+          "filter_env": [
+            "RAGENTS_CHAT_AUTH_TOKEN"
+          ]
+        }
+      },
+      "sha256": "09ed5b04a067c3f445e0670a443e5e82c66f269e0fe3cf500345d138346bb29e",
+      "size_bytes": 667271,
+      "wasm_url": "https://github.com/rikaaa0928/ragents-chat/releases/download/ext/all-v0.1.1/chatroom-0.1.1.wasm",
       "wit_version": "^1.0.0",
       "yanked": false
     }
