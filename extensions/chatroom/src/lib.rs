@@ -171,14 +171,19 @@ pub(crate) fn format_joined_rooms_section(cfg: &ChatroomPluginConfig) -> String 
             ws
         ));
     }
+    let switch_note = if cfg.joined_rooms.len() > 1 {
+        " To switch to another room listed above, call `chatroom_enter_room(room=\"...\")` and finish your turn cleanly (never emit blank messages); your session will switch with full context upon turn completion."
+    } else {
+        ""
+    };
     format!(
         "<joined_rooms active_room_id=\"{}\" active_room_name=\"{}\" lock_status=\"{}\">\n{}\n\
-Note: All active tools (`chatroom_speak`, `chatroom_search_messages`, `chatroom_get_context`, `chatroom_room_prompt`, `chatroom_schedule`, shell/files) act strictly on your currently ACTIVE room and its workspace. \
-To switch to another room listed above, call `chatroom_enter_room(room=\"...\")` and finish your turn cleanly (never emit blank messages); your session will switch with full context upon turn completion.\n</joined_rooms>",
+Note: All active tools (`chatroom_speak`, `chatroom_search_messages`, `chatroom_get_context`, `chatroom_room_prompt`, `chatroom_schedule`, shell/files) act strictly on your currently ACTIVE room and its workspace.{}\n</joined_rooms>",
         cfg.room_id,
         cfg.room_name,
         lock_status,
-        lines.join("\n")
+        lines.join("\n"),
+        switch_note
     )
 }
 
@@ -365,7 +370,7 @@ pub(crate) fn post_json_via_wasi_http(
 
     let mut resp_bytes = Vec::new();
     loop {
-        match in_stream.blocking_read(4096) {
+        match in_stream.blocking_read(65536) {
             Ok(chunk) => {
                 if chunk.is_empty() {
                     break;
@@ -373,11 +378,57 @@ pub(crate) fn post_json_via_wasi_http(
                 resp_bytes.extend_from_slice(&chunk);
             }
             Err(wasi::io::streams::StreamError::Closed) => break,
-            Err(e) => return Err(format!("error reading HTTP response body: {e:?}")),
+            Err(e) => {
+                drop(in_stream);
+                let _ = wasi::http::types::IncomingBody::finish(incoming_body);
+                return Err(format!("error reading HTTP response body: {e:?}"));
+            }
         }
     }
+    drop(in_stream);
+    let _ = wasi::http::types::IncomingBody::finish(incoming_body);
 
     Ok((status, String::from_utf8_lossy(&resp_bytes).to_string()))
+}
+
+pub(crate) fn is_transient_http_transport_error(err: &str) -> bool {
+    [
+        "ConnectionTerminated",
+        "ConnectionReset",
+        "ConnectionRefused",
+        "ConnectionReadTimeout",
+        "ConnectionWriteTimeout",
+        "DnsTimeout",
+        "TlsProtocolError",
+        "UnexpectedEof",
+    ]
+    .iter()
+    .any(|needle| err.contains(needle))
+}
+
+pub(crate) fn post_json_via_wasi_http_with_retry(
+    url: &str,
+    bearer_token: &str,
+    body_bytes: &[u8],
+    max_attempts: usize,
+) -> Result<(u16, String), String> {
+    let attempts = max_attempts.max(1);
+    let mut last_err = String::new();
+    for attempt in 1..=attempts {
+        match post_json_via_wasi_http(url, bearer_token, body_bytes) {
+            Ok(resp) => return Ok(resp),
+            Err(err) => {
+                let retryable = attempt < attempts && is_transient_http_transport_error(&err);
+                last_err = err;
+                if retryable {
+                    std::thread::sleep(std::time::Duration::from_millis((attempt as u64) * 250));
+                    continue;
+                }
+                return Err(last_err);
+            }
+        }
+    }
+    Err(last_err)
 }
 
 struct ChatroomExtension;
@@ -450,5 +501,8 @@ impl exports::ragent::extension::lifecycle::Guest for ChatroomExtension {
 
     fn shutdown() {}
 }
+
+#[cfg(test)]
+mod tests;
 
 export!(ChatroomExtension);

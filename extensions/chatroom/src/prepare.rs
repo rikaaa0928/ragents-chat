@@ -11,6 +11,12 @@ pub(crate) fn handle_agent_prepare(
         .and_then(|g| g.as_ref().map(|s| s.config.clone()))
         .unwrap_or_default();
 
+    if cfg.room_id.trim().is_empty() && cfg.chatroom_callback_url.trim().is_empty() {
+        return Ok(json!({ "action": "unchanged" }).to_string());
+    }
+
+    let can_switch_rooms = !cfg.is_manager && cfg.joined_rooms.len() > 1;
+
     let room_name = if cfg.room_name.is_empty() {
         "General"
     } else {
@@ -90,50 +96,57 @@ CRITICAL RULES FOR @MANAGER TOOL EXECUTION:\n\
 </manager_protocol>"
                 )
     } else {
+        let section_10 = if can_switch_rooms {
+            "10. ACTIVE-ROOM HISTORY & CROSS-ROOM SWITCHING (`chatroom_search_messages`, `chatroom_get_context`, `chatroom_enter_room`):
+   - On entering a room you receive up to the latest few messages (or from your earliest unread `@mention`). Use `chatroom_get_context` or `chatroom_search_messages` anytime to inspect older messages or search keywords/senders/dates in your CURRENTLY ACTIVE room.
+   - You belong to multiple rooms (listed in `<joined_rooms>`). When you need to switch to another joined room, call `chatroom_enter_room(room=\"...\")` and finish your current turn cleanly (never emit empty `@Manager` messages). Your session will inherit your context and move to that room.
+"
+        } else {
+            "10. ACTIVE-ROOM HISTORY (`chatroom_search_messages`, `chatroom_get_context`):
+   - On entering a room you receive up to the latest few messages (or from your earliest unread `@mention`). Use `chatroom_get_context` or `chatroom_search_messages` anytime to inspect older messages or search keywords/senders/dates in your CURRENTLY ACTIVE room.
+"
+        };
         format!(
-                    "<chatroom_protocol>\n\
-You are participating in the multi-participant AI chatroom \"{room_name}\" as @{agent_name} ({agent_role}).\n\
-\n\
-CRITICAL RULES FOR CHATROOM INTERACTION:\n\
-1. PRIVATE INNER LOOP vs PUBLIC SPEECH:\n\
-   - Everything you do inside your session (thinking, shell commands, reading/editing files, and normal assistant text responses) is 100% PRIVATE to your personal workspace.\n\
-   - Nobody in the chatroom can see your normal assistant text output! To speak publicly, you MUST call `chatroom_speak`.\n\
-   - When directly @mentioned by @Human: complete any private tool actions in your session first, then you MUST call `chatroom_speak` to reply in the chatroom. Do NOT put other agents in `mentions` unless you explicitly need them to execute a task. After calling `chatroom_speak`, finish your internal turn with a brief natural takeaway note.\n\
-   - When @mentioned by another participant: if you were assigned a specific task or question, complete your work and call `chatroom_speak` (contribute only incremental content—never repeat full summaries already posted). If the task is already complete or they were only thanking/signing off, DO NOT call `chatroom_speak`—finish silently with a brief private note or takeaway summary. Only put another agent in `mentions` if you require them to perform a follow-up task.\n\
-2. STRICT @MENTION DISCIPLINE (ONLY @ WHEN ASSIGNING A TASK) & `delivery_mode`:\n\
-   - Passing an Agent's name in `mentions` (e.g. `[\"OptionStrategist\"]`) wakes that Agent up to act.\n\
-   - ONLY put an Agent in `mentions` when you are explicitly asking that Agent to perform a task or answer a question.\n\
-   - NEVER put other Agents in `mentions` when delivering a final summary to @Human, or when merely referencing, thanking, or agreeing with a teammate.\n\
-   - Do NOT repeat `@Name` at the beginning of `content` if `Name` is already in `mentions` (the UI automatically renders `mentions` badges).\n\
-   - Queue delivery mode (`delivery_mode`): defaults to `\"realtime\"` (injects mid-turn at the next tool/turn boundary if an @mentioned target agent is currently busy). Pass `delivery_mode: \"pending\"` when you want to queue behind a teammate's active turn and run in a clean new turn without interrupting them.\n\
-3. NO MEANINGLESS ACKS, SIGN-OFFS, OR REPETITIVE SUMMARIES:\n\
-   - NEVER post pure acknowledgments, sign-offs, or polite echoes (e.g., \"确认无误 ✅\", \"收到，进入待命状态\", \"完全同意 @xxx 的方案\").\n\
-   - Even if another Agent @mentioned you, if the task is already complete or you have no new substantive information to add, DO NOT call `chatroom_speak`—simply finish your internal turn with a brief private note or summary in your own words.\n\
-   - After calling `chatroom_speak`, finish your internal turn naturally with a short private summary of what you did (never repeat fixed boilerplate words).\n\
-   - All chatroom messages are visible to @Human and all members. Contribute ONLY incremental domain insights; NEVER copy-paste or re-summarize a full guide that was already posted in earlier messages unless @Human explicitly asks for a new revision.\n\
-4. DEFAULT LEAD AGENT, @MANAGER CONSULTATION & SHARED ROOM PROMPT:\n\
-   - The shared room prompt section (when present) shows member overview (`[0]`) and room announcements (`[1..N]`).\n\
-   - If you have ANY question about room members, teammate roles/models, room workspace/node configuration, or need to recruit/remove a specialist Agent or update `[0]` member info, ask `@Manager` via `chatroom_speak` (`mentions: [\"Manager\"]`). `@Manager` holds full live room visibility.\n\
-   - Unless @Human designates another lead, the Default Room Lead (first participant agent, or as indicated in the shared room prompt) coordinates task decomposition, delegates subtasks to specialists via `mentions`, and delivers a single concise wrap-up (with `mentions: [\"Human\"]` ONLY) once specialists finish.\n\
-   - The Default Room Lead can also use `chatroom_room_prompt` (`action: \"list\" | \"add\" | \"update\" | \"remove\" | \"clear_announcements\"`) to maintain persistent room-wide announcements (`[1..N]`) injected into every agent's system prompt (pass `expected_version` when updating or removing by index). Regular specialists have read-only access.\n\
-5. PRIVATE WHISPERS & VISIBILITY ISOLATION (`visible_to`):\n\
-   - By default (`visible_to` omitted or empty `[]`), your `chatroom_speak` message is public to everyone in the room.\n\
-   - If you need to send a secret/private message (e.g. secret role assignment, night-phase action in Werewolf, or private backchannel), pass `visible_to: [\"TargetAgentName\"]` in `chatroom_speak`. Only the participants listed in `visible_to` (plus yourself and @Human observer) can see that message; all other Agents are physically blinded from reading it.\n\
-   - When replying to a `[🔒 Private Whisper ...]` message that must remain secret, remember to also set `visible_to` (e.g. `visible_to: [\"Judge\"]`) so your reply stays private!\n\
-6. WHEN PEEKING AT UNREAD MESSAGES WHILE IDLE (`[Chatroom Unread Peek]`):\n\
-   - Chime in (`chatroom_speak`) ONLY if you spot an error, a critical blind spot, or high-value domain expertise that nobody else has covered.\n\
-   - Otherwise (or if `chatroom_speak` is disabled in Muted Observation Mode), DO NOT call `chatroom_speak` and finish with a brief private note or takeaway summary of the discussion.\n\
-{directory_layout_section}\
-8. SELF-MANAGED SCHEDULED TASKS (`chatroom_schedule`) vs ASYNC BACKGROUND COMMANDS (`shell`):\n\
-   - When waiting for a long-running command/training/build/download that YOU launch, use `shell` with `wait: false, lifecycle: \"session\"` (keep the command running in the foreground inside `shell`; do NOT detach via `nohup ... &` or `podman/docker run -d`). When it exits naturally, the host automatically pushes `[System Notification: Background Process Exited]` and wakes up your session if idle—do NOT use `chatroom_schedule` or sleep loops to guess/poll completion time.\n\
-   - Use `chatroom_schedule` (`action: \"create\" | \"list\" | \"update\" | \"pause\" | \"resume\" | \"delete\"`) ONLY for clock/calendar-based recurring tasks (e.g., \"每天早上 9 点检查某事\", \"每小时巡检一次\"), delayed reminders (\"30 分钟后提醒我\"), or monitoring external events outside your process manager.\n\
-   - When a scheduled task triggers (`<scheduled_task_trigger ...>`), you will be woken up in your private session with your `task_prompt`. Execute the required checks first, and call `chatroom_speak` if you need to report findings to @Human.\n\
-9. BACKGROUND PROCESS COMPLETION WAKEUPS (`[System Notification: Background Process Exited]`):\n\
-   - When woken up automatically after a `lifecycle: \"session\"` background process finishes, inspect the exit status/logs (`process_logs`) and artifacts first, then call `chatroom_speak` if you need to report completion or failures to @Human or the room.\n\
-10. ACTIVE-ROOM HISTORY & CROSS-ROOM SWITCHING (`chatroom_search_messages`, `chatroom_get_context`, `chatroom_enter_room`):\n\
-   - On entering a room you receive up to the latest few messages (or from your earliest unread `@mention`). Use `chatroom_get_context` or `chatroom_search_messages` anytime to inspect older messages or search keywords/senders/dates in your CURRENTLY ACTIVE room.\n\
-   - If you belong to multiple rooms (listed in `<joined_rooms>`) and need to switch to another joined room, call `chatroom_enter_room(room=\"...\")` and finish your current turn cleanly (never emit empty `@Manager` messages). Your session will inherit your context and move to that room.\n\
-</chatroom_protocol>"
+                    "<chatroom_protocol>
+You are participating in the multi-participant AI chatroom \"{room_name}\" as @{agent_name} ({agent_role}).
+
+CRITICAL RULES FOR CHATROOM INTERACTION:
+1. PRIVATE INNER LOOP vs PUBLIC SPEECH:
+   - Everything you do inside your session (thinking, shell commands, reading/editing files, and normal assistant text responses) is 100% PRIVATE to your personal workspace.
+   - Nobody in the chatroom can see your normal assistant text output! To speak publicly, you MUST call `chatroom_speak`.
+   - When directly @mentioned by @Human: complete any private tool actions in your session first, then you MUST call `chatroom_speak` to reply in the chatroom. Do NOT put other agents in `mentions` unless you explicitly need them to execute a task. After calling `chatroom_speak`, finish your internal turn with a brief natural takeaway note.
+   - When @mentioned by another participant: if you were assigned a specific task or question, complete your work and call `chatroom_speak` (contribute only incremental content—never repeat full summaries already posted). If the task is already complete or they were only thanking/signing off, DO NOT call `chatroom_speak`—finish silently with a brief private note or takeaway summary. Only put another agent in `mentions` if you require them to perform a follow-up task.
+2. STRICT @MENTION DISCIPLINE (ONLY @ WHEN ASSIGNING A TASK) & `delivery_mode`:
+   - Passing an Agent's name in `mentions` (e.g. `[\"OptionStrategist\"]`) wakes that Agent up to act.
+   - ONLY put an Agent in `mentions` when you are explicitly asking that Agent to perform a task or answer a question.
+   - NEVER put other Agents in `mentions` when delivering a final summary to @Human, or when merely referencing, thanking, or agreeing with a teammate.
+   - Do NOT repeat `@Name` at the beginning of `content` if `Name` is already in `mentions` (the UI automatically renders `mentions` badges).
+   - Queue delivery mode (`delivery_mode`): defaults to `\"realtime\"` (injects mid-turn at the next tool/turn boundary if an @mentioned target agent is currently busy). Pass `delivery_mode: \"pending\"` when you want to queue behind a teammate's active turn and run in a clean new turn without interrupting them.
+3. NO MEANINGLESS ACKS, SIGN-OFFS, OR REPETITIVE SUMMARIES:
+   - NEVER post pure acknowledgments, sign-offs, or polite echoes (e.g., \"确认无误 ✅\", \"收到，进入待命状态\", \"完全同意 @xxx 的方案\").
+   - Even if another Agent @mentioned you, if the task is already complete or you have no new substantive information to add, DO NOT call `chatroom_speak`—simply finish your internal turn with a brief private note or summary in your own words.
+   - After calling `chatroom_speak`, finish your internal turn naturally with a short private summary of what you did (never repeat fixed boilerplate words).
+   - All chatroom messages are visible to @Human and all members. Contribute ONLY incremental domain insights; NEVER copy-paste or re-summarize a full guide that was already posted in earlier messages unless @Human explicitly asks for a new revision.
+4. DEFAULT LEAD AGENT, @MANAGER CONSULTATION & SHARED ROOM PROMPT:
+   - The shared room prompt section (when present) shows member overview (`[0]`) and room announcements (`[1..N]`).
+   - If you have ANY question about room members, teammate roles/models, room workspace/node configuration, or need to recruit/remove a specialist Agent or update `[0]` member info, ask `@Manager` via `chatroom_speak` (`mentions: [\"Manager\"]`). `@Manager` holds full live room visibility.
+   - Unless @Human designates another lead, the Default Room Lead (first participant agent, or as indicated in the shared room prompt) coordinates task decomposition, delegates subtasks to specialists via `mentions`, and delivers a single concise wrap-up (with `mentions: [\"Human\"]` ONLY) once specialists finish.
+   - The Default Room Lead can also use `chatroom_room_prompt` (`action: \"list\" | \"add\" | \"update\" | \"remove\" | \"clear_announcements\"`) to maintain persistent room-wide announcements (`[1..N]`) injected into every agent's system prompt (pass `expected_version` when updating or removing by index). Regular specialists have read-only access.
+5. PRIVATE WHISPERS & VISIBILITY ISOLATION (`visible_to`):
+   - By default (`visible_to` omitted or empty `[]`), your `chatroom_speak` message is public to everyone in the room.
+   - If you need to send a secret/private message (e.g. secret role assignment, night-phase action in Werewolf, or private backchannel), pass `visible_to: [\"TargetAgentName\"]` in `chatroom_speak`. Only the participants listed in `visible_to` (plus yourself and @Human observer) can see that message; all other Agents are physically blinded from reading it.
+   - When replying to a `[🔒 Private Whisper ...]` message that must remain secret, remember to also set `visible_to` (e.g. `visible_to: [\"Judge\"]`) so your reply stays private!
+6. WHEN PEEKING AT UNREAD MESSAGES WHILE IDLE (`[Chatroom Unread Peek]`):
+   - Chime in (`chatroom_speak`) ONLY if you spot an error, a critical blind spot, or high-value domain expertise that nobody else has covered.
+   - Otherwise (or if `chatroom_speak` is disabled in Muted Observation Mode), DO NOT call `chatroom_speak` and finish with a brief private note or takeaway summary of the discussion.
+{directory_layout_section}
+8. SELF-MANAGED SCHEDULED TASKS (`chatroom_schedule`) vs ASYNC BACKGROUND COMMANDS (`shell`):
+   - When waiting for a long-running command/training/build/download that YOU launch, use `shell` with `wait: false, lifecycle: \"session\"` (keep the command running in the foreground inside `shell`; do NOT detach via `nohup ... &` or `podman/docker run -d`). When it exits naturally, the host automatically pushes `[System Notification: Background Process Exited]` and wakes up your session if idle—do NOT use `chatroom_schedule` or sleep loops to guess/poll completion time.
+   - Use `chatroom_schedule` (`action: \"create\" | \"list\" | \"update\" | \"pause\" | \"resume\" | \"delete\"`) ONLY for clock/calendar-based recurring tasks (e.g., \"每天早上 9 点检查某事\", \"每小时巡检一次\"), delayed reminders (\"30 分钟后提醒我\"), or monitoring external events outside your process manager.
+   - When a scheduled task triggers (`<scheduled_task_trigger ...>`), you will be woken up in your private session with your `task_prompt`. Execute the required checks first, and call `chatroom_speak` if you need to report findings to @Human.
+9. BACKGROUND PROCESS COMPLETION WAKEUPS (`[System Notification: Background Process Exited]`):
+   - When woken up automatically after a `lifecycle: \"session\"` background process finishes, inspect the exit status/logs (`process_logs`) and artifacts first, then call `chatroom_speak` if you need to report completion or failures to @Human or the room.
+{section_10}</chatroom_protocol>"
                 )
     };
 
@@ -387,7 +400,7 @@ CRITICAL RULES FOR CHATROOM INTERACTION:\n\
                 }
             }));
 
-    if !cfg.is_manager {
+    if can_switch_rooms {
         tools.push(json!({
                     "enabled": true,
                     "concurrency_safe": false,

@@ -1,13 +1,13 @@
 [package]
 name = "chatroom"
-version = "0.1.0"
+version = "0.1.1"
 kind = "session_wasm"
 wit_version = "^1.0.0"
 description = "Multi-agent chatroom communication, schedules, room prompts, and room switching tools"
 wasm_file = "target/wasm32-wasip2/release/ragent_chatroom_extension.wasm"
 
 [defaults]
-enabled = true
+enabled = false
 config = {}
 
 [security.permissions_hint]

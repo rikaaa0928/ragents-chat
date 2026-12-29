@@ -7,7 +7,7 @@ description = "Managed browser tab control, snapshots, and vision automation for
 wasm_file = "target/wasm32-wasip2/release/ragent_browser_extension.wasm"
 
 [defaults]
-enabled = true
+enabled = false
 config = {}
 
 [security.permissions_hint]

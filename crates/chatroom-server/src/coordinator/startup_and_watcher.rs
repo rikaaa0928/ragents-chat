@@ -220,11 +220,27 @@ impl RoomCoordinator {
             ext_changed = true;
         }
         let desired_cfg = self.build_chatroom_extension_config(ag, room);
+        let mut found_chatroom = false;
         for ext in &mut exts {
-            if ext.id == chatroom_id && ext.config_patch.as_ref() != Some(&desired_cfg) {
-                ext.config_patch = Some(desired_cfg.clone());
-                ext_changed = true;
+            if ext.id == chatroom_id {
+                found_chatroom = true;
+                if ext.enabled != Some(true) {
+                    ext.enabled = Some(true);
+                    ext_changed = true;
+                }
+                if ext.config_patch.as_ref() != Some(&desired_cfg) {
+                    ext.config_patch = Some(desired_cfg.clone());
+                    ext_changed = true;
+                }
             }
+        }
+        if !found_chatroom {
+            exts.push(SessionExtensionOverride {
+                id: chatroom_id,
+                enabled: Some(true),
+                config_patch: Some(desired_cfg),
+            });
+            ext_changed = true;
         }
         let cluster_public = self
             .ragents_client

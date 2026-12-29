@@ -20,6 +20,7 @@ test_paths = [
   "crates/chatroom-server/src/store/tests.rs",
   "crates/chatroom-server/tests",
   "extensions/browser/src/tests.rs",
+  "extensions/chatroom/src/tests.rs",
 ]
 
 generated_paths = []

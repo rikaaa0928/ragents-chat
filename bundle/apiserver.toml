@@ -58,16 +58,18 @@ id = "permissions"
 version = "0.1.0"
 enabled = true
 
+# 第三方聊天室/浏览器扩展在集群层默认仅预装缓存（enabled = false），避免污染独立 CLI / ACP 会话；
+# chatroom-server 会在创建或同步房间 Agent 会话时通过 SessionExtensionOverride 按需启用。
 [[extensions.install]]
 id = "chatroom:chatroom"
-version = "0.1.0"
-enabled = true
+version = "0.1.1"
+enabled = false
 filter_env = ["RAGENTS_CHAT_AUTH_TOKEN"]
 
 [[extensions.install]]
 id = "chatroom:browser"
 version = "0.1.0"
-enabled = true
+enabled = false
 filter_env = ["RAGENTS_CHAT_AUTH_TOKEN"]
 
 # 可选：放行 browser WASM 扩展直连 chatroom-server browser_bridge 网关

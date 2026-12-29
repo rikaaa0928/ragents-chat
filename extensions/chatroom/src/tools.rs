@@ -1,6 +1,6 @@
 use crate::{
-    post_json_via_wasi_http, AddAgentArgs, PluginRuntimeState, RemoveAgentArgs, SpeakArgs,
-    ToolCallRequest, ToolResult,
+    post_json_via_wasi_http, post_json_via_wasi_http_with_retry, AddAgentArgs, PluginRuntimeState,
+    RemoveAgentArgs, SpeakArgs, ToolCallRequest, ToolResult,
 };
 use serde_json::{json, Value};
 use std::sync::Mutex;
@@ -185,24 +185,28 @@ pub(crate) fn handle_tools_call(
                 "agent_id": cfg.agent_id,
             });
             let body_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
-            let result =
-                match post_json_via_wasi_http(&room_info_url, &cfg.agent_token, &body_bytes) {
-                    Ok((status, resp_body)) if (200..300).contains(&status) => ToolResult {
-                        success: true,
-                        output: resp_body,
-                        error: None,
-                    },
-                    Ok((status, resp_body)) => ToolResult {
-                        success: false,
-                        output: format!("Failed to inspect room info (HTTP {status}): {resp_body}"),
-                        error: Some(format!("HTTP {status}: {resp_body}")),
-                    },
-                    Err(err) => ToolResult {
-                        success: false,
-                        output: format!("Failed to reach chatroom server: {err}"),
-                        error: Some(err),
-                    },
-                };
+            let result = match post_json_via_wasi_http_with_retry(
+                &room_info_url,
+                &cfg.agent_token,
+                &body_bytes,
+                3,
+            ) {
+                Ok((status, resp_body)) if (200..300).contains(&status) => ToolResult {
+                    success: true,
+                    output: resp_body,
+                    error: None,
+                },
+                Ok((status, resp_body)) => ToolResult {
+                    success: false,
+                    output: format!("Failed to inspect room info (HTTP {status}): {resp_body}"),
+                    error: Some(format!("HTTP {status}: {resp_body}")),
+                },
+                Err(err) => ToolResult {
+                    success: false,
+                    output: format!("Failed to reach chatroom server: {err}"),
+                    error: Some(err),
+                },
+            };
             Ok(json!({ "action": "continue", "payload": result }).to_string())
         }
         "chatroom_speak" => {
@@ -275,6 +279,7 @@ pub(crate) fn handle_tools_call(
             Ok(json!({ "action": "continue", "payload": result }).to_string())
         }
         "chatroom_schedule" => {
+            let is_read = call.arguments.get("action").and_then(|v| v.as_str()) == Some("list");
             let mut payload = if call.arguments.is_object() {
                 call.arguments
             } else {
@@ -294,8 +299,12 @@ pub(crate) fn handle_tools_call(
                 return Ok(json!({ "action": "continue", "payload": res }).to_string());
             }
             let body_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
-            let result = match post_json_via_wasi_http(&schedule_url, &cfg.agent_token, &body_bytes)
-            {
+            let http_res = if is_read {
+                post_json_via_wasi_http_with_retry(&schedule_url, &cfg.agent_token, &body_bytes, 3)
+            } else {
+                post_json_via_wasi_http(&schedule_url, &cfg.agent_token, &body_bytes)
+            };
+            let result = match http_res {
                 Ok((status, resp_body)) if (200..300).contains(&status) => ToolResult {
                     success: true,
                     output: resp_body,
@@ -315,6 +324,12 @@ pub(crate) fn handle_tools_call(
             Ok(json!({ "action": "continue", "payload": result }).to_string())
         }
         "chatroom_room_prompt" => {
+            let action_str = call
+                .arguments
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let is_read = action_str == "list" || action_str == "get";
             let mut payload = if call.arguments.is_object() {
                 call.arguments
             } else {
@@ -334,26 +349,33 @@ pub(crate) fn handle_tools_call(
                 return Ok(json!({ "action": "continue", "payload": res }).to_string());
             }
             let body_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
-            let result =
-                match post_json_via_wasi_http(&room_prompt_url, &cfg.agent_token, &body_bytes) {
-                    Ok((status, resp_body)) if (200..300).contains(&status) => ToolResult {
-                        success: true,
-                        output: resp_body,
-                        error: None,
-                    },
-                    Ok((status, resp_body)) => ToolResult {
-                        success: false,
-                        output: format!(
-                            "Room prompt operation failed (HTTP {status}): {resp_body}"
-                        ),
-                        error: Some(format!("HTTP {status}: {resp_body}")),
-                    },
-                    Err(err) => ToolResult {
-                        success: false,
-                        output: format!("Failed to reach chatroom server: {err}"),
-                        error: Some(err),
-                    },
-                };
+            let http_res = if is_read {
+                post_json_via_wasi_http_with_retry(
+                    &room_prompt_url,
+                    &cfg.agent_token,
+                    &body_bytes,
+                    3,
+                )
+            } else {
+                post_json_via_wasi_http(&room_prompt_url, &cfg.agent_token, &body_bytes)
+            };
+            let result = match http_res {
+                Ok((status, resp_body)) if (200..300).contains(&status) => ToolResult {
+                    success: true,
+                    output: resp_body,
+                    error: None,
+                },
+                Ok((status, resp_body)) => ToolResult {
+                    success: false,
+                    output: format!("Room prompt operation failed (HTTP {status}): {resp_body}"),
+                    error: Some(format!("HTTP {status}: {resp_body}")),
+                },
+                Err(err) => ToolResult {
+                    success: false,
+                    output: format!("Failed to reach chatroom server: {err}"),
+                    error: Some(err),
+                },
+            };
             Ok(json!({ "action": "continue", "payload": result }).to_string())
         }
         "chatroom_enter_room" => {
@@ -362,6 +384,14 @@ pub(crate) fn handle_tools_call(
                     success: false,
                     output: "Permission denied: @Manager is scoped to its own room and cannot call chatroom_enter_room.".to_string(),
                     error: Some("permission_denied".to_string()),
+                };
+                return Ok(json!({ "action": "continue", "payload": res }).to_string());
+            }
+            if cfg.joined_rooms.len() <= 1 {
+                let res = ToolResult {
+                    success: false,
+                    output: "chatroom_enter_room is only available when you belong to multiple joined rooms.".to_string(),
+                    error: Some("single_room_agent".to_string()),
                 };
                 return Ok(json!({ "action": "continue", "payload": res }).to_string());
             }
@@ -421,7 +451,12 @@ pub(crate) fn handle_tools_call(
                 return Ok(json!({ "action": "continue", "payload": res }).to_string());
             }
             let body_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
-            let result = match post_json_via_wasi_http(&search_url, &cfg.agent_token, &body_bytes) {
+            let result = match post_json_via_wasi_http_with_retry(
+                &search_url,
+                &cfg.agent_token,
+                &body_bytes,
+                3,
+            ) {
                 Ok((status, resp_body)) if (200..300).contains(&status) => ToolResult {
                     success: true,
                     output: resp_body,
@@ -459,7 +494,12 @@ pub(crate) fn handle_tools_call(
                 return Ok(json!({ "action": "continue", "payload": res }).to_string());
             }
             let body_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
-            let result = match post_json_via_wasi_http(&ctx_url, &cfg.agent_token, &body_bytes) {
+            let result = match post_json_via_wasi_http_with_retry(
+                &ctx_url,
+                &cfg.agent_token,
+                &body_bytes,
+                3,
+            ) {
                 Ok((status, resp_body)) if (200..300).contains(&status) => ToolResult {
                     success: true,
                     output: resp_body,

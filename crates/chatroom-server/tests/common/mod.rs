@@ -359,6 +359,7 @@ pub fn install_test_cluster_wasm(store: &SqliteStore, id: &str, wasm_path: &std:
     } else {
         vec![]
     };
+    let default_enabled = !id.starts_with("chatroom:");
     store
         .upsert_cluster_extension(ClusterExtensionSpec {
             id: CanonicalExtensionId::parse(id).expect("valid extension id"),
@@ -369,7 +370,7 @@ pub fn install_test_cluster_wasm(store: &SqliteStore, id: &str, wasm_path: &std:
             mirrors: vec![],
             sha256,
             wit_version: "^1.0.0".to_string(),
-            enabled: true,
+            enabled: default_enabled,
             config: json!({}),
             allowed_dirs: vec![],
             filter_env,

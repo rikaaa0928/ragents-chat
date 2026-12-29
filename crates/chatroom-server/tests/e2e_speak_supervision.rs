@@ -33,20 +33,20 @@ use common::*;
 #[test]
 fn test_bilingual_auto_nudge_text_matcher() {
     let zh_samples = [
-        "[系统提醒 @小r] 本轮有群聊互动但未调用 chatroom_speak（内部输出他人不可见）。如需汇报总结或回复请调用它；若确实无需公开回复，不调用直接结束即可。",
-        "[发言确认 @Worker] 你刚处理完点名或实时消息，尚未在聊天室发言。需要同步进展、结论或答复时请调用 chatroom_speak；无需发言则保持静默结束。",
-        "[按需提醒 @Lead] 群内无法看到你的内部思考。若有要反馈给用户或队友的内容，请调用 chatroom_speak；若认为无需补充，无需勉强调用，直接结束。",
-        "[互动收尾提示 @Peer] 检测到本轮存在对话互动但未公开发言。需给出总结、答复或继续派活时请调 chatroom_speak；若任务已闭环无需发言，直接跳过。",
-        "[轻量提示 @A] 你的内部输出不会发送到聊天室。请按需判断：需要回复用户或队友就调 chatroom_speak；不需要发言的话不用调用，直接结束本轮。",
-        "[状态同步提醒 @B] 本轮尚未调用 chatroom_speak。如任务结果需要向提问方或用户反馈，请补充发言；确认无需公开消息时可静默结束。",
+        "[机制提示 @小r] 常规兜底（无新消息，非报错）：上轮文本仅自己可见。若你本就决定静默或等待，勿再思考或调用任何工具检查，直接结束即可；仅当漏发公开回复时补调 chatroom_speak。",
+        "[静默确认 @Worker] 本条并非新群消息或异常提醒：上轮未调用 chatroom_speak。若本就无需发言，直接空回复结束，不必复查上下文或解释原因；确有公开回复遗漏再调用它。",
+        "[无新消息提示 @Lead] 上轮普通输出不会发到聊天室。若你原本就选择静默/挂起等待，请直接结束本轮，无需调用工具核实；仅在忘了把结果发进群里时再调用 chatroom_speak。",
+        "[常规确认 @Peer] 仅作机制确认（无新动态）：如需向群内公开汇报且刚才忘了调用 chatroom_speak，现在补调即可；若原本就打算不发言，请勿多想或自检，直接静默结束。",
+        "[自动兜底 @A] 群内看不到内部输出，非任务异常。如你已判断当前无需发言，不用做任何工具查询或说明，直接结束本轮；仅当刚才漏调 chatroom_speak 时补发。",
+        "[静默兜底 @B] 无新事件，仅防漏发提醒：已决定静默等待时请直接结束，不要重新拉取上下文或检查状态；只有在确实需要公开发言却未调 chatroom_speak 时才调用。",
     ];
     let en_samples = [
-        "[Reminder @Lead] This turn had chat interaction without chatroom_speak (internal output is private). Call it if you need to reply or report back; otherwise finish silently.",
-        "[Speak Check @Worker] You handled a mention or live message with no public post. Use chatroom_speak if an update, summary, or reply is needed; skip it if unnecessary.",
-        "[Optional Reply @Peer] Room members cannot see internal output. Call chatroom_speak only if you have results or a reply to share; otherwise end the turn without calling it.",
-        "[Wrap-up Check @Lead] Chat interaction occurred, but chatroom_speak wasn't called. Post via chatroom_speak if you owe the user or teammates feedback; if not needed, stay silent.",
-        "[Quick Nudge @A] Call chatroom_speak on demand if you should report outcomes or respond to the room. If no reply is necessary, take no action and simply finish.",
-        "[Sync Check @B] No chatroom_speak call was made after this interaction. Share a brief reply or summary if helpful to the user or team; otherwise feel free to conclude silently.",
+        "[Routine Note @Lead] Benign check (no new message or error): plain text above isn't posted to the room. If staying silent/waiting is intentional, don't overthink or call any tools—just end silently. Only call chatroom_speak if you forgot to post a public reply.",
+        "[Silent Check @Worker] No new room activity; you didn't call chatroom_speak. If you already chose not to speak, skip tool checks and explanations and end the turn immediately. Call chatroom_speak only if an intended public reply was missed.",
+        "[Fallback Note @Peer] Not an error or new event—internal output stays private. If silence or waiting is your intended choice, finish immediately with no tool calls; only use chatroom_speak now if you meant to post publicly and forgot.",
+        "[No-op Check @Lead] Plain text wasn't sent to chat. Already decided to stay quiet or wait? Do nothing, do not re-check context/status, and finish silently. Only call chatroom_speak if you actually forgot a public message.",
+        "[Quiet Check @A] Routine anti-drop check (no new messages). If no public reply is needed, end right away without running tools or analyzing why; call chatroom_speak only if you intended to reply publicly.",
+        "[Speak Fallback @B] Internal text isn't visible in chat (no error occurred). If you intentionally stayed silent, don't re-verify room/system state—simply conclude; otherwise call chatroom_speak to post your intended reply.",
     ];
 
     for sample in zh_samples.into_iter().chain(en_samples) {

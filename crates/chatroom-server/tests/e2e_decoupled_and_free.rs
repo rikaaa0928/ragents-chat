@@ -322,6 +322,26 @@ async fn test_decoupled_multi_room_lock_free_switch_permissions_and_pagination_e
     }
     assert!(alpha_done, "Alpha_Assistant should answer in Alpha");
 
+    // Verify single-room agent does NOT see `chatroom_enter_room` tool or switching instructions
+    {
+        let turns = seen_turns.lock().unwrap();
+        let alpha_turns: Vec<_> = turns
+            .iter()
+            .filter(|(prompt, _, _)| prompt.contains("ALPHA_HELLO"))
+            .collect();
+        assert!(!alpha_turns.is_empty());
+        for (_, tools, instr) in alpha_turns {
+            assert!(
+                !tools.iter().any(|t| t == "chatroom_enter_room"),
+                "Single-room agent must not receive chatroom_enter_room tool: {tools:?}"
+            );
+            assert!(
+                !instr.contains("chatroom_enter_room"),
+                "Single-room agent prompt must not mention chatroom_enter_room"
+            );
+        }
+    }
+
     // 4. Attach Alpha_Assistant to Beta (`initial_context_limit: Some(3)`)
     let attached: RoomAgentPublic = http
         .post(format!("{chat_base}/api/v1/rooms/{beta_id}/agents/attach"))
@@ -563,16 +583,18 @@ async fn test_decoupled_multi_room_lock_free_switch_permissions_and_pagination_e
         .and_then(|rs| rs.allow.as_ref())
         .is_some_and(|rules| rules.iter().any(|p| p == "/tmp/beta-saved-perm")));
 
-    // Verify <joined_rooms> appeared in model instructions during Beta execution
+    // Verify <joined_rooms> and `chatroom_enter_room` appeared once Alpha_Assistant belongs to 2 rooms
     {
         let turns = seen_turns.lock().unwrap();
         assert!(
             turns.iter().any(
-                |(prompt, _, instr)| prompt.contains("RUN_SEARCH_AND_CONTEXT")
+                |(prompt, tools, instr)| prompt.contains("RUN_SEARCH_AND_CONTEXT")
+                    && tools.iter().any(|t| t == "chatroom_enter_room")
                     && instr.contains("<joined_rooms")
                     && instr.contains("Beta")
+                    && instr.contains("chatroom_enter_room")
             ),
-            "Switched session must include <joined_rooms> in layer 4 extension prompt"
+            "Multi-room session must expose chatroom_enter_room tool and <joined_rooms> switch guidance"
         );
     }
 

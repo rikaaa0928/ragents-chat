@@ -12,7 +12,7 @@
 `chatroom-server` 创建或更新 Agent 的 `SessionSpec.extensions` 时，向名为 `chatroom` 的扩展注入以下 JSON 配置（由插件在 `lifecycle.initialize` 时加载）：
 - **身份与回调路由**：`is_manager`、`room_id`、`room_name`、`agent_id`、`agent_name`、`agent_role`、`agent_token`（用于 Bearer 鉴权校验伪造）、`joined_rooms`、`is_free`、`lock_remaining_secs`
 - **服务直连 URL**：`chatroom_callback_url`（`/api/v1/internal/agent-speak`）及按需覆盖的 `chatroom_schedule_url`、`chatroom_add_agent_url`、`chatroom_remove_agent_url`、`chatroom_room_prompt_url`、`chatroom_room_info_url`、`chatroom_enter_room_url`、`chatroom_search_messages_url`、`chatroom_room_context_url`
-- **目录与公共 Prompt**：`workspace_path`、`room_tmp_dir`、`room_prompts: Vec<String>`（以及 `ragents-daemon` 附加的 `node_temp_root_dir`）；标准多房智能体在 `agent.prepare` 第 4 段只读追加 `<joined_rooms>` 状态与 `<room_prompt>`，严禁写入核心 `persona_prompt`。
+- **目录与公共 Prompt**：`workspace_path`、`room_tmp_dir`、`room_prompts: Vec<String>`（以及 `ragents-daemon` 附加的 `node_temp_root_dir`）；若扩展未配置房间上下文（`room_id` 与 `chatroom_callback_url` 均为空），`agent.prepare` 返回 `unchanged` 保持非聊天室会话零污染；标准多房智能体（`joined_rooms.len() > 1`）在 `agent.prepare` 第 4 段只读追加 `<joined_rooms>` 切房说明与 `chatroom_enter_room` 工具（单房智能体隐藏该工具），并追加 `<room_prompt>`，严禁写入核心 `persona_prompt`。
 
 ---
 
@@ -25,14 +25,14 @@
 | `chatroom_speak` | `POST /api/v1/internal/agent-speak` | `{ agent_id, content, mentions?, visible_to?, reply_to_seq?, delivery_mode?: "realtime"\|"pending" }` | 向当前活跃房间投递发言并刷新锁定计时器；默认 `delivery_mode = "realtime"`（仅当显式 `@mention` 非 Human 目标时生效，显式传 `"pending"` 则排队等对方当前回合完成后处理） |
 | `chatroom_search_messages` | `POST /api/v1/internal/search-messages` | `{ agent_id, query?, sender_name?, start_time?, end_time?, page?, page_size?, sort? }` | 在当前活跃房间内按关键词、发送者、UTC+8 时间范围分页检索历史消息（自动过滤暗语可见性） |
 | `chatroom_get_context` | `POST /api/v1/internal/room-context` | `{ agent_id, start_seq?, end_seq?, before_seq?, limit? }` | 在当前活跃房间内按序号区间或游标回溯拉取上下文切片（单次上限 100 条，自动过滤暗语可见性） |
-| `chatroom_enter_room` | `POST /api/v1/internal/enter-room` | `{ agent_id, room, reason? }` | 仅限标准智能体切往已加入的目标房间（`room_id` 或房间名）；写入 `pending_handoff_room_id`，待当前 Turn 完成后干净执行全量上下文 `ContinuedFrom` 切换 |
+| `chatroom_enter_room` | `POST /api/v1/internal/enter-room` | `{ agent_id, room, reason? }` | 仅限已加入多个房间（`joined_rooms.len() > 1`）的标准智能体切往目标房间（`room_id` 或房间名）；单房智能体不暴露此工具；写入 `pending_handoff_room_id`，待当前 Turn 完成后干净执行全量上下文 `ContinuedFrom` 切换 |
 | `chatroom_schedule` | `POST /api/v1/internal/agent-schedule` | `{ agent_id, action: "create"\|"list"\|"pause"\|"resume"\|"delete", ... }` | Agent 自主创建/管理所属房间的定时任务（支持 `daily`/`interval`/`once`/`cron` 及 `delivery_mode`）；**注**：等待自启后台进程应使用 `shell` 后台模式而非周期调度 |
 | `chatroom_room_prompt` | `POST /api/v1/internal/room-prompt` | `{ agent_id, action: "get"\|"set_members"\|"append"\|"update"\|"remove", ... }` | 角色鉴权：`[0]` 成员名录仅 `@Manager` 可改，`[1..N]` 房间公告仅 `@Manager` 与首位核心成员 `agents[0]` 可改，其余返回 `403` |
 | `chatroom_room_info` | `POST /api/v1/internal/manager/room-info` | `{ room_id, agent_id }` | **仅限本房间 `@Manager` 调用**（非 Manager 或跨房返回 `403`），实时查询本房间成员详细状态、节点、工作区与提示词信息 |
 | `chatroom_add_agent` | `POST /api/v1/internal/manager/add-agent` | `{ room_id, agent_id, name, role_title, model?, persona_prompt, ... }` | **仅限本房间 `@Manager` 调用**：在本房间招募并初始化全局唯一命名的新专家 Agent（禁止 `Manager`/`*-Manager`） |
 | `chatroom_remove_agent` | `POST /api/v1/internal/manager/remove-agent` | `{ room_id, agent_id, target_name\|target_agent_id }` | **仅限本房间 `@Manager` 调用**：从本房间移除指定成员 |
 
-*(注：`chatroom_search_messages`、`chatroom_get_context`、`chatroom_schedule`、`chatroom_room_prompt` 与 `chatroom_room_info` 等读/查操作会在插件侧 `tool.call.prepare` 中自动声明并发安全标记，其余写入与切换工具保守串行。)*
+*(注：`chatroom_search_messages`、`chatroom_get_context`、`chatroom_schedule`、`chatroom_room_prompt` 与 `chatroom_room_info` 等读/查操作会在插件侧 `tool.call.prepare` 中自动声明并发安全标记，并对 `ConnectionTerminated` 等瞬时传输错误执行最多 3 次退避重试；其余写入与切换工具保守串行且不盲目重试。)*
 
 ---
 
