@@ -228,19 +228,19 @@ export const ManagerSettingsModal: React.FC<ManagerSettingsModalProps> = ({
                 </div>
                 <div>
                   <label className="block text-[11px] text-[var(--text-muted)] mb-1">
-                    入群初始消息数
+                    默认非窥屏上文上限
                   </label>
                   <input
                     type="number"
                     min={0}
                     max={200}
-                    value={mgrDraft.default_agent_join_context_limit ?? 10}
+                    value={mgrDraft.default_non_peek_context_limit ?? 10}
                     onChange={(e) =>
                       setMgrDraft({
                         ...mgrDraft,
-                        default_agent_join_context_limit: Math.max(
+                        default_non_peek_context_limit: Math.max(
                           0,
-                          Math.min(200, parseInt(e.target.value || '10', 10))
+                          Math.min(200, parseInt(e.target.value || '0', 10))
                         ),
                       })
                     }

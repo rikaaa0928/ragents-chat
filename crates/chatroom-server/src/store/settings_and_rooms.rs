@@ -8,7 +8,7 @@ impl ChatroomStore {
                     default_agent_model, default_reasoning_effort, default_reasoning_summary,
                     default_web_search, default_prompt_hint, default_extensions_json,
                     idle_peek_debounce_ms, max_agent_relay_depth,
-                    default_agent_room_lock_secs, default_agent_join_context_limit, default_room_page_size,
+                    default_agent_room_lock_secs, default_non_peek_context_limit, default_room_page_size,
                     updated_at
              FROM manager_settings WHERE id = 1",
             [],
@@ -48,7 +48,7 @@ impl ChatroomStore {
             idle_peek_debounce_ms: row.10 as u64,
             max_agent_relay_depth: row.11 as u32,
             default_agent_room_lock_secs: row.12.max(0) as u64,
-            default_agent_join_context_limit: row.13.clamp(0, 200) as u32,
+            default_non_peek_context_limit: row.13.clamp(0, 200) as u32,
             default_room_page_size: row.14.clamp(10, 200) as u32,
             updated_at: parse_dt(&row.15),
         })
@@ -104,8 +104,8 @@ impl ChatroomStore {
         if let Some(lock_secs) = patch.default_agent_room_lock_secs {
             current.default_agent_room_lock_secs = lock_secs;
         }
-        if let Some(ctx_limit) = patch.default_agent_join_context_limit {
-            current.default_agent_join_context_limit = ctx_limit.min(200);
+        if let Some(ctx_limit) = patch.default_non_peek_context_limit {
+            current.default_non_peek_context_limit = ctx_limit.min(200);
         }
         if let Some(page_size) = patch.default_room_page_size {
             current.default_room_page_size = page_size.clamp(10, 200);
@@ -128,7 +128,7 @@ impl ChatroomStore {
                 idle_peek_debounce_ms = ?11,
                 max_agent_relay_depth = ?12,
                 default_agent_room_lock_secs = ?13,
-                default_agent_join_context_limit = ?14,
+                default_non_peek_context_limit = ?14,
                 default_room_page_size = ?15,
                 updated_at = ?16
              WHERE id = 1",
@@ -146,7 +146,7 @@ impl ChatroomStore {
                 current.idle_peek_debounce_ms as i64,
                 current.max_agent_relay_depth as i64,
                 current.default_agent_room_lock_secs as i64,
-                current.default_agent_join_context_limit as i64,
+                current.default_non_peek_context_limit as i64,
                 current.default_room_page_size as i64,
                 current.updated_at.to_rfc3339(),
             ],
@@ -188,7 +188,7 @@ impl ChatroomStore {
             idle_peek_debounce_ms: None,
             max_agent_relay_depth: None,
             default_agent_room_lock_secs: None,
-            default_agent_join_context_limit: None,
+            default_non_peek_context_limit: None,
             default_room_page_size: None,
         })
     }
@@ -231,6 +231,7 @@ impl ChatroomStore {
             peek_idle_mode: PeekIdleMode::Global,
             peek_idle_secs: 60,
             peek_msg_interval: 20,
+            non_peek_context_limit: mgr.default_non_peek_context_limit.min(200),
             interject_enabled: false,
             mute_probability: 40,
             max_agent_relay_depth: mgr.max_agent_relay_depth,
@@ -245,10 +246,10 @@ impl ChatroomStore {
                 room_id, name, description, node_id, workspace_path,
                 room_prompts_json, room_prompts_version, room_prompts_updated_at, room_prompts_updated_by,
                 last_msg_seq,
-                peek_enabled, peek_idle_mode, peek_idle_secs, peek_msg_interval, interject_enabled,
+                peek_enabled, peek_idle_mode, peek_idle_secs, peek_msg_interval, non_peek_context_limit, interject_enabled,
                 mute_probability, max_agent_relay_depth, consecutive_agent_msgs,
                 created_at, updated_at
-             ) VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?5, ?6, ?7, 0, 0, 'global', 60, 20, 0, 40, ?8, 0, ?9, ?9)",
+             ) VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?5, ?6, ?7, 0, 0, 'global', 60, 20, ?8, 0, 40, ?9, 0, ?10, ?10)",
             params![
                 &room.room_id,
                 &room.name,
@@ -257,6 +258,7 @@ impl ChatroomStore {
                 room.room_prompts_version as i64,
                 room.room_prompts_updated_at.map(|dt| dt.to_rfc3339()),
                 &room.room_prompts_updated_by,
+                room.non_peek_context_limit as i64,
                 room.max_agent_relay_depth as i64,
                 now.to_rfc3339(),
             ],
@@ -534,6 +536,9 @@ impl ChatroomStore {
         if let Some(interval) = patch.peek_msg_interval {
             room.peek_msg_interval = interval.max(1);
         }
+        if let Some(limit) = patch.non_peek_context_limit {
+            room.non_peek_context_limit = limit.min(200);
+        }
         if let Some(ie) = patch.interject_enabled {
             room.interject_enabled = ie;
         }
@@ -553,11 +558,12 @@ impl ChatroomStore {
                 peek_idle_mode = ?4,
                 peek_idle_secs = ?5,
                 peek_msg_interval = ?6,
-                interject_enabled = ?7,
-                mute_probability = ?8,
-                max_agent_relay_depth = ?9,
-                updated_at = ?10
-             WHERE room_id = ?11",
+                non_peek_context_limit = ?7,
+                interject_enabled = ?8,
+                mute_probability = ?9,
+                max_agent_relay_depth = ?10,
+                updated_at = ?11
+             WHERE room_id = ?12",
             params![
                 &room.name,
                 &room.description,
@@ -565,6 +571,7 @@ impl ChatroomStore {
                 room.peek_idle_mode.as_str(),
                 room.peek_idle_secs as i64,
                 room.peek_msg_interval as i64,
+                room.non_peek_context_limit as i64,
                 i64::from(room.interject_enabled),
                 room.mute_probability as i64,
                 room.max_agent_relay_depth as i64,

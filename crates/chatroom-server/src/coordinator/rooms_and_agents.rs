@@ -62,7 +62,6 @@ impl RoomCoordinator {
                     node_id: req.node_id.or(mgr.default_node_id),
                     workspace_path: req.workspace_path.or(mgr.default_workspace_root),
                     room_lock_secs: None,
-                    initial_context_limit: None,
                 },
                 "system",
             )
@@ -282,13 +281,9 @@ impl RoomCoordinator {
             created_at: now,
         };
 
-        let (inserted, _) = self.store.insert_agent_in_room(
-            manager_agent,
-            &room.room_id,
-            mgr.default_agent_join_context_limit,
-            None,
-            true,
-        )?;
+        let (inserted, _) =
+            self.store
+                .insert_agent_in_room(manager_agent, &room.room_id, None, true)?;
         Ok(inserted)
     }
 
@@ -466,10 +461,6 @@ impl RoomCoordinator {
         let effective_lock_secs = req
             .room_lock_secs
             .unwrap_or(mgr.default_agent_room_lock_secs);
-        let initial_ctx_limit = req
-            .initial_context_limit
-            .unwrap_or(mgr.default_agent_join_context_limit)
-            .clamp(1, 200);
         let joined_rooms_init = vec![serde_json::json!({
             "room_id": updated_room_snapshot.room_id,
             "room_name": updated_room_snapshot.name,
@@ -614,7 +605,6 @@ impl RoomCoordinator {
         let (inserted, updated_room) = self.store.insert_agent_in_room(
             agent,
             &updated_room_snapshot.room_id,
-            initial_ctx_limit,
             Some(effective_lock_secs),
             initial_synced,
         )?;
@@ -637,26 +627,21 @@ impl RoomCoordinator {
         room_id: &str,
         req: AttachAgentToRoomRequest,
     ) -> anyhow::Result<RoomAgent> {
-        let mgr = self.store.get_manager_settings()?;
-        let limit = req
-            .initial_context_limit
-            .unwrap_or(mgr.default_agent_join_context_limit)
-            .clamp(1, 200);
-        let (attached, updated_room, _) =
-            self.store
-                .attach_existing_agent_to_room(room_id, &req.agent_id, limit)?;
+        let (attached, updated_room, _) = self
+            .store
+            .attach_existing_agent_to_room(room_id, &req.agent_id)?;
 
         self.sync_agent_chatroom_context(&attached.agent_id).await;
         self.emit_agent_updated_everywhere(&attached);
         self.emit_room_event(ChatroomEvent::RoomUpdated {
             room_id: updated_room.room_id.clone(),
-            room: updated_room,
+            room: updated_room.clone(),
         });
         self.emit_flow_status(
             room_id,
             format!(
-                "[➕ 邀请成员] 已将全局智能体 @{} ({}) 拉入本房间 (入群上下文窗口 {} 条)",
-                attached.name, attached.role_title, limit
+                "[➕ 邀请成员] 已将全局智能体 @{} ({}) 拉入本房间 (非窥屏上文上限 {} 条)",
+                attached.name, attached.role_title, updated_room.non_peek_context_limit
             ),
         );
         Ok(attached)

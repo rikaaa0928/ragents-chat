@@ -131,6 +131,29 @@ export const GovernancePeekTab: React.FC<GovernancePeekTabProps> = ({
 
                 <label
                   className="flex items-center gap-1.5 text-[var(--text-secondary)]"
+                  title="非窥屏状态（以及切回/首次入房）时 Chatroom Unread Context 最多携带的最近上文条数，超出部分自动省略并在开头提醒；未被投递的更早 @自己 会完整保留"
+                >
+                  <span>非窥屏上文上限</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={200}
+                    value={room.non_peek_context_limit}
+                    onChange={(e) =>
+                      onUpdateRoomControls({
+                        non_peek_context_limit: Math.max(
+                          0,
+                          Math.min(200, parseInt(e.target.value || '0', 10))
+                        ),
+                      })
+                    }
+                    className="w-14 px-2 py-1 text-center rounded-md bg-[var(--bg-main)] border border-[var(--border-default)] text-xs font-mono-code"
+                  />
+                  <span>条</span>
+                </label>
+
+                <label
+                  className="flex items-center gap-1.5 text-[var(--text-secondary)]"
                   title="Agent 连续发言接力上限轮数，设为 0 表示不限制"
                 >
                   <span>接力上限</span>

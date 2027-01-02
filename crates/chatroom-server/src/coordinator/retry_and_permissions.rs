@@ -41,11 +41,32 @@ impl RoomCoordinator {
             .store
             .get_room(&active_room_id)?
             .ok_or_else(|| anyhow::anyhow!("room {active_room_id} not found"))?;
-        let unread = self.store.list_room_messages_for_member(
-            &room.room_id,
-            agent.last_delivered_seq,
-            &agent,
-        )?;
+        let (formatted_opt, delivered_msgs) = if !room.peek_enabled {
+            match self.store.collect_direct_mention_plan(
+                &room.room_id,
+                &agent,
+                room.non_peek_context_limit,
+            )? {
+                Some(plan) => (
+                    Some(format_direct_mention_plan(&room, &agent, &plan)),
+                    plan.delivered_messages,
+                ),
+                None => (None, Vec::new()),
+            }
+        } else {
+            let unread = self.store.list_room_messages_for_member(
+                &room.room_id,
+                agent.last_delivered_seq,
+                &agent,
+            )?;
+            if unread.is_empty() {
+                (None, Vec::new())
+            } else {
+                let fmt =
+                    format_delivery_payload(&room, &agent, &unread, DeliveryMode::DirectMention);
+                (Some(fmt), unread)
+            }
+        };
 
         if !agent.is_manager() {
             let lock_secs = self.effective_lock_timeout_secs(&agent);
@@ -55,11 +76,9 @@ impl RoomCoordinator {
             self.record_activation_started_lock_snapshot(&agent, true);
         }
 
-        let (updated_agent, act) = if !unread.is_empty() {
+        let (updated_agent, act) = if let Some(formatted) = formatted_opt {
             let max_seq = room.last_msg_seq;
-            let formatted =
-                format_delivery_payload(&room, &agent, &unread, DeliveryMode::DirectMention);
-            let metadata = build_chatroom_queue_metadata(&unread, "chatroom_retry", true);
+            let metadata = build_chatroom_queue_metadata(&delivered_msgs, "chatroom_retry", true);
             let upd = self.store.advance_agent_delivery_cursor(
                 &room.room_id,
                 &agent.agent_id,

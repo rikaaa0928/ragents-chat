@@ -31,7 +31,11 @@ pub async fn recruit_agents_via_manager(
 
     let mgr_msg = tokio::time::timeout(Duration::from_secs(90), async move {
         while let Ok(ev) = rx.recv().await {
-            if let ChatroomEvent::MessagePosted { room_id: r, message } = ev {
+            if let ChatroomEvent::MessagePosted {
+                room_id: r,
+                message,
+            } = ev
+            {
                 if r == room_id_owned
                     && message.msg_seq > min_seq
                     && message.sender_kind == SenderKind::Manager
@@ -40,7 +44,9 @@ pub async fn recruit_agents_via_manager(
                 }
             }
         }
-        Err(anyhow::anyhow!("Room event stream closed while waiting for @Manager"))
+        Err(anyhow::anyhow!(
+            "Room event stream closed while waiting for @Manager"
+        ))
     })
     .await
     .map_err(|_| anyhow::anyhow!("@Manager timed out waiting for tool execution"))??;

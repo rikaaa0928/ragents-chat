@@ -135,14 +135,6 @@ impl RoomCoordinator {
         };
 
         let desc = format!("1 对 1 私聊房间（仅用户与 @{}）", agent.name);
-        let mgr_settings = self
-            .store
-            .get_manager_settings()
-            .map_err(|e| (500, e.to_string()))?;
-        let limit = req
-            .initial_context_limit
-            .unwrap_or(mgr_settings.default_agent_join_context_limit)
-            .clamp(1, 200);
 
         let room = self
             .store
@@ -161,7 +153,7 @@ impl RoomCoordinator {
 
         if let Err(err) = self
             .store
-            .attach_existing_agent_to_room(&room.room_id, agent_id, limit)
+            .attach_existing_agent_to_room(&room.room_id, agent_id)
         {
             let _ = self.store.delete_room(&room.room_id);
             return Err((400, err.to_string()));

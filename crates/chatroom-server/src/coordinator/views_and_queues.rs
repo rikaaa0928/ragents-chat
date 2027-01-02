@@ -37,7 +37,6 @@ impl RoomCoordinator {
                 room_last_seq: room.last_msg_seq,
                 unread_count,
                 waiting_mention_count,
-                initial_context_limit: m.initial_context_limit,
                 initial_context_synced: m.initial_context_synced,
                 joined_at: m.joined_at,
             });
@@ -506,6 +505,7 @@ impl RoomCoordinator {
                     unread_count,
                     countable_unread_count,
                     is_locked_elsewhere,
+                    active_room_id: ag.active_room_id,
                     active_room_name,
                     room_locked_until,
                 }

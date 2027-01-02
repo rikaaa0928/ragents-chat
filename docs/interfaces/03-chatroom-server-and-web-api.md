@@ -13,8 +13,8 @@
 | `GET /api/v1/auth/status` | 返回 `{ authenticated, auth_required, principal? }` |
 | `POST /api/v1/auth/login` | 提交 `{ token }` 验证并下发 `HttpOnly` Cookie (`ragents_chat_token`) |
 | `POST /api/v1/auth/logout` | 清除认证 Cookie |
-| `GET /api/v1/settings/manager` | 获取 `ManagerSettings`、`cluster_nodes` 与默认配置（含各节点 `supported_models`、`allowed_workspace_dirs`、默认 `default_agent_room_lock_secs` / `default_agent_join_context_limit` / `default_room_page_size`） |
-| `PUT /api/v1/settings/manager` | 更新 `UpdateManagerSettingsRequest`（`@Manager` 模型/提示词、集群默认模型/节点/工作区、Reasoning、WebSearch、防抖时间、Relay 上限、全局默认房间锁定时长/入群上下文条数/分页大小等） |
+| `GET /api/v1/settings/manager` | 获取 `ManagerSettings`、`cluster_nodes` 与默认配置（含各节点 `supported_models`、`allowed_workspace_dirs`、默认 `default_agent_room_lock_secs` / `default_non_peek_context_limit` / `default_room_page_size`） |
+| `PUT /api/v1/settings/manager` | 更新 `UpdateManagerSettingsRequest`（`@Manager` 模型/提示词、集群默认模型/节点/工作区、Reasoning、WebSearch、防抖时间、Relay 上限、全局默认房间锁定时长/非窥屏上文条数上限/分页大小等） |
 | `GET /api/v1/models` | 代理查询集群合并模型目录 |
 | `POST /api/v1/models/refresh` | 刷新模型目录缓存 |
 | `DELETE /api/v1/nodes/{node_id}` | 仅管理员：删除离线且无绑定房间/会话的 `not_ready` 节点 |
@@ -29,11 +29,11 @@
 | `POST /api/v1/rooms` | `CreateRoomRequest`（含 `Pinned { node_id, workspace_path }` 或 `Floating`、可选 `room_prompts`） | 创建房间并按需自动初始化 `{room_name}-Manager`（UI 显示为 `Manager`）及默认助手 `<RoomName>_Assistant` |
 | `GET /api/v1/rooms/{room_id}` | 可选 `?limit=50` | 返回房间详情与最近一页消息 `{ room, manager_agent?, agents, messages, has_earlier_messages, earliest_loaded_seq, total_messages, flow_logs, pending_pool }` |
 | `GET /api/v1/rooms/{room_id}/messages` | `?before_seq=...&limit=50` | 按消息序号向前分页加载历史消息（`RoomMessagesPageResponse { messages, has_earlier, has_later, earliest_seq, latest_seq, total_messages }`） |
-| `PATCH /api/v1/rooms/{room_id}` | `PatchRoomRequest`（改名、`peek_idle_mode: global\|per_agent`、`peek_probability`、漂移 `node_id` 等） | 更新房间治理策略并广播 `RoomUpdated` |
+| `PATCH /api/v1/rooms/{room_id}` | `PatchRoomRequest`（改名、`peek_idle_mode: global\|per_agent`、`non_peek_context_limit`、漂移 `node_id` 等） | 更新房间治理策略并广播 `RoomUpdated` |
 | `DELETE /api/v1/rooms/{room_id}` | 无 | 删除房间及其关联 Agent 与 `ragents` 会话 |
 | `POST /api/v1/rooms/{room_id}/prompts` | `MutateRoomPromptsRequest`（`set_all` / `set_member_roster` / `append` / `update_at` / `remove_at` + 可选乐观锁 `expected_version`） | 修改 `room_prompts`（上限 `20` 条、单条 `8000` 字符、总计 `32000` 字符）；版本冲突返回 `409 Conflict` |
 | `POST /api/v1/rooms/{room_id}/messages` | `PostMessageRequest { sender_name, content, mentions?, attachments? }` | 人类发言入库并触发点名投递（单 Agent 房无显式 `@` 时自动补全点名；带非 Human `@mention` 走 `Realtime` 队列）或空闲窥屏调度 |
-| `GET /api/v1/rooms/{room_id}/pending-pool` | 无 | 返回 `RoomPendingPoolResponse`（展示尚未出池送往 `ragent-base` 的房间级未读消息池） |
+| `GET /api/v1/rooms/{room_id}/pending-pool` | 无 | 返回 `RoomPendingPoolResponse`（展示尚未出池送往 `ragent-base` 的房间级未读消息池，含成员 `active_room_id` / `active_room_name` / `is_locked_elsewhere`） |
 | `POST /api/v1/rooms/{room_id}/pending-pool/{msg_seq}/withdraw` | 无 | 撤回尚在未投递暂存池中的指定消息（仅允许用户本人/人类发出的消息，且未被任何 Agent / Manager 投递或历史查询消费；否则返回 `400` / `409`） |
 | `POST /api/v1/rooms/{room_id}/resume-relay` | 无 | 复位 `consecutive_agent_msgs` 中继熔断计数并立即触发新一轮空闲窥屏 |
 
@@ -47,9 +47,9 @@
 | `GET /api/v1/agents/{agent_id}` | 无 | 获取单个全局智能体最新状态与成员关系徽标 |
 | `PATCH /api/v1/agents/{agent_id}` | `PatchAgentRequest` | 全局更新智能体设定（模型、提示词、推理强度、`room_lock_secs` 等）并同步活跃 `Session` |
 | `POST /api/v1/agents/{agent_id}/release-lock` | `ReleaseAgentLockRequest { cancel_active? }` | 手动解除智能体当前房间的时间锁定使其进入 `Free` 状态（若仍有活跃回合或后台进程运行中且未取消，则清零空闲计时并等待所有任务结束后转 `Free`），并触发跨房间优先级自动调度（ Tier 1 `realtime` > Tier 2 `pending`，同级按未读数多优先、时间更早优先 ） |
-| `POST /api/v1/agents/{agent_id}/private-room` | `CreatePrivateRoomRequest { name?, source_room_id?, node_id?, workspace_path?, initial_context_limit? }` | 仅在目标标准智能体处于 `Free`、无活跃回合且无运行中后台进程时创建一个仅含用户与该智能体的 1 对 1 私聊房间（不自动创建 `@Manager`），默认继承 `source_room_id` 或当前工作区与权限，并立即以 `ContinuedFrom` 全量继承上下文切入并锁定 |
-| `POST /api/v1/rooms/{room_id}/agents` | `CreateAgentRequest`（`name`, `role_title`, `model`, `persona_prompt`, `reasoning_*`, `web_search`, `prompt_hint`, `node_id`, `workspace_path`, `room_lock_secs`, `initial_context_limit`） | 在房间内新建全局唯一命名的智能体（禁止 `Manager`/`*-Manager`）并绑定独立 `Session` |
-| `POST /api/v1/rooms/{room_id}/agents/attach` | `AttachAgentToRoomRequest { agent_id, initial_context_limit? }` | 邀请已有的全局标准智能体加入本房间（`room_memberships` 多对多关联，保留各自入群上下文窗口配置） |
+| `POST /api/v1/agents/{agent_id}/private-room` | `CreatePrivateRoomRequest { name?, source_room_id?, node_id?, workspace_path? }` | 仅在目标标准智能体处于 `Free`、无活跃回合且无运行中后台进程时创建一个仅含用户与该智能体的 1 对 1 私聊房间（不自动创建 `@Manager`），默认继承 `source_room_id` 或当前工作区与权限，并立即以 `ContinuedFrom` 全量继承上下文切入并锁定 |
+| `POST /api/v1/rooms/{room_id}/agents` | `CreateAgentRequest`（`name`, `role_title`, `model`, `persona_prompt`, `reasoning_*`, `web_search`, `prompt_hint`, `node_id`, `workspace_path`, `room_lock_secs`） | 在房间内新建全局唯一命名的智能体（禁止 `Manager`/`*-Manager`）并绑定独立 `Session` |
+| `POST /api/v1/rooms/{room_id}/agents/attach` | `AttachAgentToRoomRequest { agent_id }` | 邀请已有的全局标准智能体加入本房间（`room_memberships` 多对多关联，按目标房间统一 `non_peek_context_limit` 获取入房上文） |
 | `POST /api/v1/rooms/{room_id}/recruit` | `{ requirement }` | 委派本房间专属 `@Manager` 根据需求在本房间内异步招募并配置新专家智能体（严禁跨房窥探或拉取其他房间智能体） |
 | `PATCH /api/v1/rooms/{room_id}/agents/{agent_id}` | `PatchAgentRequest` | 在当前房间上下文中更新智能体配置并同步底层 `Session` |
 | `DELETE /api/v1/rooms/{room_id}/agents/{agent_id}` | 无 | 将智能体移出本房间（清理不再共享的工作区权限规则）；若其 `room_memberships` 归零则彻底销毁智能体及会话 |

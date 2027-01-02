@@ -1,5 +1,102 @@
 use super::*;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeliveryPrefixItem {
+    Omitted {
+        count: usize,
+        first_seq: u64,
+        last_seq: u64,
+    },
+    EarlierMention(RoomMessage),
+    ContextMessages(Vec<RoomMessage>),
+}
+
+#[derive(Debug, Clone)]
+pub struct DirectMentionDeliveryPlan {
+    pub prefix_items: Vec<DeliveryPrefixItem>,
+    pub final_message: RoomMessage,
+    pub delivered_messages: Vec<RoomMessage>,
+}
+
+pub fn build_direct_mention_plan(
+    pool: &[RoomMessage],
+    last_delivered_seq: u64,
+    agent_name: &str,
+    is_manager: bool,
+    context_limit: usize,
+) -> Option<DirectMentionDeliveryPlan> {
+    let final_message = pool.last()?.clone();
+    let preceding = &pool[..pool.len() - 1];
+    let tail_ctx_start = preceding.len().saturating_sub(context_limit);
+    let prefix_slice = &preceding[..tail_ctx_start];
+    let tail_ctx = preceding[tail_ctx_start..].to_vec();
+
+    let mut prefix_items = Vec::new();
+    let mut delivered_messages = Vec::new();
+
+    let mut omitted_count = 0usize;
+    let mut omitted_first_seq = 0u64;
+    let mut omitted_last_seq = 0u64;
+
+    let flush_omitted = |items: &mut Vec<DeliveryPrefixItem>,
+                         count: &mut usize,
+                         first: &mut u64,
+                         last: &mut u64| {
+        if *count > 0 {
+            items.push(DeliveryPrefixItem::Omitted {
+                count: *count,
+                first_seq: *first,
+                last_seq: *last,
+            });
+            *count = 0;
+            *first = 0;
+            *last = 0;
+        }
+    };
+
+    for m in prefix_slice {
+        let is_unread_mention = m.msg_seq > last_delivered_seq
+            && m.mentions.iter().any(|target| {
+                target.eq_ignore_ascii_case(agent_name)
+                    || (is_manager && target.eq_ignore_ascii_case("Manager"))
+            });
+        if is_unread_mention {
+            flush_omitted(
+                &mut prefix_items,
+                &mut omitted_count,
+                &mut omitted_first_seq,
+                &mut omitted_last_seq,
+            );
+            delivered_messages.push(m.clone());
+            prefix_items.push(DeliveryPrefixItem::EarlierMention(m.clone()));
+        } else {
+            if omitted_count == 0 {
+                omitted_first_seq = m.msg_seq;
+            }
+            omitted_last_seq = m.msg_seq;
+            omitted_count += 1;
+        }
+    }
+    flush_omitted(
+        &mut prefix_items,
+        &mut omitted_count,
+        &mut omitted_first_seq,
+        &mut omitted_last_seq,
+    );
+
+    if !tail_ctx.is_empty() {
+        delivered_messages.extend(tail_ctx.iter().cloned());
+        prefix_items.push(DeliveryPrefixItem::ContextMessages(tail_ctx));
+    }
+    delivered_messages.push(final_message.clone());
+
+    Some(DirectMentionDeliveryPlan {
+        prefix_items,
+        final_message,
+        delivered_messages,
+    })
+}
+
 impl ChatroomStore {
     #[allow(clippy::too_many_arguments)]
     pub fn append_message(
@@ -329,90 +426,51 @@ impl ChatroomStore {
             .collect())
     }
 
-    /// Collects the message batch when `agent` enters `room_id`:
-    /// - Always delivers from the earliest unread `@` mention (if any) through the latest message.
-    /// - When no unread `@` mention exists (or `@` is within the last N messages), truncates to
-    ///   the latest `initial_context_limit` (default 10) visible/unread messages.
-    pub fn collect_room_entry_messages(
+    /// Builds the unified segmented `Unread Context + Direct Mention` delivery plan for `agent` in `room_id`:
+    /// - Caps trailing `Chatroom Unread Context` before the final trigger message to `context_limit`.
+    /// - Preserves any earlier undelivered `@mention` targeting `agent` in full.
+    /// - Summarizes omitted spans between kept blocks via `DeliveryPrefixItem::Omitted`.
+    /// - For newly joined members (`!initial_context_synced`), includes pre-join visible history up to
+    ///   `context_limit` as initial context while keeping pre-join messages out of unread `@mention` matching.
+    pub fn collect_direct_mention_plan(
         &self,
         room_id: &str,
         agent: &RoomAgent,
-        fallback_limit: u32,
-    ) -> Result<Vec<RoomMessage>, ChatStoreError> {
+        context_limit: u32,
+    ) -> Result<Option<DirectMentionDeliveryPlan>, ChatStoreError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let membership =
             Self::get_membership_conn(&conn, room_id, &agent.agent_id)?.ok_or_else(|| {
                 ChatStoreError::NotFound(format!("membership {room_id}/{}", agent.agent_id))
             })?;
         let is_mgr = agent.is_manager();
-        let limit = if membership.initial_context_limit > 0 {
-            membership.initial_context_limit as usize
-        } else {
-            fallback_limit.max(1) as usize
-        };
-
-        let mut stmt = conn.prepare(
-            "SELECT room_id, msg_seq, message_id, sender_kind, sender_id, sender_name,
-                    content, mentions_json, visible_to_json, reply_to_seq, is_realtime, source_session_id, source_activation_id, created_at
-             FROM room_messages WHERE room_id = ?1 ORDER BY msg_seq ASC",
-        )?;
-        let rows = stmt.query_map(params![room_id], row_to_room_message)?;
-        let mut all = Vec::new();
-        for r in rows {
-            let msg = r?;
-            if Self::is_message_deliverable_to_member(&msg, &agent.agent_id, &agent.name, is_mgr) {
-                all.push(msg);
-            }
-        }
-        if all.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let unread: Vec<RoomMessage> = all
-            .iter()
-            .filter(|m| m.msg_seq > membership.last_delivered_seq)
-            .cloned()
-            .collect();
-
-        let first_mention_seq = unread
-            .iter()
-            .find(|m| {
-                m.mentions.iter().any(|target| {
-                    target.eq_ignore_ascii_case(&agent.name)
-                        || (is_mgr && target.eq_ignore_ascii_case("Manager"))
-                })
+        let all_msgs = Self::list_room_messages_conn(&conn, room_id, 0)?;
+        let visible: Vec<RoomMessage> = all_msgs
+            .into_iter()
+            .filter(|m| {
+                Self::is_message_deliverable_to_member(m, &agent.agent_id, &agent.name, is_mgr)
             })
-            .map(|m| m.msg_seq);
+            .collect();
+        if visible.is_empty() {
+            return Ok(None);
+        }
 
-        if !membership.initial_context_synced {
-            // First time this agent enters `room_id`: show up to latest `limit` messages,
-            // or from the earliest post-join unread @mention if earlier than that tail window.
-            let tail_start_idx = all.len().saturating_sub(limit);
-            let tail_start_seq = all[tail_start_idx].msg_seq;
-            let effective_start_seq = match first_mention_seq {
-                Some(m_seq) => m_seq.min(tail_start_seq),
-                None => tail_start_seq,
-            };
-            return Ok(all
+        let pool: Vec<RoomMessage> = if !membership.initial_context_synced {
+            visible
+        } else {
+            visible
                 .into_iter()
-                .filter(|m| m.msg_seq >= effective_start_seq)
-                .collect());
-        }
-
-        // Re-entering a previously visited room: look strictly at unread messages (> last_delivered_seq).
-        if unread.is_empty() {
-            return Ok(Vec::new());
-        }
-        let tail_start_idx = unread.len().saturating_sub(limit);
-        let start_idx = match first_mention_seq {
-            Some(m_seq) => unread
-                .iter()
-                .position(|m| m.msg_seq == m_seq)
-                .unwrap_or(tail_start_idx)
-                .min(tail_start_idx),
-            None => tail_start_idx,
+                .filter(|m| m.msg_seq > membership.last_delivered_seq)
+                .collect()
         };
-        Ok(unread[start_idx..].to_vec())
+
+        Ok(build_direct_mention_plan(
+            &pool,
+            membership.last_delivered_seq,
+            &agent.name,
+            is_mgr,
+            context_limit.min(200) as usize,
+        ))
     }
 
     pub fn set_agent_last_delivered_seq(

@@ -247,7 +247,6 @@ async fn test_room_pending_pool_withdraw_human_and_unconsumed_only_e2e() {
             node_id: Some("node-pool-withdraw-e2e".to_string()),
             workspace_path: Some(ws_str.clone()),
             room_lock_secs: Some(3600),
-            initial_context_limit: Some(10),
         })
         .send()
         .await

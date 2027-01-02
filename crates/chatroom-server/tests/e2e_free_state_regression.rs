@@ -343,7 +343,6 @@ async fn test_free_state_blocks_during_silent_peek_and_background_processes_and_
             node_id: None,
             workspace_path: None,
             room_lock_secs: Some(60),
-            initial_context_limit: Some(10),
         })
         .send()
         .await
@@ -385,7 +384,6 @@ async fn test_free_state_blocks_during_silent_peek_and_background_processes_and_
         .bearer_auth(chat_auth_token)
         .json(&AttachAgentToRoomRequest {
             agent_id: sentinel_id.clone(),
-            initial_context_limit: Some(10),
         })
         .send()
         .await
@@ -405,6 +403,7 @@ async fn test_free_state_blocks_during_silent_peek_and_background_processes_and_
             peek_idle_mode: Some(PeekIdleMode::PerAgent),
             peek_idle_secs: Some(1),
             peek_msg_interval: Some(1),
+            non_peek_context_limit: None,
             interject_enabled: Some(false),
             mute_probability: Some(100),
             max_agent_relay_depth: None,
@@ -651,7 +650,6 @@ async fn test_free_state_blocks_during_silent_peek_and_background_processes_and_
         .bearer_auth(chat_auth_token)
         .json(&AttachAgentToRoomRequest {
             agent_id: runner_id.clone(),
-            initial_context_limit: Some(10),
         })
         .send()
         .await

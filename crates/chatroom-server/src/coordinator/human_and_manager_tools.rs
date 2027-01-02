@@ -152,7 +152,6 @@ impl RoomCoordinator {
                     node_id: None,
                     workspace_path: None,
                     room_lock_secs: None,
-                    initial_context_limit: None,
                 },
                 "manager",
             )
@@ -399,6 +398,7 @@ impl RoomCoordinator {
                 "peek_idle_mode": room.peek_idle_mode,
                 "peek_idle_secs": room.peek_idle_secs,
                 "peek_msg_interval": room.peek_msg_interval,
+                "non_peek_context_limit": room.non_peek_context_limit,
                 "interject_enabled": room.interject_enabled,
                 "mute_probability": room.mute_probability,
                 "max_agent_relay_depth": room.max_agent_relay_depth,

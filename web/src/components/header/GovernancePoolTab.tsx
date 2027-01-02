@@ -82,12 +82,22 @@ export const GovernancePoolTab: React.FC<GovernancePoolTabProps> = ({
                         <span className="font-mono-code text-[10px] text-[var(--text-muted)]">
                           #{ag.last_delivered_seq}/#{pendingPool.room_last_seq}
                         </span>
-                        {ag.is_locked_elsewhere && (
+                        {ag.active_room_id && ag.active_room_id !== room.room_id && (
                           <span
-                            className="px-1.5 py-0 rounded-full bg-violet-500/15 text-violet-600 dark:text-violet-300 text-[10px] font-medium"
-                            title={`当前锁定在其他房间: ${ag.active_room_name || ''}`}
+                            className={`px-1.5 py-0 rounded-full text-[10px] font-medium ${
+                              ag.is_locked_elsewhere
+                                ? 'bg-violet-500/15 text-violet-600 dark:text-violet-300'
+                                : 'bg-sky-500/12 text-sky-600 dark:text-sky-300'
+                            }`}
+                            title={
+                              ag.is_locked_elsewhere
+                                ? `当前锁定在其他房间: ${ag.active_room_name || ''}`
+                                : `当前处于其他房间（空闲/Free）: ${ag.active_room_name || ''}`
+                            }
                           >
-                            🔒 位于「{ag.active_room_name || '他房'}」
+                            {ag.is_locked_elsewhere ? '🔒' : '📍'} 位于「
+                            {ag.active_room_name || '他房'}」
+                            {!ag.is_locked_elsewhere ? ' (空闲)' : ''}
                           </span>
                         )}
                         {ag.unread_count > 0 ? (

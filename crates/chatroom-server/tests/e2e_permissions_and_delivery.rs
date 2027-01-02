@@ -681,7 +681,6 @@ async fn test_agent_to_agent_speak_delivery_mode_pending_and_realtime_e2e() {
             node_id: None,
             workspace_path: None,
             room_lock_secs: None,
-            initial_context_limit: None,
         })
         .send()
         .await

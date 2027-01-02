@@ -129,7 +129,7 @@ export const DEFAULT_MANAGER_SETTINGS: ManagerSettings = {
   default_workspace_root: null,
   max_agent_relay_depth: 0,
   default_agent_room_lock_secs: 3600,
-  default_agent_join_context_limit: 10,
+  default_non_peek_context_limit: 10,
   default_room_page_size: 50,
   manager_system_prompt: '',
 };

@@ -89,7 +89,6 @@ async fn test_enqueue_realtime_drain_before_http_reply_upgrades_lock_and_supervi
                 created_at: Utc::now(),
             },
             &room.room_id,
-            10,
             Some(3600),
             true,
         )

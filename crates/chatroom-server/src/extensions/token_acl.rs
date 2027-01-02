@@ -135,11 +135,7 @@ impl TokenAclExtension {
     }
 
     pub fn create_user(&self, req: UpsertUserRequest) -> Result<AclUserRecord, String> {
-        let username = req
-            .username
-            .unwrap_or_default()
-            .trim()
-            .to_string();
+        let username = req.username.unwrap_or_default().trim().to_string();
         if username.is_empty() {
             return Err("用户名 (username) 不能为空".to_string());
         }
@@ -166,8 +162,7 @@ impl TokenAclExtension {
             Some(list) => Some(serde_json::to_string(list).map_err(|e| e.to_string())?),
             None => None,
         };
-        let ws_json =
-            serde_json::to_string(&node_workspace_prefixes).map_err(|e| e.to_string())?;
+        let ws_json = serde_json::to_string(&node_workspace_prefixes).map_err(|e| e.to_string())?;
 
         self.store
             .with_conn(|conn| {
@@ -254,8 +249,7 @@ impl TokenAclExtension {
             Some(list) => Some(serde_json::to_string(list).map_err(|e| e.to_string())?),
             None => None,
         };
-        let ws_json =
-            serde_json::to_string(&node_workspace_prefixes).map_err(|e| e.to_string())?;
+        let ws_json = serde_json::to_string(&node_workspace_prefixes).map_err(|e| e.to_string())?;
 
         self.store
             .with_conn(|conn| {

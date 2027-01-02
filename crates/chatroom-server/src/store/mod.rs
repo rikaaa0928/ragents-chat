@@ -1,6 +1,7 @@
 mod agents_and_reads;
 mod agents_lifecycle;
 mod messages;
+pub use messages::{DeliveryPrefixItem, DirectMentionDeliveryPlan};
 mod schedules_and_browser;
 pub use schedules_and_browser::*;
 mod settings_and_rooms;
@@ -144,7 +145,8 @@ const ROOM_SELECT_COLS: &str =
      r.peek_enabled, r.peek_idle_secs, r.peek_msg_interval, r.interject_enabled,
      r.mute_probability, r.max_agent_relay_depth, r.consecutive_agent_msgs,
      r.created_at, r.updated_at, r.node_id, r.workspace_path, r.peek_idle_mode,
-     r.room_prompts_json, r.room_prompts_version, r.room_prompts_updated_at, r.room_prompts_updated_by";
+     r.room_prompts_json, r.room_prompts_version, r.room_prompts_updated_at, r.room_prompts_updated_by,
+     r.non_peek_context_limit";
 
 fn parse_room_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Room> {
     let mode_str: String = r.get(15)?;
@@ -168,6 +170,7 @@ fn parse_room_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Room> {
         peek_idle_mode: PeekIdleMode::from_str(&mode_str),
         peek_idle_secs: r.get::<_, i64>(5)? as u64,
         peek_msg_interval: r.get::<_, i64>(6)? as u32,
+        non_peek_context_limit: r.get::<_, i64>(20)?.clamp(0, 200) as u32,
         interject_enabled: r.get::<_, i64>(7)? != 0,
         mute_probability: (r.get::<_, i64>(8)?.clamp(0, 100)) as u8,
         max_agent_relay_depth: r.get::<_, i64>(9)? as u32,
@@ -231,7 +234,7 @@ impl ChatroomStore {
                  idle_peek_debounce_ms           INTEGER NOT NULL DEFAULT 800,
                  max_agent_relay_depth           INTEGER NOT NULL DEFAULT 0,
                  default_agent_room_lock_secs    INTEGER NOT NULL DEFAULT 3600,
-                 default_agent_join_context_limit INTEGER NOT NULL DEFAULT 10,
+                 default_non_peek_context_limit  INTEGER NOT NULL DEFAULT 10,
                  default_room_page_size          INTEGER NOT NULL DEFAULT 50,
                  updated_at                      TEXT NOT NULL
              );
@@ -251,6 +254,7 @@ impl ChatroomStore {
                  peek_idle_mode          TEXT NOT NULL DEFAULT 'global',
                  peek_idle_secs          INTEGER NOT NULL DEFAULT 60,
                  peek_msg_interval       INTEGER NOT NULL DEFAULT 20,
+                 non_peek_context_limit  INTEGER NOT NULL DEFAULT 10,
                  interject_enabled       INTEGER NOT NULL DEFAULT 0,
                  mute_probability        INTEGER NOT NULL DEFAULT 40,
                  max_agent_relay_depth   INTEGER NOT NULL DEFAULT 0,
@@ -295,7 +299,6 @@ impl ChatroomStore {
                  agent_id               TEXT NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
                  member_order           INTEGER NOT NULL DEFAULT 0,
                  joined_at_seq          INTEGER NOT NULL DEFAULT 0,
-                 initial_context_limit  INTEGER NOT NULL DEFAULT 10,
                  initial_context_synced INTEGER NOT NULL DEFAULT 0,
                  last_delivered_seq     INTEGER NOT NULL DEFAULT 0,
                  joined_at              TEXT NOT NULL,
@@ -427,7 +430,7 @@ You hold full visibility over the current room's configuration, workspace/node b
             "INSERT OR IGNORE INTO manager_settings (
                 id, manager_model, manager_system_prompt, default_node_id, default_workspace_root,
                 default_agent_model, default_extensions_json, idle_peek_debounce_ms, max_agent_relay_depth,
-                default_agent_room_lock_secs, default_agent_join_context_limit, default_room_page_size, updated_at
+                default_agent_room_lock_secs, default_non_peek_context_limit, default_room_page_size, updated_at
             ) VALUES (1, ?1, ?2, NULL, NULL, ?1, ?3, 800, 0, 3600, 10, 50, ?4)",
             params![
                 default_model,

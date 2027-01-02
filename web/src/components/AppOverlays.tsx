@@ -161,14 +161,13 @@ export const AppOverlays: React.FC<AppOverlaysProps> = ({
           });
           await refreshGlobalAgents();
         }}
-        onSubmitAttachAgent={async (agentId, initialContextLimit) => {
+        onSubmitAttachAgent={async (agentId) => {
           setActiveModal(null);
           if (!currentRoomId) return;
           await apiFetch(`/api/v1/rooms/${currentRoomId}/agents/attach`, {
             method: 'POST',
             body: JSON.stringify({
               agent_id: agentId,
-              initial_context_limit: initialContextLimit,
             }),
           });
           await refreshGlobalAgents();

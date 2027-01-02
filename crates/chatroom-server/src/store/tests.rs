@@ -58,7 +58,7 @@ fn test_manager_and_default_agent_model_persist_across_restarts() {
     assert_eq!(s1.manager_model, "gemini-3.8-flash");
     assert_eq!(s1.default_agent_model, "gemini-3.8-flash");
     assert_eq!(s1.default_agent_room_lock_secs, 3600);
-    assert_eq!(s1.default_agent_join_context_limit, 10);
+    assert_eq!(s1.default_non_peek_context_limit, 10);
     assert_eq!(s1.default_room_page_size, 50);
 
     // 2. User updates models in the Web UI.
@@ -77,7 +77,7 @@ fn test_manager_and_default_agent_model_persist_across_restarts() {
             idle_peek_debounce_ms: None,
             max_agent_relay_depth: None,
             default_agent_room_lock_secs: Some(1800),
-            default_agent_join_context_limit: Some(15),
+            default_non_peek_context_limit: Some(15),
             default_room_page_size: Some(80),
         })
         .unwrap();
@@ -91,7 +91,7 @@ fn test_manager_and_default_agent_model_persist_across_restarts() {
     assert_eq!(s2.manager_model, "gemini-4-hydrogen");
     assert_eq!(s2.default_agent_model, "gemini-4-argon");
     assert_eq!(s2.default_agent_room_lock_secs, 1800);
-    assert_eq!(s2.default_agent_join_context_limit, 15);
+    assert_eq!(s2.default_non_peek_context_limit, 15);
     assert_eq!(s2.default_room_page_size, 80);
 }
 
@@ -109,7 +109,6 @@ fn test_self_messages_excluded_from_agent_unread_and_cursor_advances_across_non_
                 Some(&room.room_id),
             ),
             &room.room_id,
-            10,
             Some(3600),
             true,
         )
@@ -123,7 +122,6 @@ fn test_self_messages_excluded_from_agent_unread_and_cursor_advances_across_non_
                 Some(&room.room_id),
             ),
             &room.room_id,
-            10,
             Some(3600),
             true,
         )
@@ -320,7 +318,6 @@ fn test_decoupled_agent_naming_permissions_and_cleanup() {
                 Some(&r1.room_id)
             ),
             &r1.room_id,
-            10,
             None,
             true,
         )
@@ -334,7 +331,6 @@ fn test_decoupled_agent_naming_permissions_and_cleanup() {
                 Some(&r1.room_id)
             ),
             &r1.room_id,
-            10,
             None,
             true,
         )
@@ -350,7 +346,6 @@ fn test_decoupled_agent_naming_permissions_and_cleanup() {
                 Some(&r1.room_id),
             ),
             &r1.room_id,
-            10,
             None,
             true,
         )
@@ -368,6 +363,7 @@ fn test_decoupled_agent_naming_permissions_and_cleanup() {
                 peek_idle_mode: None,
                 peek_idle_secs: None,
                 peek_msg_interval: None,
+                non_peek_context_limit: None,
                 interject_enabled: None,
                 mute_probability: None,
                 max_agent_relay_depth: None,
@@ -387,7 +383,6 @@ fn test_decoupled_agent_naming_permissions_and_cleanup() {
                 Some(&r1.room_id),
             ),
             &r1.room_id,
-            10,
             Some(3600),
             true,
         )
@@ -401,7 +396,6 @@ fn test_decoupled_agent_naming_permissions_and_cleanup() {
                 Some(&r2.room_id)
             ),
             &r2.room_id,
-            10,
             Some(3600),
             true,
         )
@@ -409,10 +403,10 @@ fn test_decoupled_agent_naming_permissions_and_cleanup() {
 
     // Attach worker to r2 (shares /tmp/ws-shared) and r3 (floating).
     store
-        .attach_existing_agent_to_room(&r2.room_id, &worker.agent_id, 10)
+        .attach_existing_agent_to_room(&r2.room_id, &worker.agent_id)
         .unwrap();
     store
-        .attach_existing_agent_to_room(&r3.room_id, &worker.agent_id, 10)
+        .attach_existing_agent_to_room(&r3.room_id, &worker.agent_id)
         .unwrap();
 
     let shared_key = permission_key_for_room(&store.get_room(&r1.room_id).unwrap().unwrap());
@@ -478,16 +472,15 @@ fn test_room_entry_context_truncation_and_earliest_unread_mention() {
                 Some(&r1.room_id),
             ),
             &r1.room_id,
-            10,
             Some(3600),
             true,
         )
         .unwrap();
     store
-        .attach_existing_agent_to_room(&r2.room_id, &agt.agent_id, 10)
+        .attach_existing_agent_to_room(&r2.room_id, &agt.agent_id)
         .unwrap();
 
-    // Post 25 messages in r2 without mentioning room1_Coder -> entry should deliver latest 10.
+    // Post 25 messages in r2 without mentioning room1_Coder -> plan should keep latest 10 context messages (#15..#24) + #25 and omit #1..#14.
     for i in 1..=25 {
         store
             .append_message(
@@ -505,20 +498,37 @@ fn test_room_entry_context_truncation_and_earliest_unread_mention() {
             )
             .unwrap();
     }
-    let slice_no_at = store
-        .collect_room_entry_messages(&r2.room_id, &agt, 10)
+    let plan_no_at = store
+        .collect_direct_mention_plan(&r2.room_id, &agt, 10)
+        .unwrap()
         .unwrap();
-    assert_eq!(slice_no_at.len(), 10);
-    assert_eq!(slice_no_at.first().unwrap().msg_seq, 16);
-    assert_eq!(slice_no_at.last().unwrap().msg_seq, 25);
+    assert_eq!(plan_no_at.final_message.msg_seq, 25);
+    assert_eq!(plan_no_at.delivered_messages.len(), 11);
+    assert_eq!(
+        plan_no_at.prefix_items,
+        vec![
+            DeliveryPrefixItem::Omitted {
+                count: 14,
+                first_seq: 1,
+                last_seq: 14,
+            },
+            DeliveryPrefixItem::ContextMessages(plan_no_at.delivered_messages[..10].to_vec()),
+        ]
+    );
+    assert_eq!(plan_no_at.delivered_messages.first().unwrap().msg_seq, 15);
 
-    // Now mark synced at #25, leave r2, then post #26..#50 where #28 mentions room1_Coder.
+    // Now mark synced at #25, leave r2, then post #26..#50 where #28 and #45 mention room1_Coder and #50 mentions room1_Coder.
     store
         .mark_membership_synced(&r2.room_id, &agt.agent_id, 25)
         .unwrap();
     for i in 26..=50 {
-        let mentions = if i == 28 || i == 45 {
+        let mentions = if i == 28 || i == 45 || i == 50 {
             vec!["room1_Coder".to_string()]
+        } else {
+            vec![]
+        };
+        let visible = if i == 30 {
+            vec!["OtherOnly".to_string()]
         } else {
             vec![]
         };
@@ -530,6 +540,72 @@ fn test_room_entry_context_truncation_and_earliest_unread_mention() {
                 "Admin",
                 format!("msg {i}"),
                 mentions,
+                visible,
+                None,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
+    }
+    let plan_with_at = store
+        .collect_direct_mention_plan(&r2.room_id, &agt, 10)
+        .unwrap()
+        .unwrap();
+    // #30 is invisible whisper, so omitted span #29..#39 has 10 visible messages (#29, #31..#39).
+    assert_eq!(plan_with_at.final_message.msg_seq, 50);
+    assert_eq!(plan_with_at.delivered_messages.len(), 12); // #28 + #40..#49 (10 ctx) + #50
+    assert!(matches!(
+        &plan_with_at.prefix_items[0],
+        DeliveryPrefixItem::Omitted {
+            count: 2,
+            first_seq: 26,
+            last_seq: 27
+        }
+    ));
+    assert!(matches!(
+        &plan_with_at.prefix_items[1],
+        DeliveryPrefixItem::EarlierMention(m) if m.msg_seq == 28
+    ));
+    assert!(matches!(
+        &plan_with_at.prefix_items[2],
+        DeliveryPrefixItem::Omitted {
+            count: 10,
+            first_seq: 29,
+            last_seq: 39
+        }
+    ));
+    assert!(matches!(
+        &plan_with_at.prefix_items[3],
+        DeliveryPrefixItem::ContextMessages(ctx) if ctx.len() == 10 && ctx[0].msg_seq == 40 && ctx[9].msg_seq == 49
+    ));
+
+    // Context limit = 0: preserves omitted notices + all unread earlier mentions (#28, #45) + final trigger #50.
+    let plan_zero = store
+        .collect_direct_mention_plan(&r2.room_id, &agt, 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan_zero.delivered_messages.len(), 3);
+    assert_eq!(plan_zero.delivered_messages[0].msg_seq, 28);
+    assert_eq!(plan_zero.delivered_messages[1].msg_seq, 45);
+    assert_eq!(plan_zero.delivered_messages[2].msg_seq, 50);
+
+    // Pre-join mention in existing history must NOT trigger EarlierMention when newly attached.
+    let r_hist = store.create_room("r_hist", "").unwrap();
+    for i in 1..=20 {
+        let mentions = if i == 3 {
+            vec!["NewExpert".to_string()]
+        } else {
+            vec![]
+        };
+        store
+            .append_message(
+                &r_hist.room_id,
+                SenderKind::Human,
+                "human",
+                "Admin",
+                format!("hist {i}"),
+                mentions,
                 vec![],
                 None,
                 false,
@@ -538,12 +614,48 @@ fn test_room_entry_context_truncation_and_earliest_unread_mention() {
             )
             .unwrap();
     }
-    let slice_with_at = store
-        .collect_room_entry_messages(&r2.room_id, &agt, 10)
+    let (new_exp, _) = store
+        .insert_agent_in_room(
+            make_test_agent(
+                "agt_newexp",
+                "NewExpert",
+                AgentKind::Standard,
+                Some(&r_hist.room_id),
+            ),
+            &r_hist.room_id,
+            Some(3600),
+            false,
+        )
         .unwrap();
-    assert_eq!(slice_with_at.first().unwrap().msg_seq, 28);
-    assert_eq!(slice_with_at.last().unwrap().msg_seq, 50);
-    assert_eq!(slice_with_at.len(), 23);
+    store
+        .append_message(
+            &r_hist.room_id,
+            SenderKind::Human,
+            "human",
+            "Admin",
+            "welcome @NewExpert".to_string(),
+            vec!["NewExpert".to_string()],
+            vec![],
+            None,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+    let plan_new = store
+        .collect_direct_mention_plan(&r_hist.room_id, &new_exp, 10)
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan_new.final_message.msg_seq, 21);
+    assert_eq!(plan_new.delivered_messages.len(), 11); // #11..#20 + #21
+    assert_eq!(
+        plan_new.prefix_items[0],
+        DeliveryPrefixItem::Omitted {
+            count: 10,
+            first_seq: 1,
+            last_seq: 10,
+        }
+    );
 }
 
 #[test]
@@ -554,7 +666,6 @@ fn test_paginated_messages_search_and_context_slice() {
         .insert_agent_in_room(
             make_test_agent("agt_h", "hist_Dev", AgentKind::Standard, Some(&r.room_id)),
             &r.room_id,
-            10,
             Some(3600),
             true,
         )
@@ -646,7 +757,6 @@ fn test_pending_pool_withdraw_requires_human_sender_and_unconsumed() {
                 Some(&room.room_id),
             ),
             &room.room_id,
-            10,
             Some(3600),
             true,
         )
@@ -655,7 +765,6 @@ fn test_pending_pool_withdraw_requires_human_sender_and_unconsumed() {
         .insert_agent_in_room(
             make_test_agent("agt_beta", "Beta", AgentKind::Standard, Some(&room.room_id)),
             &room.room_id,
-            10,
             Some(3600),
             true,
         )
@@ -669,7 +778,6 @@ fn test_pending_pool_withdraw_requires_human_sender_and_unconsumed() {
                 Some(&room.room_id),
             ),
             &room.room_id,
-            10,
             None,
             true,
         )
@@ -748,7 +856,6 @@ fn test_pending_pool_withdraw_requires_human_sender_and_unconsumed() {
                 Some(&room.room_id),
             ),
             &room.room_id,
-            10,
             Some(3600),
             false, // newly joined, not yet synced
         )

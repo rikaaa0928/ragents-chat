@@ -615,7 +615,6 @@ async fn test_room_prompts_lifecycle_permissions_and_session_sync() {
             node_id: None,
             workspace_path: None,
             room_lock_secs: None,
-            initial_context_limit: None,
         })
         .send()
         .await

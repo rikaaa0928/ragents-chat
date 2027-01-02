@@ -6,6 +6,73 @@ pub(super) enum DeliveryMode {
     PeekMuted { roll: u8 },
 }
 
+pub(super) fn format_direct_mention_plan(
+    room: &Room,
+    target_agent: &RoomAgent,
+    plan: &crate::store::DirectMentionDeliveryPlan,
+) -> String {
+    let mut out = String::new();
+
+    for item in &plan.prefix_items {
+        match item {
+            crate::store::DeliveryPrefixItem::Omitted {
+                count,
+                first_seq,
+                last_seq,
+            } => {
+                let range = if first_seq == last_seq {
+                    format!("#{first_seq}")
+                } else {
+                    format!("#{first_seq}..#{last_seq}")
+                };
+                out.push_str(&format!(
+                    "[Notice: {count} earlier message(s) ({range}) omitted because room non_peek_context_limit={}. Call `chatroom_get_context` or `chatroom_search_messages` if you need earlier details.]\n\n",
+                    room.non_peek_context_limit
+                ));
+            }
+            crate::store::DeliveryPrefixItem::EarlierMention(m) => {
+                out.push_str(&format!(
+                    "=== [Chatroom Earlier Unread Mention (@{}) | Room: {}] ===\n",
+                    target_agent.name, room.name
+                ));
+                out.push_str(&format_single_room_message(m));
+                out.push_str("\n\n");
+            }
+            crate::store::DeliveryPrefixItem::ContextMessages(msgs) => {
+                out.push_str(&format!(
+                    "=== [Chatroom Unread Context | Room: {}] ===\n",
+                    room.name
+                ));
+                for m in msgs {
+                    out.push_str(&format_single_room_message(m));
+                    out.push('\n');
+                }
+                out.push('\n');
+            }
+        }
+    }
+
+    let last_msg = &plan.final_message;
+    out.push_str(&format!(
+        "=== [Chatroom Direct Mention (@{}) | Action Required] ===\n",
+        target_agent.name
+    ));
+    out.push_str(&format_single_room_message(last_msg));
+    if target_agent.prompt_hint {
+        if last_msg.sender_kind == SenderKind::Human {
+            out.push_str(
+                "\n\n(Hint: Complete any needed actions, then call `chatroom_speak` if a reply is expected; only `mentions` agents who must act next.)",
+            );
+        } else {
+            out.push_str(
+                "\n\n(Hint: Call `chatroom_speak` if you need to report results, summarize back to @Human, or hand off next steps; otherwise finish silently.)",
+            );
+        }
+    }
+
+    out
+}
+
 pub(super) fn format_delivery_payload(
     room: &Room,
     target_agent: &RoomAgent,

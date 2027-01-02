@@ -77,7 +77,6 @@ pub struct RoomMembership {
     pub agent_id: String,
     pub member_order: i64,
     pub joined_at_seq: u64,
-    pub initial_context_limit: u32,
     pub initial_context_synced: bool,
     pub last_delivered_seq: u64,
     pub joined_at: DateTime<Utc>,
@@ -97,7 +96,6 @@ pub struct AgentRoomMembershipBadge {
     pub unread_count: u64,
     pub waiting_mention_count: u64,
     pub is_active_room: bool,
-    pub initial_context_limit: u32,
     pub initial_context_synced: bool,
     pub joined_at: DateTime<Utc>,
 }
@@ -362,15 +360,11 @@ pub struct CreateAgentRequest {
     pub workspace_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room_lock_secs: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub initial_context_limit: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AttachAgentToRoomRequest {
     pub agent_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub initial_context_limit: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -389,8 +383,6 @@ pub struct CreatePrivateRoomRequest {
     pub node_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub initial_context_limit: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

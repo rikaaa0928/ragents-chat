@@ -331,7 +331,6 @@ async fn test_speak_supervision_agent_to_agent_and_mid_turn_realtime_upgrade() {
             node_id: None,
             workspace_path: None,
             room_lock_secs: None,
-            initial_context_limit: None,
         })
         .send()
         .await

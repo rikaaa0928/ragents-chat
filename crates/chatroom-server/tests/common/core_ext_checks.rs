@@ -248,7 +248,6 @@ pub async fn verify_schedule_acl_fs_and_node_eviction(
             node_id: None,
             workspace_path: Some("/var/forbidden_ws_dir".to_string()),
             room_lock_secs: None,
-            initial_context_limit: None,
         })
         .send()
         .await
@@ -271,7 +270,6 @@ pub async fn verify_schedule_acl_fs_and_node_eviction(
             node_id: None,
             workspace_path: Some("/tmp/allowed_tmp_ws_e2e_test".to_string()),
             room_lock_secs: None,
-            initial_context_limit: None,
         })
         .send()
         .await

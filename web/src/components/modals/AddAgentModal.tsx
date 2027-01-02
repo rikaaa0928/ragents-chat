@@ -14,7 +14,6 @@ export interface AddAgentPayload {
   web_search: boolean | null;
   prompt_hint: boolean | null;
   room_lock_secs: number | null;
-  initial_context_limit: number | null;
 }
 
 interface AddAgentModalProps {
@@ -28,7 +27,7 @@ interface AddAgentModalProps {
   globalAgents: RoomAgent[];
   onClose: () => void;
   onSubmitAddAgent: (payload: AddAgentPayload) => void;
-  onSubmitAttachAgent?: (agentId: string, initialContextLimit: number | null) => void;
+  onSubmitAttachAgent?: (agentId: string) => void;
 }
 
 export const AddAgentModal: React.FC<AddAgentModalProps> = ({
@@ -50,7 +49,6 @@ export const AddAgentModal: React.FC<AddAgentModalProps> = ({
   );
   const [addAgentTab, setAddAgentTab] = useState<'create' | 'invite'>('create');
   const [selectedInviteAgentId, setSelectedInviteAgentId] = useState(unjoinedGlobalAgents[0]?.agent_id || '');
-  const [inviteCtxLimit, setInviteCtxLimit] = useState('');
   const [manualName, setManualName] = useState('');
   const [manualRole, setManualRole] = useState('');
   const [manualAvatar, setManualAvatar] = useState('🛠️');
@@ -62,7 +60,6 @@ export const AddAgentModal: React.FC<AddAgentModalProps> = ({
   const [manualWebSearch, setManualWebSearch] = useState<'default' | 'on' | 'off'>('default');
   const [manualPromptHint, setManualPromptHint] = useState<'default' | 'on' | 'off'>('default');
   const [manualLockSecs, setManualLockSecs] = useState('');
-  const [manualCtxLimit, setManualCtxLimit] = useState('');
 
   useEffect(() => {
     if (!selectedInviteAgentId && unjoinedGlobalAgents[0]) {
@@ -161,24 +158,6 @@ export const AddAgentModal: React.FC<AddAgentModalProps> = ({
                         );
                       })}
                     </div>
-
-                    <div>
-                      <label className="block text-[11px] text-[var(--text-muted)] mb-1">
-                        首次切入本房携带最近消息条数（默认{' '}
-                        {managerSettings.default_agent_join_context_limit ?? 10}）
-                      </label>
-                      <input
-                        type="number"
-                        min={1}
-                        max={200}
-                        value={inviteCtxLimit}
-                        onChange={(e) => setInviteCtxLimit(e.target.value)}
-                        placeholder={String(
-                          managerSettings.default_agent_join_context_limit ?? 10
-                        )}
-                        className="w-full px-3 py-1.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono-code"
-                      />
-                    </div>
                   </>
                 )}
 
@@ -193,10 +172,7 @@ export const AddAgentModal: React.FC<AddAgentModalProps> = ({
                     disabled={!selectedInviteAgentId || unjoinedGlobalAgents.length === 0}
                     onClick={() => {
                       if (!selectedInviteAgentId || !onSubmitAttachAgent) return;
-                      const parsedLimit = inviteCtxLimit.trim()
-                        ? Math.max(1, Math.min(200, parseInt(inviteCtxLimit.trim(), 10) || 10))
-                        : null;
-                      onSubmitAttachAgent(selectedInviteAgentId, parsedLimit);
+                      onSubmitAttachAgent(selectedInviteAgentId);
                     }}
                     className="px-4 py-1.5 rounded-xl bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)] text-xs font-medium cursor-pointer disabled:opacity-45"
                   >
@@ -419,38 +395,20 @@ export const AddAgentModal: React.FC<AddAgentModalProps> = ({
                         </select>
                       </div>
                     </div>
-                    <div className="grid grid-cols-2 gap-2.5">
-                      <div>
-                        <label className="block text-[11px] text-[var(--text-muted)] mb-1">
-                          跨房锁定超时 (秒, 留空跟随全局)
-                        </label>
-                        <input
-                          type="number"
-                          min={0}
-                          value={manualLockSecs}
-                          onChange={(e) => setManualLockSecs(e.target.value)}
-                          placeholder={String(
-                            managerSettings.default_agent_room_lock_secs ?? 3600
-                          )}
-                          className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg-main)] border border-[var(--border-subtle)] font-mono-code"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[11px] text-[var(--text-muted)] mb-1">
-                          入群初始可见消息条数
-                        </label>
-                        <input
-                          type="number"
-                          min={1}
-                          max={200}
-                          value={manualCtxLimit}
-                          onChange={(e) => setManualCtxLimit(e.target.value)}
-                          placeholder={String(
-                            managerSettings.default_agent_join_context_limit ?? 10
-                          )}
-                          className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg-main)] border border-[var(--border-subtle)] font-mono-code"
-                        />
-                      </div>
+                    <div>
+                      <label className="block text-[11px] text-[var(--text-muted)] mb-1">
+                        跨房锁定超时 (秒, 留空跟随全局)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={manualLockSecs}
+                        onChange={(e) => setManualLockSecs(e.target.value)}
+                        placeholder={String(
+                          managerSettings.default_agent_room_lock_secs ?? 3600
+                        )}
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg-main)] border border-[var(--border-subtle)] font-mono-code"
+                      />
                     </div>
                   </div>
                 )}
@@ -497,18 +455,11 @@ export const AddAgentModal: React.FC<AddAgentModalProps> = ({
                     room_lock_secs: manualLockSecs.trim()
                       ? Math.max(0, parseInt(manualLockSecs.trim(), 10) || 0)
                       : null,
-                    initial_context_limit: manualCtxLimit.trim()
-                      ? Math.max(
-                          1,
-                          Math.min(200, parseInt(manualCtxLimit.trim(), 10) || 10)
-                        )
-                      : null,
                   });
                   setManualName('');
                   setManualRole('');
                   setManualPrompt('');
                   setManualLockSecs('');
-                  setManualCtxLimit('');
                 }}
                 className="px-4 py-1.5 rounded-xl bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)] text-xs font-medium cursor-pointer disabled:opacity-45"
               >

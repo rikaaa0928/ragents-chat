@@ -115,7 +115,7 @@ pub(super) async fn handle_delete_node(
                     idle_peek_debounce_ms: None,
                     max_agent_relay_depth: None,
                     default_agent_room_lock_secs: None,
-                    default_agent_join_context_limit: None,
+                    default_non_peek_context_limit: None,
                     default_room_page_size: None,
                 });
         }

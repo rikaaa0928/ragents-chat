@@ -64,12 +64,8 @@ interface ModalsProps {
     web_search: boolean | null;
     prompt_hint: boolean | null;
     room_lock_secs: number | null;
-    initial_context_limit: number | null;
   }) => void;
-  onSubmitAttachAgent?: (
-    agentId: string,
-    initialContextLimit: number | null
-  ) => void;
+  onSubmitAttachAgent?: (agentId: string) => void;
   onSaveManagerSettings: (settings: ManagerSettings) => void;
 }
 

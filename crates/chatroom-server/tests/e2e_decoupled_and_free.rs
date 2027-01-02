@@ -233,7 +233,6 @@ async fn test_decoupled_multi_room_lock_free_switch_permissions_and_pagination_e
             node_id: None,
             workspace_path: None,
             room_lock_secs: None,
-            initial_context_limit: None,
         })
         .send()
         .await
@@ -342,13 +341,25 @@ async fn test_decoupled_multi_room_lock_free_switch_permissions_and_pagination_e
         }
     }
 
-    // 4. Attach Alpha_Assistant to Beta (`initial_context_limit: Some(3)`)
+    // 4. Attach Alpha_Assistant to Beta and configure Beta's room-level non_peek_context_limit = 3
     let attached: RoomAgentPublic = http
         .post(format!("{chat_base}/api/v1/rooms/{beta_id}/agents/attach"))
         .bearer_auth(chat_auth_token)
         .json(&AttachAgentToRoomRequest {
             agent_id: alpha_agt_id.clone(),
-            initial_context_limit: Some(3),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _: Room = http
+        .patch(format!("{chat_base}/api/v1/rooms/{beta_id}"))
+        .bearer_auth(chat_auth_token)
+        .json(&PatchRoomRequest {
+            non_peek_context_limit: Some(3),
+            ..Default::default()
         })
         .send()
         .await
@@ -474,6 +485,10 @@ async fn test_decoupled_multi_room_lock_free_switch_permissions_and_pagination_e
         .find(|p| p.agent_id == alpha_agt_id)
         .unwrap();
     assert!(alpha_pool_st.is_locked_elsewhere);
+    assert_eq!(
+        alpha_pool_st.active_room_id.as_deref(),
+        Some(alpha_id.as_str())
+    );
     assert_eq!(alpha_pool_st.active_room_name.as_deref(), Some("Alpha"));
 
     // 7. Persist a Beta workspace permission rule so we can verify restore upon room switch!

@@ -275,7 +275,6 @@ async fn test_muted_peek_isolation_and_post_peek_continuation_speak() {
             node_id: None,
             workspace_path: None,
             room_lock_secs: None,
-            initial_context_limit: None,
         })
         .send()
         .await

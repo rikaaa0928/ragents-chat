@@ -12,6 +12,7 @@ export interface Room {
   peek_idle_mode: 'global' | 'per_agent';
   peek_idle_secs: number;
   peek_msg_interval: number;
+  non_peek_context_limit: number;
   interject_enabled: boolean;
   mute_probability: number;
   max_agent_relay_depth: number;
@@ -62,7 +63,6 @@ export interface AgentRoomMembershipBadge {
   unread_count: number;
   waiting_mention_count: number;
   is_active_room: boolean;
-  initial_context_limit: number;
   initial_context_synced: boolean;
   joined_at: string;
 }
@@ -135,6 +135,7 @@ export interface RoomPendingPoolAgentStatus {
   unread_count: number;
   countable_unread_count: number;
   is_locked_elsewhere?: boolean;
+  active_room_id?: string | null;
   active_room_name?: string | null;
   room_locked_until?: string | null;
 }
@@ -457,7 +458,7 @@ export interface ManagerSettings {
   default_workspace_root?: string | null;
   max_agent_relay_depth: number;
   default_agent_room_lock_secs?: number;
-  default_agent_join_context_limit?: number;
+  default_non_peek_context_limit?: number;
   default_room_page_size?: number;
   manager_system_prompt: string;
 }

@@ -69,8 +69,8 @@ pub struct ManagerSettings {
     pub max_agent_relay_depth: u32,
     #[serde(default = "default_room_lock_secs")]
     pub default_agent_room_lock_secs: u64,
-    #[serde(default = "default_join_context_limit")]
-    pub default_agent_join_context_limit: u32,
+    #[serde(default = "default_non_peek_context_limit")]
+    pub default_non_peek_context_limit: u32,
     #[serde(default = "default_room_page_size")]
     pub default_room_page_size: u32,
     pub updated_at: DateTime<Utc>,
@@ -80,7 +80,7 @@ pub fn default_room_lock_secs() -> u64 {
     3600
 }
 
-pub fn default_join_context_limit() -> u32 {
+pub fn default_non_peek_context_limit() -> u32 {
     10
 }
 
@@ -113,7 +113,7 @@ pub struct UpdateManagerSettingsRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_agent_room_lock_secs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub default_agent_join_context_limit: Option<u32>,
+    pub default_non_peek_context_limit: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_room_page_size: Option<u32>,
 }
@@ -212,6 +212,8 @@ pub struct Room {
     pub peek_idle_mode: PeekIdleMode,
     pub peek_idle_secs: u64,
     pub peek_msg_interval: u32,
+    #[serde(default = "default_non_peek_context_limit")]
+    pub non_peek_context_limit: u32,
     pub interject_enabled: bool,
     pub mute_probability: u8,
     pub max_agent_relay_depth: u32,
@@ -276,6 +278,8 @@ pub struct RoomPendingPoolAgentStatus {
     pub countable_unread_count: u64,
     #[serde(default)]
     pub is_locked_elsewhere: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_room_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_room_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -361,6 +365,8 @@ pub struct PatchRoomRequest {
     pub peek_idle_secs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peek_msg_interval: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub non_peek_context_limit: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interject_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]

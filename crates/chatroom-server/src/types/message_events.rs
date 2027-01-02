@@ -33,7 +33,7 @@ impl SenderKind {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomMessage {
     pub room_id: String,
     pub msg_seq: u64,

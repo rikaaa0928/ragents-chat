@@ -146,7 +146,6 @@ async fn test_free_agent_cross_room_priority_order_e2e() {
                 &target.room.room_id,
                 AttachAgentToRoomRequest {
                     agent_id: rover_id.clone(),
-                    initial_context_limit: Some(10),
                 },
             )
             .await

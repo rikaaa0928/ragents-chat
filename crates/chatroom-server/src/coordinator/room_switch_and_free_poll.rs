@@ -329,12 +329,15 @@ impl RoomCoordinator {
         agent: &RoomAgent,
         reason: &str,
     ) -> anyhow::Result<()> {
-        let mgr = self.store.get_manager_settings()?;
-        let entry_msgs = self.store.collect_room_entry_messages(
+        let plan_opt = self.store.collect_direct_mention_plan(
             &room.room_id,
             agent,
-            mgr.default_agent_join_context_limit,
+            room.non_peek_context_limit,
         )?;
+        let entry_msgs = plan_opt
+            .as_ref()
+            .map(|p| p.delivered_messages.as_slice())
+            .unwrap_or(&[]);
         let has_realtime = entry_msgs.iter().any(|m| m.is_realtime);
         let has_supervised_mention = entry_msgs.iter().any(|m| {
             matches!(
@@ -346,17 +349,12 @@ impl RoomCoordinator {
                 .any(|t| t.eq_ignore_ascii_case(&agent.name))
         });
 
-        let payload = if !entry_msgs.is_empty() {
+        let payload = if let Some(ref plan) = plan_opt {
             let mut s = format!(
                 "=== [Entered Room \"{}\" (room_id={}, trigger={})] ===\n",
                 room.name, room.room_id, reason
             );
-            s.push_str(&format_delivery_payload(
-                room,
-                agent,
-                &entry_msgs,
-                DeliveryMode::DirectMention,
-            ));
+            s.push_str(&format_direct_mention_plan(room, agent, plan));
             s
         } else if reason == "chatroom_enter_room" {
             format!(
@@ -374,12 +372,12 @@ impl RoomCoordinator {
         if !entry_msgs.is_empty() {
             let _ = self
                 .store
-                .record_pending_human_reads(&room.room_id, &entry_msgs, agent);
+                .record_pending_human_reads(&room.room_id, entry_msgs, agent);
         }
         self.store
             .mark_membership_synced(&room.room_id, &agent.agent_id, max_seq)?;
 
-        let mut metadata = build_chatroom_queue_metadata(&entry_msgs, "room_entry", true);
+        let mut metadata = build_chatroom_queue_metadata(entry_msgs, "room_entry", true);
         if entry_msgs.is_empty() {
             metadata.insert(
                 "sender_name".to_string(),

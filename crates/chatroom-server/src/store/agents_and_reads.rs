@@ -5,7 +5,6 @@ impl ChatroomStore {
         &self,
         mut agent: RoomAgent,
         room_id: &str,
-        initial_context_limit: u32,
         lock_secs: Option<u64>,
         initial_context_synced: bool,
     ) -> Result<(RoomAgent, Room), ChatStoreError> {
@@ -112,14 +111,13 @@ impl ChatroomStore {
         tx.execute(
             "INSERT INTO room_memberships (
                 room_id, agent_id, member_order, joined_at_seq,
-                initial_context_limit, initial_context_synced, last_delivered_seq, joined_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                initial_context_synced, last_delivered_seq, joined_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 room_id,
                 &agent.agent_id,
                 next_order,
                 room.last_msg_seq as i64,
-                initial_context_limit.min(200) as i64,
                 synced_flag,
                 room.last_msg_seq as i64,
                 now.to_rfc3339(),
@@ -134,7 +132,6 @@ impl ChatroomStore {
         &self,
         room_id: &str,
         agent_id: &str,
-        initial_context_limit: u32,
     ) -> Result<(RoomAgent, Room, RoomMembership), ChatStoreError> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
@@ -175,18 +172,16 @@ impl ChatroomStore {
             params![room_id],
             |r| r.get(0),
         )?;
-        let limit = initial_context_limit.min(200);
         tx.execute(
             "INSERT INTO room_memberships (
                 room_id, agent_id, member_order, joined_at_seq,
-                initial_context_limit, initial_context_synced, last_delivered_seq, joined_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7)",
+                initial_context_synced, last_delivered_seq, joined_at
+             ) VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)",
             params![
                 room_id,
                 agent_id,
                 next_order,
                 room.last_msg_seq as i64,
-                limit as i64,
                 room.last_msg_seq as i64,
                 now.to_rfc3339(),
             ],
@@ -339,7 +334,7 @@ impl ChatroomStore {
     ) -> Result<Option<RoomMembership>, ChatStoreError> {
         conn.query_row(
             "SELECT room_id, agent_id, member_order, joined_at_seq,
-                    initial_context_limit, initial_context_synced, last_delivered_seq, joined_at
+                    initial_context_synced, last_delivered_seq, joined_at
              FROM room_memberships WHERE room_id = ?1 AND agent_id = ?2",
             params![room_id, agent_id],
             |r| {
@@ -348,10 +343,9 @@ impl ChatroomStore {
                     agent_id: r.get(1)?,
                     member_order: r.get(2)?,
                     joined_at_seq: r.get::<_, i64>(3)?.max(0) as u64,
-                    initial_context_limit: r.get::<_, i64>(4)?.clamp(0, 200) as u32,
-                    initial_context_synced: r.get::<_, i64>(5)? != 0,
-                    last_delivered_seq: r.get::<_, i64>(6)?.max(0) as u64,
-                    joined_at: parse_dt(&r.get::<_, String>(7)?),
+                    initial_context_synced: r.get::<_, i64>(4)? != 0,
+                    last_delivered_seq: r.get::<_, i64>(5)?.max(0) as u64,
+                    joined_at: parse_dt(&r.get::<_, String>(6)?),
                 })
             },
         )
@@ -435,7 +429,7 @@ impl ChatroomStore {
     ) -> Result<HashMap<String, RoomMembership>, ChatStoreError> {
         let mut stmt = conn.prepare(
             "SELECT room_id, agent_id, member_order, joined_at_seq,
-                    initial_context_limit, initial_context_synced, last_delivered_seq, joined_at
+                    initial_context_synced, last_delivered_seq, joined_at
              FROM room_memberships WHERE room_id = ?1",
         )?;
         let rows = stmt.query_map(params![room_id], |r| {
@@ -444,10 +438,9 @@ impl ChatroomStore {
                 agent_id: r.get(1)?,
                 member_order: r.get(2)?,
                 joined_at_seq: r.get::<_, i64>(3)?.max(0) as u64,
-                initial_context_limit: r.get::<_, i64>(4)?.clamp(0, 200) as u32,
-                initial_context_synced: r.get::<_, i64>(5)? != 0,
-                last_delivered_seq: r.get::<_, i64>(6)?.max(0) as u64,
-                joined_at: parse_dt(&r.get::<_, String>(7)?),
+                initial_context_synced: r.get::<_, i64>(4)? != 0,
+                last_delivered_seq: r.get::<_, i64>(5)?.max(0) as u64,
+                joined_at: parse_dt(&r.get::<_, String>(6)?),
             })
         })?;
         let mut out = HashMap::new();

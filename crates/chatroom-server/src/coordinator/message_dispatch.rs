@@ -255,7 +255,6 @@ impl RoomCoordinator {
         supervised: bool,
         is_realtime: bool,
     ) -> anyhow::Result<()> {
-        let mgr = self.store.get_manager_settings()?;
         let membership = self
             .store
             .get_membership(&room.room_id, &target_agent.agent_id)?;
@@ -264,32 +263,38 @@ impl RoomCoordinator {
             .map(|m| !m.initial_context_synced)
             .unwrap_or(false);
 
-        let unread = if needs_initial_window {
-            self.store.collect_room_entry_messages(
+        let (formatted, delivered_msgs) = if !room.peek_enabled || needs_initial_window {
+            let Some(plan) = self.store.collect_direct_mention_plan(
                 &room.room_id,
                 target_agent,
-                mgr.default_agent_join_context_limit,
+                room.non_peek_context_limit,
             )?
+            else {
+                return Ok(());
+            };
+            let fmt = format_direct_mention_plan(room, target_agent, &plan);
+            (fmt, plan.delivered_messages)
         } else {
-            self.store.list_room_messages_for_member(
+            let unread = self.store.list_room_messages_for_member(
                 &room.room_id,
                 target_agent.last_delivered_seq,
                 target_agent,
-            )?
+            )?;
+            if unread.is_empty() {
+                return Ok(());
+            }
+            let fmt =
+                format_delivery_payload(room, target_agent, &unread, DeliveryMode::DirectMention);
+            (fmt, unread)
         };
-        if unread.is_empty() {
-            return Ok(());
-        }
 
         let max_seq = room.last_msg_seq;
         if needs_initial_window {
-            let _ = self
-                .store
-                .record_pending_human_reads(&room.room_id, &unread, target_agent);
+            let _ =
+                self.store
+                    .record_pending_human_reads(&room.room_id, &delivered_msgs, target_agent);
         }
-        let formatted =
-            format_delivery_payload(room, target_agent, &unread, DeliveryMode::DirectMention);
-        let metadata = build_chatroom_queue_metadata(&unread, "chatroom_mention", true);
+        let metadata = build_chatroom_queue_metadata(&delivered_msgs, "chatroom_mention", true);
 
         let updated_agent = self.store.advance_agent_delivery_cursor(
             &room.room_id,
@@ -360,14 +365,30 @@ impl RoomCoordinator {
         trigger_msg: &RoomMessage,
     ) -> anyhow::Result<()> {
         let mgr_agent = self.ensure_room_manager_agent(&room.room_id).await?;
-        let unread = self.store.list_room_messages_for_member(
-            &room.room_id,
-            mgr_agent.last_delivered_seq,
-            &mgr_agent,
-        )?;
-        if unread.is_empty() {
-            return Ok(());
-        }
+        let (base_formatted, delivered_msgs) = if !room.peek_enabled {
+            let Some(plan) = self.store.collect_direct_mention_plan(
+                &room.room_id,
+                &mgr_agent,
+                room.non_peek_context_limit,
+            )?
+            else {
+                return Ok(());
+            };
+            let fmt = format_direct_mention_plan(room, &mgr_agent, &plan);
+            (fmt, plan.delivered_messages)
+        } else {
+            let unread = self.store.list_room_messages_for_member(
+                &room.room_id,
+                mgr_agent.last_delivered_seq,
+                &mgr_agent,
+            )?;
+            if unread.is_empty() {
+                return Ok(());
+            }
+            let fmt =
+                format_delivery_payload(room, &mgr_agent, &unread, DeliveryMode::DirectMention);
+            (fmt, unread)
+        };
 
         let mgr_settings = self.store.get_manager_settings()?;
         let available_models: Vec<String> = self
@@ -417,8 +438,7 @@ impl RoomCoordinator {
 
         let suggested_prefix = crate::store::sanitize_room_name_for_manager(&room.name);
         let room_tmp_dir = Self::room_tmp_dir(&room.room_id);
-        let mut formatted =
-            format_delivery_payload(room, &mgr_agent, &unread, DeliveryMode::DirectMention);
+        let mut formatted = base_formatted;
         formatted.push_str(&format!(
             "\n\n=== [Manager Room & Cluster Status] ===\n\
              - Room: \"{}\" (id={}, node={}, workspace={:?}, room_tmp_dir={}, room_prompts_v={})\n\
@@ -445,7 +465,7 @@ impl RoomCoordinator {
         ));
 
         let max_seq = room.last_msg_seq;
-        let metadata = build_chatroom_queue_metadata(&unread, "chatroom_mention", true);
+        let metadata = build_chatroom_queue_metadata(&delivered_msgs, "chatroom_mention", true);
         let updated_mgr = self.store.advance_agent_delivery_cursor(
             &room.room_id,
             &mgr_agent.agent_id,

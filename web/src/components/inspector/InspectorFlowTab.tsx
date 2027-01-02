@@ -39,7 +39,7 @@ export const InspectorFlowTab: React.FC<InspectorFlowTabProps> = ({
                   <div className="font-semibold text-[var(--text-primary)]">
                     {room.peek_enabled
                       ? `${room.peek_idle_mode === 'per_agent' ? '单体' : '全局'} ${room.peek_idle_secs}s · ≥${room.peek_msg_interval}条`
-                      : '已关闭'}
+                      : `已关闭 (上文≤${room.non_peek_context_limit}条)`}
                   </div>
                 </div>
 

@@ -146,11 +146,11 @@ export const GovernanceDrawer: React.FC<GovernanceDrawerProps> = ({
                 ) : (
                   <EyeOff className="w-3.5 h-3.5 text-[var(--text-muted)]" />
                 )}
-                <span>窥屏与插话</span>
+                <span>窥屏与上文</span>
                 <span className="text-[10px] font-mono-code text-[var(--text-muted)]">
                   {room.peek_enabled
                     ? `${room.peek_idle_mode === 'per_agent' ? '单体' : '全局'} ${room.peek_idle_secs}s`
-                    : '已关'}
+                    : `上文≤${room.non_peek_context_limit}`}
                 </span>
               </button>
 

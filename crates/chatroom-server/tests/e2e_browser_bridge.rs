@@ -79,7 +79,6 @@ async fn test_browser_bridge_pairing_ws_dispatch_security_and_audit() {
                 created_at: now,
             },
             &room.room_id,
-            50,
             None,
             false,
         )

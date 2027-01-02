@@ -44,7 +44,7 @@ impl ChatroomStore {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let sql = format!(
             "SELECT m.room_id, m.agent_id, m.member_order, m.joined_at_seq,
-                    m.initial_context_limit, m.initial_context_synced, m.last_delivered_seq, m.joined_at,
+                    m.initial_context_synced, m.last_delivered_seq, m.joined_at,
                     {ROOM_SELECT_COLS}
              FROM room_memberships m
              JOIN rooms r ON r.room_id = m.room_id
@@ -58,39 +58,39 @@ impl ChatroomStore {
                 agent_id: r.get(1)?,
                 member_order: r.get(2)?,
                 joined_at_seq: r.get::<_, i64>(3)?.max(0) as u64,
-                initial_context_limit: r.get::<_, i64>(4)?.clamp(0, 200) as u32,
-                initial_context_synced: r.get::<_, i64>(5)? != 0,
-                last_delivered_seq: r.get::<_, i64>(6)?.max(0) as u64,
-                joined_at: parse_dt(&r.get::<_, String>(7)?),
+                initial_context_synced: r.get::<_, i64>(4)? != 0,
+                last_delivered_seq: r.get::<_, i64>(5)?.max(0) as u64,
+                joined_at: parse_dt(&r.get::<_, String>(6)?),
             };
-            let mode_str: String = r.get(23)?;
-            let prompts_raw: String = r.get(24)?;
+            let mode_str: String = r.get(22)?;
+            let prompts_raw: String = r.get(23)?;
             let prompts = normalize_room_prompts(
                 serde_json::from_str::<Vec<String>>(&prompts_raw)
                     .unwrap_or_else(|_| vec![String::new()]),
             );
-            let updated_at_opt: Option<String> = r.get(26)?;
+            let updated_at_opt: Option<String> = r.get(25)?;
             let room = Room {
-                room_id: r.get(8)?,
-                name: r.get(9)?,
-                description: r.get(10)?,
-                node_id: r.get(21)?,
-                workspace_path: r.get(22)?,
+                room_id: r.get(7)?,
+                name: r.get(8)?,
+                description: r.get(9)?,
+                node_id: r.get(20)?,
+                workspace_path: r.get(21)?,
                 room_prompts: prompts,
-                room_prompts_version: r.get::<_, i64>(25)? as u64,
+                room_prompts_version: r.get::<_, i64>(24)? as u64,
                 room_prompts_updated_at: updated_at_opt.as_deref().map(parse_dt),
-                room_prompts_updated_by: r.get(27)?,
-                last_msg_seq: r.get::<_, i64>(11)? as u64,
-                peek_enabled: r.get::<_, i64>(12)? != 0,
+                room_prompts_updated_by: r.get(26)?,
+                last_msg_seq: r.get::<_, i64>(10)? as u64,
+                peek_enabled: r.get::<_, i64>(11)? != 0,
                 peek_idle_mode: PeekIdleMode::from_str(&mode_str),
-                peek_idle_secs: r.get::<_, i64>(13)? as u64,
-                peek_msg_interval: r.get::<_, i64>(14)? as u32,
-                interject_enabled: r.get::<_, i64>(15)? != 0,
-                mute_probability: (r.get::<_, i64>(16)?.clamp(0, 100)) as u8,
-                max_agent_relay_depth: r.get::<_, i64>(17)? as u32,
-                consecutive_agent_msgs: r.get::<_, i64>(18)? as u32,
-                created_at: parse_dt(&r.get::<_, String>(19)?),
-                updated_at: parse_dt(&r.get::<_, String>(20)?),
+                peek_idle_secs: r.get::<_, i64>(12)? as u64,
+                peek_msg_interval: r.get::<_, i64>(13)? as u32,
+                non_peek_context_limit: r.get::<_, i64>(27)?.clamp(0, 200) as u32,
+                interject_enabled: r.get::<_, i64>(14)? != 0,
+                mute_probability: (r.get::<_, i64>(15)?.clamp(0, 100)) as u8,
+                max_agent_relay_depth: r.get::<_, i64>(16)? as u32,
+                consecutive_agent_msgs: r.get::<_, i64>(17)? as u32,
+                created_at: parse_dt(&r.get::<_, String>(18)?),
+                updated_at: parse_dt(&r.get::<_, String>(19)?),
             };
             Ok((membership, room))
         })?;
